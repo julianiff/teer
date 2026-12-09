@@ -16,12 +16,11 @@ Needs Neovim 0.10 or newer and `teer` on your `PATH`
 
 The plugin is the `nvim` directory of the teer repository.
 
-lazy.nvim, from a checkout of teer. It loads on the first command or key:
+lazy.nvim, from GitHub. It loads on the first command or key:
 
 ```lua
 {
-  dir = '~/src/teer/nvim',
-  name = 'teer.nvim',
+  'julianiff/teer',
   cmd = { 'Teer', 'TeerComment', 'TeerFinish' },
   keys = {
     { '<leader>tt', '<cmd>Teer<cr>', desc = 'teer: pick a pull request or a local change' },
@@ -30,14 +29,25 @@ lazy.nvim, from a checkout of teer. It loads on the first command or key:
     { '<leader>tf', '<cmd>TeerFinish<cr>', desc = 'teer: finish the review' },
   },
   opts = {},
+  -- The plugin is in the `nvim` directory of the repository.
+  config = function(plugin, opts)
+    vim.opt.rtp:append(plugin.dir .. '/nvim')
+    vim.cmd.runtime('plugin/teer.lua')
+    require('teer').setup(opts)
+  end,
 }
 ```
 
-Without a plugin manager:
+From a checkout of teer, use `dir = '~/src/teer'` in place of
+`'julianiff/teer'`.
+
+Without a plugin manager, from a checkout:
 
 ```lua
 vim.opt.runtimepath:append('~/src/teer/nvim')
 ```
+
+Keep the plugin and the binary at the same version: update both together.
 
 `setup()` is only needed to change an option: the commands work without
 it. `:checkhealth teer` says whether the plugin finds teer and its server.

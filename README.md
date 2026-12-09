@@ -58,14 +58,13 @@ teer setup          # pick the agent and its model
 
 ## neovim
 
-the plugin is the [`nvim/`](nvim/) directory of this repository. clone the repository, then point neovim at that directory.
+the plugin is the [`nvim/`](nvim/) directory of this repository. the `teer` binary must be on your `PATH`: see [install](#install).
 
-with [lazy.nvim](https://github.com/folke/lazy.nvim). the plugin loads on the first command or key:
+with [lazy.nvim](https://github.com/folke/lazy.nvim), straight from github. the plugin loads on the first command or key:
 
 ```lua
 {
-  dir = '~/src/teer/nvim',           -- where you cloned teer
-  name = 'teer.nvim',
+  'julianiff/teer',
   cmd = { 'Teer', 'TeerComment', 'TeerFinish' },
   keys = {
     { '<leader>tt', '<cmd>Teer<cr>', desc = 'teer: pick a pull request or a local change' },
@@ -76,17 +75,25 @@ with [lazy.nvim](https://github.com/folke/lazy.nvim). the plugin loads on the fi
     { '<leader>tf', '<cmd>TeerFinish<cr>', desc = 'teer: finish the review' },
   },
   opts = {},
+  -- the plugin is in the `nvim` directory of the repository
+  config = function(plugin, opts)
+    vim.opt.rtp:append(plugin.dir .. '/nvim')
+    vim.cmd.runtime('plugin/teer.lua')
+    require('teer').setup(opts)
+  end,
 }
 ```
 
-without a plugin manager, in `init.lua`:
+`:Lazy update` gets a new version of the plugin. update the binary with it (`brew upgrade julianiff/tap/teer`), so the plugin and the binary stay at the same version.
+
+without a plugin manager, clone the repository and add its `nvim` directory in `init.lua`:
 
 ```lua
-vim.opt.runtimepath:append('~/src/teer/nvim')
+vim.opt.runtimepath:append('~/src/teer/nvim')   -- where you cloned teer
 vim.keymap.set('n', '<leader>tt', '<cmd>Teer<cr>')
 ```
 
-the commands work without `setup()`. call it only to change an option. the options you are most likely to change, with their defaults:
+put the options into `opts` (lazy.nvim) or into `require('teer').setup({ … })`. without a manager the commands work without `setup()`: call it only to change an option. the options you are most likely to change, with their defaults:
 
 ```lua
 require('teer').setup({
