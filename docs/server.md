@@ -69,7 +69,7 @@ below; an optional field that is not set is left out.
 Every connection starts with one `hello`:
 
 ```json
-{"type":"hello","version":1,"build":"0.7.0","client":"nvim"}
+{"type":"hello","version":1,"build":"0.8.0","client":"nvim"}
 ```
 
 `client` is `lsp`, `nvim` or `cli`.
@@ -175,7 +175,7 @@ The full state, after `hello`, after `subscribe`, and when a slow client
 fell behind:
 
 ```json
-{"type":"state","protocol":1,"build":"0.7.0","items":[{"id":"dce9fe6ee4a9","kind":"agent_work","key":{"by":"change","repo":"/work/repo","worktree":"/work/repo","branch":"feat/pay"},"title":"your changes","repo":"/work/repo","branch":"feat/pay","turn":"yours","counts":{"units":2,"close":0,"look":2,"routine":0,"accepted":0,"flagged":0,"described":0,"skipped":0},"prepared":"levels","fix_rounds":0,"agent":{"agent":"claude","session_id":"s1","cwd":"/work/repo"},"updated_at":"2026-12-04T14:58:06.933834Z"}],"review":{"item":"dce9fe6ee4a9","root":"/work/repo","base":"d680ce5d0db3b053ad488f4b423cd230c717062f","head":"WORKTREE","title":"your changes","units":[{"id":"pay.py::pay","file":"pay.py","symbol":"pay","kind":"function","status":"changed","old_range":{"start":1,"end":2},"new_range":{"start":3,"end":5},"level":"look","reasons":[],"decision":"pending","auto_accepted":false,"findings":[],"prep":"not_requested","changed":[{"start":4,"end":5}]}],"can_undo":false,"revision":3}}
+{"type":"state","protocol":1,"build":"0.8.0","items":[{"id":"dce9fe6ee4a9","kind":"agent_work","key":{"by":"change","repo":"/work/repo","worktree":"/work/repo","branch":"feat/pay"},"title":"your changes","repo":"/work/repo","branch":"feat/pay","turn":"yours","counts":{"units":2,"close":0,"look":2,"routine":0,"accepted":0,"flagged":0,"described":0,"skipped":0},"prepared":"levels","fix_rounds":0,"agent":{"agent":"claude","session_id":"s1","cwd":"/work/repo"},"updated_at":"2026-12-04T14:58:06.933834Z"}],"review":{"item":"dce9fe6ee4a9","root":"/work/repo","base":"d680ce5d0db3b053ad488f4b423cd230c717062f","head":"WORKTREE","title":"your changes","units":[{"id":"pay.py::pay","file":"pay.py","symbol":"pay","kind":"function","status":"changed","old_range":{"start":1,"end":2},"new_range":{"start":3,"end":5},"level":"look","reasons":[],"decision":"pending","auto_accepted":false,"findings":[],"prep":"not_requested","changed":[{"start":4,"end":5}]}],"can_undo":false,"revision":3}}
 ```
 
 Item fields:
@@ -480,7 +480,7 @@ environment of the client that started it. Set them where that client runs, then
 | `teer changes [--json]` | The local changes of the repository: each worktree with uncommitted files or a branch its base does not have, and the agent that runs there (`src/pick.rs`). No server |
 | `teer notes [URL]` | The notes of the last review as Markdown |
 | `teer server [--detach]` | Run the server |
-| `teer server --print-socket` | Print the path of the socket the server listens on (the rule in "State on disk") and start nothing. For a plugin or a script. With `--json`: `{"socket":"/…/server.sock","build":"0.7.0","protocol":1}`, what a client that is not Rust puts into its `hello` |
+| `teer server --print-socket` | Print the path of the socket the server listens on (the rule in "State on disk") and start nothing. For a plugin or a script. With `--json`: `{"socket":"/…/server.sock","build":"0.8.0","protocol":1}`, what a client that is not Rust puts into its `hello` |
 | `teer kill-server` | Stop it; prints `teer: no server runs` when none does |
 | `teer ls [--json]` | The inbox as rows, or the items as JSON (each whole item, as in `state`). Starts the server |
 | `teer lsp` | The language server over stdio (`src/lsp/`) |
