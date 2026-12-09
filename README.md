@@ -16,20 +16,20 @@
 ---
 
 
-**review a code change by what it does, not line by line.**
+**review a code change by its function, not line by line.**
 
-teer splits a git change into units: the functions, methods and classes that changed. an agent explains each unit, and each sentence points to the lines that prove it. neovim is the review screen: `:Teer` lists the pull requests that ask for your review and your local changes. you pick one, and only the units that need you are in the quickfix list, most critical first. you write comments on lines, and `:TeerFinish` ends the review.
+teer divides a git change into units. a unit is a function, a method or a class that changed. an agent explains each unit, and each sentence points to the lines that prove it. neovim is the review screen. `:Teer` shows the pull requests that request your review, and your local changes. you select one. the quickfix list then shows only the units that you must examine, the most critical first. you write comments on lines, and `:TeerFinish` completes the review.
 
-- **only what needs you.** each unit gets a level: close look, worth a look, or routine. facts from the code set the level. the agent can raise the level, but it cannot lower it. routine units, units that do not change behavior, and test code are not in the list. one line says how many are hidden, and `:Teer all` shows them.
-- **no claim without its lines.** a fast model explains each unit in its code. a sentence that does not point to its lines is removed.
-- **comments on lines.** `:TeerComment` writes a comment on the cursor line. on a pull request it is posted on that line. on a local change it goes to your agent.
-- **one end for each review.** `:TeerFinish` asks what to do. a pull request: approve, request changes, or comment. a local change: send the comments to claude code, codex or pi, or commit.
-- **nothing in the background.** teer asks `gh` and `git` when you open the picker, and the model when you open a change. it sends no notifications.
-- **proposed changes.** teer asks the agent for the smallest change that fixes a unit, checks each hunk, and shows it in the code as a preview. you put it in or leave it.
-- **you say which findings help.** mark a finding as useful or not useful. `teer useful` prints the numbers by kind of finding: marked, useful, not useful, percent useful.
-- **pull requests in their own checkout.** teer reviews a pull request in a checkout that it keeps for itself. the agent only reads. the agent instructions of the repository are not used. nothing is posted before you finish.
-- **any agent.** use [claude code](https://claude.com/claude-code) or [codex](https://developers.openai.com/codex).
-- **one command to set up.** `teer setup` picks the agent and adds teer to neovim. the binary carries the plugin, so both are always the same version.
+- **only the important units.** each unit gets a level: close look, worth a look, or routine. facts from the code set the level. the agent can increase the level, but it cannot decrease it. the list does not show routine units, units that do not change behavior, or test code. one line gives the number of hidden units, and `:Teer all` shows them.
+- **no claim without its lines.** a fast model explains each unit. teer removes a sentence that does not point to its lines.
+- **comments on lines.** `:TeerComment` writes a comment on the cursor line. on a pull request, teer posts the comment on that line. on a local change, teer sends the comment to your agent.
+- **one end for each review.** `:TeerFinish` asks you what to do. for a pull request, you approve, request changes, or comment. for a local change, you send the comments to claude code, codex or pi, or you commit.
+- **no background work.** teer asks `gh` and `git` when you open the picker. it asks the model when you open a change. it sends no notifications.
+- **proposed changes.** teer asks the agent for the smallest change that corrects a unit. teer examines each hunk and shows it in the code as a preview. you apply the hunk or you ignore it.
+- **you rate the findings.** mark a finding as useful or not useful. `teer useful` prints the totals for each kind of finding: marked, useful, not useful, percent useful.
+- **a separate checkout for each pull request.** teer reviews a pull request in its own checkout. the agent only reads. teer does not use the agent instructions of the repository. teer posts nothing before you complete the review.
+- **your agent.** use [claude code](https://claude.com/claude-code) or [codex](https://developers.openai.com/codex).
+- **one command for the setup.** `teer setup` sets the agent and adds teer to neovim. the binary contains the plugin, so the two always have the same version.
 
 ## install
 
@@ -39,34 +39,34 @@ brew install julianiff/tap/teer
 
 or `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/julianiff/teer/releases/latest/download/teer-installer.sh | sh` · `cargo install --locked teer` · [binaries](https://github.com/julianiff/teer/releases)
 
-teer runs on macos and linux. it needs `git`, an agent, and neovim 0.10 or newer for the review screen. `gh` adds pull requests. the neovim plugin comes with the binary: `teer setup` adds it, so there is no second install.
+teer operates on macos and linux. it needs `git`, an agent, and neovim 0.10 or newer for the review screen. with `gh`, teer also shows pull requests. the binary contains the neovim plugin, and `teer setup` adds it. a second installation is not necessary.
 
 ## start
 
 ```bash
-teer setup          # pick the agent and its model, and add teer to neovim
+teer setup          # set the agent and its model, and add teer to neovim
 ```
 
-1. run `teer setup`. it asks line by line: the agent and the fast model. it says what it finds of `git` and `gh`.
-2. say yes when setup asks to add teer to neovim. see [neovim](#neovim) for what it writes, and for the way by hand.
-3. in neovim, in the repository, run `:Teer`. the first tab has the pull requests that ask for your review. the second tab has the local changes. `<tab>` goes to the other tab, `<cr>` opens a change.
-4. the units that need you are in the quickfix list, most critical first. `]q` and `[q` go through them. a sign marks each changed line, and `:TeerDiff` shows the diff.
-5. `:TeerComment` writes a comment on the cursor line.
-6. `:TeerFinish` ends the review.
+1. run `teer setup`. it asks for the agent and the fast model, one line at a time. it also shows the status of `git` and `gh`.
+2. answer yes when setup asks to add teer to neovim. refer to [neovim](#neovim) for the files that it writes, and for the manual installation.
+3. open neovim in the repository and run `:Teer`. the first tab shows the pull requests that request your review. the second tab shows the local changes. `<tab>` changes the tab, and `<cr>` opens a change.
+4. examine the units in the quickfix list. the most critical unit is first. `]q` and `[q` move to the next and the previous unit. a sign marks each changed line, and `:TeerDiff` shows the diff.
+5. run `:TeerComment` to write a comment on the cursor line.
+6. run `:TeerFinish` to complete the review.
 
 ## neovim
 
-the `teer` binary carries the plugin. `teer setup` writes it to `~/.local/share/teer/nvim` and asks before it adds it to neovim:
+the `teer` binary contains the plugin. `teer setup` writes the plugin to `~/.local/share/teer/nvim`. then it asks before it adds the plugin to neovim:
 
-- **lazy.nvim that reads `lua/plugins/`**: setup adds one new file, `~/.config/nvim/lua/plugins/teer.lua`. it names the folder above. the file is yours after that: teer does not change it again, and you remove teer when you delete it. it sets no key map; the file says how to add them.
-- **no lazy.nvim**: setup adds a link in neovim's own package folder (`~/.local/share/nvim/site/pack/teer/start/teer.nvim`). neovim loads it at start, with no change to your config.
-- **anything else**: setup writes the plugin, prints the one line to add, and changes no file of neovim.
+- **lazy.nvim that reads `lua/plugins/`**: setup adds one new file, `~/.config/nvim/lua/plugins/teer.lua`. the file points to the plugin folder. after that, the file is yours, and teer does not change it again. to remove teer from neovim, delete the file. the file sets no key maps, but it shows how to add them.
+- **no lazy.nvim**: setup adds a link in the package folder of neovim (`~/.local/share/nvim/site/pack/teer/start/teer.nvim`). neovim loads the plugin at startup. your config does not change.
+- **all other configurations**: setup writes the plugin and prints the one line that you must add. it changes no file of neovim.
 
-setup never writes over a file that is there. a newer `teer` writes the newer plugin by itself the next time neovim asks for it, so the plugin and the binary are always the same version. `:checkhealth teer` says when a running neovim still has the older one.
+setup does not replace a file that exists. when you install a newer `teer`, the binary writes the newer plugin automatically, the next time neovim starts the plugin. thus the plugin and the binary always have the same version. `:checkhealth teer` tells you when an open neovim session still uses the older plugin.
 
-### by hand
+### manual installation
 
-the plugin is also the [`nvim/`](nvim/) directory of this repository. with [lazy.nvim](https://github.com/folke/lazy.nvim), straight from github. the plugin loads on the first command or key:
+the plugin is also the [`nvim/`](nvim/) directory of this repository. with [lazy.nvim](https://github.com/folke/lazy.nvim), you can install it directly from github. the plugin loads on the first command or key:
 
 ```lua
 {
@@ -90,65 +90,65 @@ the plugin is also the [`nvim/`](nvim/) directory of this repository. with [lazy
 }
 ```
 
-`:Lazy update` gets a new version of the plugin. update the binary with it (`brew upgrade julianiff/tap/teer`), so the plugin and the binary stay at the same version.
+`:Lazy update` installs a new version of the plugin. update the binary at the same time (`brew upgrade julianiff/tap/teer`). the plugin and the binary must have the same version.
 
-without a plugin manager, clone the repository and add its `nvim` directory in `init.lua`:
+if you do not use a plugin manager, clone the repository. then add its `nvim` directory in `init.lua`:
 
 ```lua
 vim.opt.runtimepath:append('~/src/teer/nvim')   -- where you cloned teer
 vim.keymap.set('n', '<leader>tt', '<cmd>Teer<cr>')
 ```
 
-put the options into `opts` (lazy.nvim) or into `require('teer').setup({ … })`. without a manager the commands work without `setup()`: call it only to change an option. the options you are most likely to change, with their defaults:
+put the options into `opts` (lazy.nvim) or into `require('teer').setup({ … })`. without a plugin manager, the commands operate without `setup()`. call `setup()` only to change an option. these are the most important options, with their defaults:
 
 ```lua
 require('teer').setup({
   bin = 'teer',             -- the teer binary
   open_list = true,         -- open the quickfix window when a review opens
-  list_routine = false,     -- true: the list always has every unit, as after :Teer all
+  list_routine = false,     -- true: the list always shows all units, as :Teer all does
   change_signs = true,      -- a sign beside each line the change touched
-  line = true,              -- one line under the cursor line: the finding there, else the unit in short
+  line = true,              -- one line below the cursor line: the finding for that line, or a summary of the unit
   panel = false,            -- true: open the panel of the unit with the review
   proposals = true,         -- preview a proposed change in the code
-  mappings = false,         -- true: set the key maps <leader>tt, tn, tp, tc, tf, td and more
+  mappings = false,         -- true: set the default key maps (<leader>tt, tn, tp, tc, tf, td and others)
   prefix = '<leader>t',     -- the prefix of those key maps
 })
 ```
 
-for the status line, `require('teer').status()` gives the open review in short, for example `4 units · 2 comments`:
+for the status line, `require('teer').status()` gives a summary of the open review, for example `4 units · 2 comments`:
 
 ```lua
 vim.o.statusline = "%f %{v:lua.require'teer'.status()}"
 ```
 
-`:checkhealth teer` says whether the plugin finds teer, its server and `gh`. [gitsigns.nvim](https://github.com/lewis6991/gitsigns.nvim) and [diffview.nvim](https://github.com/sindrets/diffview.nvim) are used when they are installed; none is needed. [`nvim/README.md`](nvim/README.md) has each command, option and key map.
+`:checkhealth teer` tells you if the plugin finds teer, its server and `gh`. teer uses [gitsigns.nvim](https://github.com/lewis6991/gitsigns.nvim) and [diffview.nvim](https://github.com/sindrets/diffview.nvim) if you have them. teer does not need them. [`nvim/README.md`](nvim/README.md) lists each command, option and key map.
 
 ## the review
 
 | | pull request | local change |
 | --- | --- | --- |
-| where it comes from | `gh`: the open pull requests that ask for your review | `git`: each worktree with uncommitted files, or on a branch its base does not have |
-| where the code is | a checkout that teer keeps for itself | the worktree |
-| `:TeerComment` | an inline comment on that line of the pull request | a line of the message to your agent |
+| source | `gh`: the open pull requests that request your review | `git`: each worktree that has uncommitted files, or a branch with commits that its base does not have |
+| location of the code | a checkout that teer owns | the worktree |
+| `:TeerComment` | an inline comment on that line of the pull request | one line of the message to your agent |
 | `:TeerFinish` | approve, request changes, or comment | send the comments to the agent, or commit |
 
-- **the list.** units at the levels close look and worth a look. routine units, units with no behavior change and test code are hidden. test code is found by rule, from the path (`tests/`, `pay_test.go`, `pay.spec.ts`) and from a rust `mod tests`: the model does not decide it. the last line of the list says how many units are hidden. `:Teer all` shows them.
-- **send to the agent.** the comments go to the agent session that runs in the worktree: claude code, codex or pi. when no session runs, the message is in the clipboard. while the review is open, teer reads the change again when the agent changed the files.
-- **commit.** the agent writes a commit message. you change it in a small window, and `:w` commits the reviewed files with your own `git`: your hooks and your signing apply. nothing else is staged.
-- **a pull request.** a comment on a line that the diff of the pull request does not show goes into the summary of the review. teer posts nothing when the pull request has new commits since you read it.
+- **the list.** the list shows the units at the levels close look and worth a look. it hides routine units, units with no behavior change, and test code. a rule finds test code, not the model. the rule uses the path (`tests/`, `pay_test.go`, `pay.spec.ts`) and a rust `mod tests`. the last line of the list gives the number of hidden units. `:Teer all` shows them.
+- **send to the agent.** teer sends the comments to the agent session that runs in the worktree: claude code, codex or pi. if no session runs, teer puts the message in the clipboard. while the review is open, teer reads the change again after the agent changes the files.
+- **commit.** the agent writes a commit message. you can change the message in a small window. `:w` commits the reviewed files with your own `git`, so your hooks and your signature apply. teer stages no other files.
+- **a pull request.** if the diff of the pull request does not show the line of a comment, the comment goes into the summary of the review. if the pull request has new commits after you read it, teer posts nothing.
 
-teer has a server in the background that builds the reviews and asks the model. you do not start it: the plugin starts it when none runs. `teer kill-server` stops it, and nothing is lost.
+teer has a background server that builds the reviews and asks the model. you do not start it. the plugin starts it if no server runs. `teer kill-server` stops it, and you lose no data.
 
-## without the screen
+## without neovim
 
 ```bash
-teer --json                 # the review of your changes as json
-teer --json --base main     # this branch since main
-teer --json 482             # pull request 482 of this repo
-teer --json --no-agent      # sort the change without an agent
-teer prs                    # the pull requests that ask for your review here
-teer changes                # the local changes of this repository
-teer useful                 # which kinds of finding you marked useful
+teer --json                 # print the review of your changes as json
+teer --json --base main     # review this branch against main
+teer --json 482             # review pull request 482 of this repository
+teer --json --no-agent      # set the levels without an agent
+teer prs                    # list the pull requests that request your review
+teer changes                # list the local changes of this repository
+teer useful                 # print the totals of your useful marks
 ```
 
 ## config
@@ -157,10 +157,10 @@ teer useful                 # which kinds of finding you marked useful
 
 ```toml
 [prepare]
-when = "quiet"                                 # the model also describes a change that no editor has open. default: open
+when = "quiet"                                 # the model also describes a change that is not open in an editor. default: open
 
 [fix_loop]
-quiet_seconds = 5                              # how long the files must be quiet before teer reads the change again
+quiet_seconds = 5                              # the time without file changes before teer reads the change again
 ```
 
 ## docs
@@ -175,15 +175,15 @@ cd teer
 cargo build --release
 
 cargo test                   # unit and fixture-repo tests
-cargo nextest run            # the same, each test in its own process, with timings
+cargo nextest run            # the same tests, each in its own process, with times
 cargo clippy --all-targets
 ```
 
 [docs/server.md](docs/server.md) is the contract of the server: the protocol, the files, the config.
 
-the integration tests are one binary. each file in `tests/it/` is a module of `tests/it/main.rs`. run a part of them by module path, for example `cargo test --test it pr::`.
+the integration tests are one binary. each file in `tests/it/` is a module of `tests/it/main.rs`. to run a part of the tests, give a module path, for example `cargo test --test it pr::`.
 
-tests that need a real agent are ignored by default. each one says how to run it. the `claude` and `codex` command lines are in [`src/agent/commands.rs`](src/agent/commands.rs). the prompts are in [`src/review/prompts.rs`](src/review/prompts.rs).
+by default, cargo ignores the tests that need a real agent. each of these tests tells you how to run it. the `claude` and `codex` command lines are in [`src/agent/commands.rs`](src/agent/commands.rs). the prompts are in [`src/review/prompts.rs`](src/review/prompts.rs).
 
 ## license
 
