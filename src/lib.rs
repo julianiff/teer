@@ -22,6 +22,7 @@ pub mod graph;
 pub mod log;
 pub mod lsp;
 pub mod notes;
+pub mod nvim;
 pub mod pick;
 pub mod pr;
 pub mod proto;

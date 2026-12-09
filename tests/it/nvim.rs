@@ -131,3 +131,46 @@ fn the_plugin_picks_a_change_comments_and_finishes() {
     );
     assert_eq!(repo.git(&["log", "--oneline"]).lines().count(), 2);
 }
+
+/// What `teer setup` does with no lazy.nvim: the plugin from the binary,
+/// linked into Neovim's package folder. A Neovim with no config has the
+/// commands at start.
+#[test]
+fn neovim_loads_the_plugin_setup_put_into_its_package_folder() {
+    let Some(nvim) = nvim() else {
+        return;
+    };
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path().canonicalize().unwrap();
+    let places = teer::nvim::Places {
+        config: home.join("xdg/config/nvim"),
+        data: home.join("xdg/data/nvim"),
+        plugin: home.join("teer/nvim"),
+        home: Some(home.clone()),
+    };
+    let way = teer::nvim::way(&places);
+    assert_eq!(way, teer::nvim::Way::Pack(places.pack_link()));
+    teer::nvim::add(&places, &way).unwrap();
+
+    let out = Command::new(&nvim)
+        .args(["--headless", "-i", "NONE"])
+        .arg("+lua io.stdout:write(vim.fn.exists(':Teer') .. ' ' .. vim.fn.exists(':TeerFinish') .. ' ' .. tostring(pcall(require, 'teer.health')))")
+        .arg("+qa!")
+        .current_dir(&home)
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("TERM", "xterm")
+        .env("XDG_CONFIG_HOME", home.join("xdg/config"))
+        .env("XDG_DATA_HOME", home.join("xdg/data"))
+        .env("XDG_STATE_HOME", home.join("xdg/state"))
+        .env("XDG_CACHE_HOME", home.join("xdg/cache"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "2 2 true",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

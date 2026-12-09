@@ -60,7 +60,7 @@ besides the rule that set its level, a unit can have reasons to look, each a sen
 
 ## agents
 
-`teer setup` picks what explains the changes. it asks line by line, and an empty answer takes the default in brackets:
+`teer setup` picks what explains the changes, and it adds teer to neovim when you say yes (see the [readme](README.md#neovim)). it asks line by line, and an empty answer takes the default in brackets:
 
 | agent | runs as |
 | --- | --- |

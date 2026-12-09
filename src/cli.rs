@@ -322,6 +322,9 @@ pub async fn run_on(args: Args, path: &Path) -> Result<()> {
         Some(Command::Server {
             print_socket: true, ..
         }) => {
+            // The plugin asks this when it starts: the moment to bring its
+            // files up to this build, for the next start of Neovim.
+            crate::nvim::refresh(&crate::nvim::plugin_dir());
             let socket = Endpoint::user()?.paths.socket();
             if args.json {
                 let about = serde_json::json!({
@@ -380,7 +383,13 @@ pub async fn run_on(args: Args, path: &Path) -> Result<()> {
     };
     if matches!(args.command, Some(Command::Setup)) {
         let stdin = std::io::stdin();
-        let saved = crate::setup::run(path, &mut stdin.lock(), &mut std::io::stdout()).await?;
+        let saved = crate::setup::run(
+            path,
+            &crate::nvim::Places::from_env(),
+            &mut stdin.lock(),
+            &mut std::io::stdout(),
+        )
+        .await?;
         if saved {
             println!("teer: saved to {}", path.display());
         }

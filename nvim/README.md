@@ -14,7 +14,21 @@ Needs Neovim 0.10 or newer and `teer` on your `PATH`
 
 ## Install
 
-The plugin is the `nvim` directory of the teer repository.
+`teer setup` does it: the binary carries the plugin, writes it to
+`~/.local/share/teer/nvim`, and asks before it adds it to Neovim.
+
+- lazy.nvim that reads `lua/plugins/`: one new file there, `teer.lua`. It
+  is yours after that. It sets no key map.
+- No lazy.nvim: a link in Neovim's package folder
+  (`~/.local/share/nvim/site/pack/teer/start/teer.nvim`).
+- Anything else: setup prints the line to add and changes no file of
+  Neovim.
+
+A file that is there is never written over. A newer `teer` writes the
+newer plugin by itself, so both are the same build; `:checkhealth teer`
+says when a running Neovim still has the older one.
+
+By hand, the plugin is the `nvim` directory of the teer repository.
 
 lazy.nvim, from GitHub. It loads on the first command or key:
 

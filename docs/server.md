@@ -500,6 +500,14 @@ Plain questions on stdin and stdout, each with its default in brackets
    other setting stays.
 6. When pi is installed without teer's extension: whether to add it
    (`send::pi::install`), so teer can send to a pi session.
+7. Neovim (`src/nvim.rs`): it says what it would write, and asks. The
+   plugin's files are in the binary; they go to `nvim` in the data
+   directory, with the build in `VERSION`. Then one of: a new file
+   `lua/plugins/teer.lua` in Neovim's config (lazy.nvim that reads
+   `plugins`), a link in Neovim's package folder (no lazy.nvim), or only
+   the line to add. A file that is there is never changed.
+   `teer server --print-socket` writes the files again when `VERSION` is
+   not this build (`nvim::refresh`).
 
 Input that ends before step 5 saves nothing.
 
@@ -531,7 +539,8 @@ One task owns one file or directory.
 | File | What | Entry point the rest calls |
 | --- | --- | --- |
 | `src/lsp/` | Language server over stdio | `pub fn run() -> anyhow::Result<()>` |
-| `src/setup.rs` | `teer setup` | `pub async fn run(path, places, input, out) -> Result<bool>` |
+| `src/setup.rs` | `teer setup` | `pub async fn run(path, nvim, input, out) -> Result<bool>` |
+| `src/nvim.rs` | The Neovim plugin in the binary, and how setup adds it | `write`, `refresh`, `way`, `add` |
 | `src/server/watch.rs` | Tree watch per working tree, emits `tree_quiet` | `pub fn spawn(handle: ServerHandle)` |
 | `src/server/prepare.rs` | When the model part of prepare runs; `set_prepared` | `pub fn spawn(handle: ServerHandle)` |
 | `nvim/` | The Neovim plugin (`nvim/README.md`) | |

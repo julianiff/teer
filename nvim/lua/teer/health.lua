@@ -26,6 +26,16 @@ function M.check()
     health.info('gh is not on PATH: :Teer lists no pull request')
   end
 
+  -- `teer setup` writes the plugin with the build that wrote it beside it.
+  -- Read before the binary is asked: the binary writes a newer plugin then,
+  -- and this Neovim still runs the one it loaded.
+  local root = vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(debug.getinfo(1, 'S').source:sub(2))))
+  local version = io.open(root .. '/VERSION')
+  local build = version and vim.trim(version:read('*a'))
+  if version then
+    version:close()
+  end
+
   local about, err = Client.endpoint(bin)
   if not about then
     health.error(err, {
@@ -35,6 +45,18 @@ function M.check()
     return
   end
   health.ok(("'%s' is build %s, protocol %d"):format(bin, about.build, about.protocol))
+  if not build then
+    health.info('The plugin is from a checkout (' .. root .. '): keep it at the build of the binary yourself')
+  else
+    if build == about.build then
+      health.ok('The plugin is build ' .. build .. ', as the binary')
+    else
+      health.warn(('The plugin is build %s, the binary is build %s'):format(build, about.build), {
+        'Start Neovim again: teer wrote the new plugin when this Neovim asked for the server',
+        'Or run: teer setup',
+      })
+    end
+  end
   health.info('The server socket: ' .. about.socket)
   if vim.uv.fs_stat(about.socket) then
     health.ok('A teer server runs')

@@ -320,7 +320,12 @@ enum Picked {
 /// `teer setup`: say what is found of git and gh, ask for the agent and its
 /// fast model, test the model, and save the choice to the config at `path`.
 /// Whether the choice was saved; input that ends leaves the rest as it is.
-pub async fn run(path: &Path, input: &mut dyn BufRead, out: &mut dyn Write) -> Result<bool> {
+pub async fn run(
+    path: &Path,
+    nvim: &crate::nvim::Places,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<bool> {
     let cfg = Config::load(path)?;
     let mut io = Lines { input, out };
     io.say("teer setup\n\nChecks")?;
@@ -444,7 +449,76 @@ pub async fn run(path: &Path, input: &mut dyn BufRead, out: &mut dyn Write) -> R
         }
     }
 
+    neovim(&mut io, nvim)?;
     Ok(true)
+}
+
+/// The Neovim step of `teer setup`: write the plugin to the folder teer
+/// owns, and add it to Neovim in the way that fits (see [`crate::nvim`]).
+/// It asks before it writes, and it never changes a file that is there.
+fn neovim(io: &mut Lines, places: &crate::nvim::Places) -> Result<()> {
+    use crate::nvim::{Way, add, manual_lines, way};
+    io.say("\nNeovim is the review screen of teer.")?;
+    let way = way(places);
+    let plugin = places.plugin.display();
+    let question = match &way {
+        Way::Has(at) => {
+            // Its own entry may name another folder (a checkout): the
+            // files are written only when it is asked for.
+            io.say(&format!(
+                "  {} is there: teer does not change it.",
+                at.display()
+            ))?;
+            format!("Write the plugin of this teer to {plugin}?")
+        }
+        Way::Lazy(file) => {
+            io.say(&format!(
+                "  lazy.nvim reads {}: teer adds one file there, {}.",
+                file.parent().unwrap_or(file).display(),
+                file.file_name().unwrap_or_default().to_string_lossy()
+            ))?;
+            "Add teer to Neovim?".to_string()
+        }
+        Way::Pack(link) => {
+            io.say(&format!(
+                "  teer adds a link in Neovim's package folder: {}.",
+                link.display()
+            ))?;
+            "Add teer to Neovim?".to_string()
+        }
+        Way::Manual => {
+            io.say("  teer can't tell where your lazy.nvim reads its plugins: it changes no file of Neovim.")?;
+            format!("Write the plugin to {plugin}?")
+        }
+    };
+    let default = !matches!(way, Way::Has(_));
+    if io.yes(&question, default)? != Some(true) {
+        return Ok(());
+    }
+    match add(places, &way) {
+        Ok(wrote) => {
+            io.say(&format!("  wrote the plugin to {plugin}"))?;
+            match (&way, wrote) {
+                (_, Some(file)) => {
+                    io.say(&format!("  added {}", file.display()))?;
+                    if matches!(way, Way::Lazy(_)) {
+                        io.say("  it sets no key map: the file says how to add them.")?;
+                    }
+                    io.say("  start Neovim again, then run :Teer in a repository.")?;
+                }
+                (Way::Manual, None) => {
+                    io.say("  add this to the plugins of lazy.nvim:")?;
+                    io.say(&format!("    {}", manual_lines(places)))?;
+                }
+                (_, None) => {
+                    io.say("  to use it, the entry that is there must name this folder:")?;
+                    io.say(&format!("    {}", manual_lines(places)))?;
+                }
+            }
+        }
+        Err(why) => io.say(&format!("  failed: {}", sanitize(&why)))?,
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -536,6 +610,56 @@ mod tests {
         let none = gh_tool(dir.path().join("no-gh").as_os_str()).await;
         assert_eq!(none.found, Found::Missing("not installed".into()));
         assert!(!none.needed);
+    }
+
+    /// The Neovim step with `answers` typed in; what it said.
+    fn neovim_step(places: &crate::nvim::Places, answers: &str) -> String {
+        let (mut input, mut out) = (answers.as_bytes(), Vec::new());
+        let mut io = Lines {
+            input: &mut input,
+            out: &mut out,
+        };
+        neovim(&mut io, places).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn the_neovim_step_asks_first_and_leaves_an_entry_that_is_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let places = crate::nvim::Places {
+            config: tmp.path().join("config/nvim"),
+            data: tmp.path().join("data/nvim"),
+            plugin: tmp.path().join("teer/nvim"),
+            home: None,
+        };
+        // No: nothing is written.
+        let said = neovim_step(&places, "n\n");
+        assert!(said.contains("Add teer to Neovim? [Y/n]"), "{said}");
+        assert!(!places.plugin.exists() && !places.data.exists());
+        // The input ends: nothing is written either.
+        neovim_step(&places, "");
+        assert!(!places.plugin.exists());
+        // Yes, with no lazy.nvim: the files and the link.
+        let said = neovim_step(&places, "\n");
+        assert!(said.contains("start Neovim again"), "{said}");
+        assert!(places.pack_link().join("lua/teer/init.lua").exists());
+
+        // An entry of the user's own: asked with "no" first, never changed.
+        let own = crate::nvim::Places {
+            config: tmp.path().join("own/nvim"),
+            plugin: tmp.path().join("own/teer/nvim"),
+            ..places.clone()
+        };
+        std::fs::create_dir_all(own.lazy_file().parent().unwrap()).unwrap();
+        std::fs::write(own.lazy_file(), "mine").unwrap();
+        let said = neovim_step(&own, "\n");
+        assert!(said.contains("teer does not change it"), "{said}");
+        assert!(said.contains("[y/N]"), "{said}");
+        assert!(!own.plugin.exists());
+        let said = neovim_step(&own, "y\n");
+        assert!(said.contains("must name this folder"), "{said}");
+        assert!(own.plugin.join("plugin/teer.lua").exists());
+        assert_eq!(std::fs::read_to_string(own.lazy_file()).unwrap(), "mine");
     }
 
     #[test]

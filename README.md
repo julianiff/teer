@@ -43,11 +43,11 @@ teer runs on macos and linux. it needs `git`, an agent, and neovim 0.10 or newer
 ## start
 
 ```bash
-teer setup          # pick the agent and its model
+teer setup          # pick the agent and its model, and add teer to neovim
 ```
 
 1. run `teer setup`. it asks line by line: the agent and the fast model. it says what it finds of `git` and `gh`.
-2. add the plugin to neovim: see [neovim](#neovim).
+2. say yes when setup asks to add teer to neovim. see [neovim](#neovim) for what it writes, and for the way by hand.
 3. in neovim, in the repository, run `:Teer`. the first tab has the pull requests that ask for your review. the second tab has the local changes. `<tab>` goes to the other tab, `<cr>` opens a change.
 4. the units that need you are in the quickfix list, most critical first. `]q` and `[q` go through them. a sign marks each changed line, and `:TeerDiff` shows the diff.
 5. `:TeerComment` writes a comment on the cursor line.
@@ -55,9 +55,17 @@ teer setup          # pick the agent and its model
 
 ## neovim
 
-the plugin is the [`nvim/`](nvim/) directory of this repository. the `teer` binary must be on your `PATH`: see [install](#install).
+the `teer` binary carries the plugin. `teer setup` writes it to `~/.local/share/teer/nvim` and asks before it adds it to neovim:
 
-with [lazy.nvim](https://github.com/folke/lazy.nvim), straight from github. the plugin loads on the first command or key:
+- **lazy.nvim that reads `lua/plugins/`**: setup adds one new file, `~/.config/nvim/lua/plugins/teer.lua`. it names the folder above. the file is yours after that: teer does not change it again, and you remove teer when you delete it. it sets no key map; the file says how to add them.
+- **no lazy.nvim**: setup adds a link in neovim's own package folder (`~/.local/share/nvim/site/pack/teer/start/teer.nvim`). neovim loads it at start, with no change to your config.
+- **anything else**: setup writes the plugin, prints the one line to add, and changes no file of neovim.
+
+setup never writes over a file that is there. a newer `teer` writes the newer plugin by itself the next time neovim asks for it, so the plugin and the binary are always the same version. `:checkhealth teer` says when a running neovim still has the older one.
+
+### by hand
+
+the plugin is also the [`nvim/`](nvim/) directory of this repository. with [lazy.nvim](https://github.com/folke/lazy.nvim), straight from github. the plugin loads on the first command or key:
 
 ```lua
 {
