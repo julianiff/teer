@@ -38,18 +38,29 @@ Ideas taken from data science:
 
 ## What is built in teer
 
-| Idea | In teer |
+| Idea | In teer now |
 |---|---|
-| Riskiest first, related parts together | The list goes by attention level, then by story: callers right before what they call (`review::story`) |
-| Behavior table (Testora-style) | `t`: the agent writes a probe; teer runs it in a macOS sandbox on its own checkout before and after the change |
-| The text checked against the runs | Each probe case names the statement it tests; a surprise means the text is wrong |
-| Do the tests notice it? | Behavior runs the project's tests with the change and with only this unit put back |
-| Which tests cover it, what they miss | `c` (Tests): teer finds the tests that reach the unit (no agent); `a` has the agent say which cover it, with lines that exist, and what dangerous cases nothing tests; Behavior then probes those cases |
-| Disagreement as a warning | A second model (Sonnet) checks every description; a dispute, a missed change or a higher risk makes the unit worth a look and shows `⚠` |
-| Expensive to undo | The agent's word with lines, or a migration folder: `$ expensive to undo` and at least worth a look |
-| Evidence for every claim | Statements, pictures, gaps and verdicts must cite lines that exist, or they are dropped |
+| The most critical part first | The list shows the units by level: close look first, then worth a look |
+| Divide a change by definition | teer divides a change into functions, methods and classes. The level of a unit uses its callers |
+| Hide the changes that need no review | The list hides routine units, units with no behavior change, and test code. One line gives the number of hidden units |
+| Risk only with a reason | Each level has its reasons as sentences. Facts from the code set the level, and the agent can only increase it |
+| Expensive to undo | The agent gives the reason with lines, or the file is in a migration folder. The unit is then at least worth a look |
+| A change that the author did not mention | teer compares the change with the commits and the pull request description, and marks a behavior change that they do not mention |
+| Evidence for each claim | Each statement must cite lines that exist. If not, teer removes it |
+| Feedback on the findings | The reviewer marks a finding as useful or not useful, and `teer useful` prints the totals for each kind of finding |
 
-### Field notes (app-server, 2026-10-16)
+These parts were built for the terminal screen and removed with it. The ideas stay open:
+
+| Idea | The removed part |
+|---|---|
+| Behavior table (Testora-style) | The agent wrote a probe. teer ran it in a sandbox on its own checkout, before and after the change |
+| The text checked against the runs | Each probe case named the statement that it tested. A surprise showed that the text was wrong |
+| Do the tests find the change? | teer ran the tests of the project with the change, and with only this unit reverted |
+| Test coverage and its gaps | teer found the tests that reach the unit. The agent named the dangerous cases that no test covers |
+| Disagreement as a warning | A second model examined each description. A dispute or a higher risk made the unit worth a look |
+| Related parts together | The list put callers immediately before the units that they call |
+
+### Field notes on the removed behavior probes (app-server, 2026-10-16)
 
 - Probes on PHP failed at first because `vendor` was linked into the probe checkout as a symlink. Composer then loads the project's classes relative to the autoloader's real path, which is the user's checkout, and the sandbox refuses to read that. The fix keeps the packages linked but makes `vendor/composer`, `bin` and `autoload.php` real copies.
 - After the fix, `activate` (a new method of a migration CLI command) ran 6 cases. The project's own test file passed 5/5 with the change and failed 4/5 with the method taken out.

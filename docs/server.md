@@ -18,14 +18,15 @@ is `src/proto.rs` (messages), `src/server/` (server), `src/client.rs`
 - The server gets the environment of the client that starts it.
 - The server stays up when its clients leave. `teer kill-server`, SIGTERM
   or SIGINT stops it. With `--detach` it ignores SIGHUP.
-- One server per data dir: `server.pid` is taken with create-new. A pid
-  file of a process that is gone is taken over.
+- One server per data dir: the server makes `server.pid` with
+  create-new. It replaces a pid file of a process that stopped.
 - A connection begins with `hello`. When the client's `version`
   (`PROTOCOL_VERSION`, now 1) or `build` (the crate version) is not the
   server's, the server answers `bye` with reason `restart` and stops. The
   client waits until the socket is gone, starts the server of its own
-  build, and connects again. State is on disk, so nothing is lost.
-- A client that sends no `hello` in 5 seconds is dropped.
+  build, and connects again. The state is on disk, so the user loses no
+  data.
+- The server disconnects a client that sends no `hello` in 5 seconds.
 - `teer server` without `--detach` runs in the foreground and also writes
   its log lines to stderr.
 
@@ -40,12 +41,12 @@ server makes the data dir the user's alone (mode 0700) when it starts.
 | `server.sock` | The Unix socket, mode 0600. When the path is longer than 88 bytes: `<temp dir>/teer-<hash of the data dir>/sock`; that folder is the user's alone (mode 0700), and a client refuses a folder that is not |
 | `server.pid` | The pid of the server that runs |
 | `server.log` | Start, stop, each event, each failure |
-| `inbox.json` | The items, what each review is built from, the agents' answers. Written on each change |
+| `inbox.json` | The items, the source of each review, and the user's comments. The server writes it on each change |
 | `reviews/…` | The reviews, saved by `review::store` (decisions, notes, undo history, fix rounds) |
 | `useful.jsonl` | One line per useful / not useful mark (`src/useful.rs`) |
 
-A review is built again from git when the server needs it after a restart;
-its decisions come back from `reviews/`.
+After a restart, the server builds a review again from git when it needs
+the review. The decisions come back from `reviews/`.
 
 ### Another teer and the review's file
 
@@ -62,7 +63,7 @@ apart:
 ## Protocol
 
 JSON lines over the Unix socket: one message per line. Field names are as
-below; an optional field that is not set is left out.
+below. A message does not include an optional field that has no value.
 
 ### Client to server
 
@@ -90,8 +91,8 @@ an item id, `unit` a unit id:
 | `comment` | `item`, `file`, `line`, `text`, `code` | Write the user's comment on line `line` (1-based, new code) of `file` (relative to the review's `root`); without `text`, delete the one there. One comment for each line. `code` is the text of the line. Kept with the item until `finish` |
 | `finish` | `item`, `how`, `message` | End the review: see "Finish" below. `how` is `approve`, `request_changes`, `comment`, `send` or `commit`; `message` is the commit message. Runs beside the connection, as `propose` does |
 | `draft` | `item` | Write a commit message for the item's change: the `done` carries it as `text`. Runs beside the connection |
-| `applied` | `item`, `unit`, `hunks` | The client put proposed hunks into the files itself (an editor's own edit): they are marked `applied` and the change is read again. The server writes nothing. Without `hunks`: each open one |
-| `propose` | `item`, `unit` | Ask the agent for a proposed change. Runs beside the connection; the answer comes when the agent is done |
+| `applied` | `item`, `unit`, `hunks` | The client put proposed hunks into the files itself (an editor's own edit): the server marks them `applied` and reads the change again. The server writes no file. Without `hunks`: each open one |
+| `propose` | `item`, `unit` | Ask the agent for a proposed change. Runs beside the connection; the answer comes when the agent completes its work |
 | `subscribe` | `item` | Follow this item's review: the server sends a `state` with `review`, then `review` updates. Without `item`: the inbox alone again. A client that follows the item already gets the `state` again, and `Change::Opened` is not told a second time |
 | `editor` | `item`, `address` | An editor says where it listens (Neovim's `v:servername`) for the item it has open: the item's `editor`. Without `address`, or with an empty one, it takes that back. Kept for the connection: it goes when the connection ends, and it is not saved |
 | `shutdown` | | Stop the server |
@@ -104,21 +105,22 @@ Only the language server sends `note`.
 `comment`) posts the review to GitHub with `approve::post`, the head
 checked again first:
 
-- The verdict is the one in `how`. An approval of a head that is approved
-  already is an error. `request_changes` and `comment` with nothing to
-  say (no comment, no note, no suggested hunk) are an error.
+- The verdict is the one in `how`. A second approval of the same head
+  is an error. `request_changes` and `comment` with no content
+  (no comment and no note) are an error.
 - Each comment is an inline comment on its line when the diff of the pull
   request shows that line (`approve::right_hunks`), and there is room
   (50 inline comments). The others are lines of the summary:
   `- pay.py:99: text`.
-- Suggested hunks and unit notes go as before (`approve::plan`).
+- Unit notes go into the review as before (`approve::plan`). No action
+  sets a hunk to `suggested` now, so the review has no suggestions.
 - When GitHub refuses the inline comments, the summary goes alone, with
   each comment in it.
 
-The `message` of `done` says what was posted (`Changes requested on PR #7
+The `message` of `done` gives the result of the post (`Changes requested on PR #7
 on GitHub.`). Then the item leaves the inbox, with its comments. When
-`gh` fails, the answer is the error, nothing changes, and the pull
-request's page is opened.
+`gh` fails, the answer is the error, nothing changes, and the server
+opens the page of the pull request.
 
 `finish` with `send`, on a local change:
 
@@ -155,19 +157,21 @@ An event from the tree watch, the only sender of events:
 
 Rules for events:
 
-- An item is keyed by repository + worktree + branch, or by pull request.
+- The key of an item is repository + worktree + branch, or the pull
+  request.
   An event on a change that has an item updates that item.
 - No action sets an item's turn to `theirs` any more: `turn` is `yours`,
   and no fix round begins.
 - Events and opens of different items run beside each other; those of
-  one item run one at a time. A decision made while its review is built
-  is in the review that is built.
+  one item run one at a time. If the user makes a decision while the
+  server builds the review, the new review includes the decision.
 - When the change has nothing to review (a clean tree on the default
   branch), the answer has no `item`, and an item of that change leaves
   the inbox.
 - A pull request needs a clone: `repo`, else the repository of an item
   the inbox has whose remote matches. With none, or when the fetch fails,
-  the item is still made and its `problem` says why it has no review.
+  the server still makes the item, and its `problem` gives the reason
+  for the missing review.
 
 ### Server to client
 
@@ -175,7 +179,7 @@ The full state, after `hello`, after `subscribe`, and when a slow client
 fell behind:
 
 ```json
-{"type":"state","protocol":1,"build":"0.8.0","items":[{"id":"dce9fe6ee4a9","kind":"agent_work","key":{"by":"change","repo":"/work/repo","worktree":"/work/repo","branch":"feat/pay"},"title":"your changes","repo":"/work/repo","branch":"feat/pay","turn":"yours","counts":{"units":2,"close":0,"look":2,"routine":0,"accepted":0,"flagged":0,"described":0,"skipped":0},"prepared":"levels","fix_rounds":0,"agent":{"agent":"claude","session_id":"s1","cwd":"/work/repo"},"updated_at":"2026-12-04T14:58:06.933834Z"}],"review":{"item":"dce9fe6ee4a9","root":"/work/repo","base":"d680ce5d0db3b053ad488f4b423cd230c717062f","head":"WORKTREE","title":"your changes","units":[{"id":"pay.py::pay","file":"pay.py","symbol":"pay","kind":"function","status":"changed","old_range":{"start":1,"end":2},"new_range":{"start":3,"end":5},"level":"look","reasons":[],"decision":"pending","auto_accepted":false,"findings":[],"prep":"not_requested","changed":[{"start":4,"end":5}]}],"can_undo":false,"revision":3}}
+{"type":"state","protocol":1,"build":"0.8.0","items":[{"id":"dce9fe6ee4a9","kind":"agent_work","key":{"by":"change","repo":"/work/repo","worktree":"/work/repo","branch":"feat/pay"},"title":"your changes","repo":"/work/repo","branch":"feat/pay","turn":"yours","counts":{"units":2,"close":0,"look":2,"routine":0,"accepted":0,"flagged":0,"described":0,"skipped":0},"prepared":"levels","fix_rounds":0,"agent":{"agent":"claude","session_id":"s1","cwd":"/work/repo"},"updated_at":"2026-12-04T14:58:06.933834Z"}],"review":{"item":"dce9fe6ee4a9","root":"/work/repo","base":"d680ce5d0db3b053ad488f4b423cd230c717062f","head":"WORKTREE","title":"your changes","units":[{"id":"pay.py::pay","file":"pay.py","symbol":"pay","kind":"function","status":"changed","old_range":{"start":1,"end":2},"new_range":{"start":3,"end":5},"level":"look","reasons":[],"decision":"pending","auto_accepted":false,"findings":[],"prep":"not_requested","changed":[{"start":4,"end":5}]}],"revision":3}}
 ```
 
 Item fields:
@@ -184,22 +188,22 @@ Item fields:
 | --- | --- |
 | `kind` | `agent_work` (a local change), `review_requested` (a pull request) |
 | `key` | `{"by":"change","repo","worktree","branch"}` or `{"by":"pr","host","owner","repo","number"}` |
-| `repo` | Where the code is read: the worktree, or teer's checkout of the pull request |
+| `repo` | The location of the code: the worktree, or teer's checkout of the pull request |
 | `pr` | `{"url","owner","repo","number"}`, on a pull request |
 | `turn` | `yours`, `theirs` |
 | `counts` | `units` (all), `accepted`, `flagged`, and the units that still wait by level: `close`, `look`, `routine`. `described`: units the model described (`prep` is `ready`); `skipped`: units the model is not asked about |
 | `prepared` | `levels` (split and levels set, no model yet), `running`, `ready`, `failed` |
-| `fix_rounds` | How often what was flagged went out |
-| `agent` | `{"agent","session_id","cwd"}`: the agent that stopped here last |
+| `fix_rounds` | The number of fix rounds. No action starts a fix round now |
+| `agent` | `{"agent","session_id","cwd"}`. No event sets it now |
 | `problem` | Why the item has no review |
-| `sent` | Where what was flagged went with the last `send`, in words. Not set once the turn is back |
-| `editor` | The address of the editor that has the item open (action `editor`): the one that said so last, while it is connected |
+| `sent` | The destination of the last fix round, in words. No action sets it now |
+| `editor` | The address of the editor that has the item open (action `editor`): the editor that registered last, while it has a connection |
 | `updated_at` | When an event changed the item last |
 
 Items come sorted: your turn first, then the newest first.
 
 Review fields: `item`, `root` (the directory the units' files are in),
-`base` (the commit the change is compared with), `head` (a commit, or
+`base` (the commit that is the reference for the change), `head` (a commit, or
 `WORKTREE`), `title`, `units`, `revision`, `comments` (the
 user's comments, by file and line: `{"file","line","text","code"}`; left
 out when there is none).
@@ -223,7 +227,7 @@ Unit fields (`review.units`, most critical first):
 | `summary` | One line from the model, when prepared |
 | `findings` | `{"source","statement","marker","risk","lines":[{"side":"new","line":4}],"useful"}`. `source` is `statement`, `expensive to undo` or `not mentioned`; `marker` is `added`, `changed`, `removed` (empty when it is no statement); `risk` is `low`, `medium`, `high`; `useful` is the user's mark, left out when there is none |
 | `note` | `{"text","stale"}`; `stale`: the code changed since |
-| `proposal` | `{"summary","hunks":[{"file","lines","old","new","why","state"}]}`; `state` is `proposed`, `applied`, `suggested` |
+| `proposal` | `{"summary","hunks":[{"file","lines","old","new","why","state"}]}`; `state` is `proposed` or `applied`. No action sets `suggested` now |
 | `prep` | `not_requested`, `pending`, `ready`, `unavailable`, `skipped` |
 | `fix` | `sent`, `fixed`, `not_fixed`, for a unit of the last fix round |
 | `test` | `true` when the unit is test code, found from its path or its Rust test module (`units::whole::is_test_unit`). A client leaves it out of the list. Left out when it is not |
@@ -291,15 +295,17 @@ The split into units and the levels need no model: they are there when
 the item arrives. The model's statements wait:
 
 - `[prepare] when = "open"` (the default): until a client opens the item
-  (`subscribe`). Nothing is asked for an item that no client opened.
+  (`subscribe`). The server asks the model nothing for an item that no
+  client opened.
 - `[prepare] when = "quiet"`: until the change stayed the same for
   `fix_loop.quiet_seconds`, also with no client on it.
-- An item a client opens is described at once in both.
+- In the two modes, the model describes an item immediately when a
+  client opens it.
 
 What keeps the cost down: no model without `provider` in the config
 (`teer setup`), one run per item, `concurrency` model calls at a time
 over all items, no run for an item whose units are all routine until a
-client opens it, and a run for code that changed since is stopped.
+client opens it, and the server stops a run when its code changes.
 `Item.prepared` says how far the item is.
 
 ## Client library (`src/client.rs`)
@@ -392,7 +398,7 @@ pub enum Change {
   hold it.
 - `Change` carries item ids. A receiver that gets `Lagged` reads
   `items()` again.
-- `Change::Closed(item)` is told once each time a client that followed
+- The server tells `Change::Closed(item)` one time each time a client that followed
   the item follows another, follows none, or leaves. Other clients can
   still follow it. A `Change` does not say which client caused it.
 - `config_for(item)` is the config for the item's repository (see
@@ -401,8 +407,7 @@ pub enum Change {
   with (`gh`, the page opener); tests give stand-ins. `set_config_file`
   names the user's config file; `teer server` calls it once.
 - `apply(Action::Editor { .. })` answers an error: an editor registers
-  over its own connection. `apply` gives no `message`; the item's `sent`
-  has the same words.
+  over its own connection. `apply` gives no `message`.
 - The server calls `watch::spawn` and `prepare::spawn`
   once at start, each with a clone of the handle. A module's task ends on `handle.stopped()`.
 
@@ -445,10 +450,10 @@ concurrency = 6
 when = "open"
 ```
 
-`ServerHandle::config_for(item)` gives that config. The file is read
+`ServerHandle::config_for(item)` gives that config. It reads the file
 again on each call. An item whose repository has no table gets
-`config()`, the config of the start. A path is written as git reports it
-(absolute, symlinks resolved). Only the user's file is read, never a
+`config()`, the config of the start. Write a path as git reports it
+(absolute, symlinks resolved). teer reads only the user's file, and not a
 file in the repository: a pull request must not set what teer does with
 it.
 
@@ -462,7 +467,7 @@ today.
 | --- | --- |
 | `TEER_DATA_DIR` | The data dir. One server per data dir |
 | `TEER_CONFIG` | The config file |
-| `TEER_GH` | The `gh` program teer runs (the poll, a posted review), in place of `gh` on `PATH` |
+| `TEER_GH` | The `gh` program that teer runs (the list of pull requests, a posted review), in place of `gh` on `PATH` |
 
 The server reads `TEER_GH` when it starts, from the
 environment of the client that started it. Set them where that client runs, then `teer kill-server`.
@@ -496,8 +501,8 @@ Plain questions on stdin and stdout, each with its default in brackets
 3. The fast model: a number of the list, or a model's name.
 4. A test answer from that model. When none comes, it asks before it
    saves.
-5. The choice is saved to the config (`provider`, `prepare_model`); each
-   other setting stays.
+5. Setup saves the selection to the config (`provider`,
+   `prepare_model`). All other settings stay.
 6. When pi is installed without teer's extension: whether to add it
    (`send::pi::install`), so teer can send to a pi session.
 7. Neovim (`src/nvim.rs`): it says what it would write, and asks. The
@@ -505,7 +510,7 @@ Plain questions on stdin and stdout, each with its default in brackets
    directory, with the build in `VERSION`. Then one of: a new file
    `lua/plugins/teer.lua` in Neovim's config (lazy.nvim that reads
    `plugins`), a link in Neovim's package folder (no lazy.nvim), or only
-   the line to add. A file that is there is never changed.
+   the line to add. Setup does not change a file that exists.
    `teer server --print-socket` writes the files again when `VERSION` is
    not this build (`nvim::refresh`).
 
@@ -519,13 +524,13 @@ or `owner/repo#7`), the title, then what waits, parts joined by ` · `:
 ```
 yours   agent work        shop  your changes  1 close · 2 look · described 3 of 5 · fixed by the agent: 2
 theirs  review requested  acme/shop#7  Pay once  2 flagged
-yours   review received   acme/other#3  acme/other#3  teer knows no clone of acme/other: open the pull request from inside one
+yours   review requested  acme/other#3  acme/other#3  teer knows no clone of acme/other: open the pull request from inside one
 ```
 
 - What waits: the pending units by level, else `N flagged`, else `all
   decided`. An item with a `problem` shows the problem in its place, and
   no prepared part.
-- How far it is prepared: `levels only` (`prepared` is `levels`),
+- The prepare status: `levels only` (`prepared` is `levels`),
   `described 3 of 5` (`running`: `counts.described` of `counts.units`
   less `counts.skipped`), `not described` (`failed`), nothing when
   `ready`.
@@ -557,12 +562,11 @@ One task owns one file or directory.
   any more, and a client shows none of them.
 - A comment keeps its line number when the file changes above it. It
   has the text of its line (`code`) for the reader.
-- No client sends `editor`, so `Item.editor` is never set and no client
-  jumps into an editor that runs.
-- `teer lsp` puts a proposed hunk in as an edit of the editor and does
-  not send `applied`: the hunk stays `proposed` until the change is read
-  again.
-- `config()` is not read again while the server runs.
+- The Neovim plugin sends `editor`, but no client reads `Item.editor`.
+- No action sets a proposed hunk to `suggested`. A review that teer posts
+  has no GitHub suggestions.
+- No event sets `Item.agent`.
+- The server does not read `config()` again while it runs.
 - `editor` has one address per item: the editor that registered last.
 - A `Change` and an update do not say which client caused them.
 - A change made while a review is built again is kept as a restart

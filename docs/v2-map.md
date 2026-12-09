@@ -1,5 +1,7 @@
 # teer v2: code map (Phase 0)
 
+> **Status: historical.** This code map describes the rework of the terminal screen from November 2026. teer removed the terminal screen in December 2026, and Neovim is the review screen now. This document does not describe the current code. Refer to `README.md`, `FEATURES.md` and `docs/server.md`.
+
 Mapped on 2026-11-02 against `main` at `e394565`. No source file was changed. Read it next to `docs/v2-plan.md`: section numbers 1–10 follow Phase 0's list, section 11 is the test matrix you asked for, to be written once Phase 8 is done.
 
 All paths are under `src/` unless they start with `tests/` or `docs/`. Line numbers are from `e394565`.

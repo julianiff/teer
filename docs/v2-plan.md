@@ -1,5 +1,7 @@
 # teer v2: implementation workflow for Claude Code
 
+> **Status: historical.** This plan describes the rework of the terminal screen from November 2026. teer removed the terminal screen in December 2026, and Neovim is the review screen now. This document does not describe the current code. Refer to `README.md`, `FEATURES.md` and `docs/server.md`.
+
 2026-11-02 · @jul
 
 ## How to hand this off
