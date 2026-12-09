@@ -3,7 +3,6 @@
 //! here (`server::prepare` decides when that runs). Also what a client
 //! gets of a review: the wire types of [`crate::proto`].
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -293,17 +292,8 @@ pub fn take_newer(review: &mut Review, newer: &Review) {
     store::merge_previous(review, newer);
 }
 
-/// What [`proto::Action::Send`] sends of a review.
-pub enum Outgoing {
-    /// To the agent that wrote the change: the flagged `units`, and the
-    /// message that asks to fix them (the one `<space>M` sends).
-    Agent { units: Vec<String>, text: String },
-    /// To GitHub: the review of the pull request. `units` are the flagged
-    /// ones.
-    Pr { units: Vec<String>, post: Box<Post> },
-}
-
 /// A review to post on a pull request (`approve::post`).
+#[derive(Debug)]
 pub struct Post {
     pub pr: PrInfo,
     pub verdict: Verdict,
@@ -313,60 +303,40 @@ pub struct Post {
     pub flat_body: String,
 }
 
-/// What goes out of `review` now, or why nothing does.
-///
-/// A change of an agent: the flagged units with what teer found on each,
-/// the note and the proposed change. A pull request: its notes and
-/// suggested hunks as the terminal's finish sheet posts them, with the
-/// verdict the decisions give: something flagged requests changes, every
-/// unit accepted approves, else the notes go as a comment.
-pub fn outgoing(review: &Review) -> Result<Outgoing> {
-    let levels = assess_all(review);
-    let flagged: Vec<usize> = (0..review.units.len())
-        .filter(|&i| review.units[i].decision == Decision::Investigate)
-        .collect();
-    let units: Vec<String> = (flagged.iter())
-        .map(|&i| review.units[i].id.clone())
-        .collect();
-    let Some(pr) = &review.pr else {
-        if review.flow.fixing {
-            bail!("what is flagged is out already: take the turn back to send again");
-        }
-        if flagged.is_empty() {
-            bail!("nothing is flagged");
-        }
-        let found: Vec<(&Unit, Vec<String>)> = (flagged.iter())
-            .map(|&i| (&review.units[i], levels[i].reasons.clone()))
-            .collect();
-        let text = crate::notes::findings_prompt(review, &found, review.flow.round + 1);
-        return Ok(Outgoing::Agent { units, text });
-    };
+/// The review of a pull request to post with `verdict`
+/// ([`proto::Action::Finish`]): the user's comments on their lines, the
+/// notes and suggested hunks of the units as [`approve::plan`] places
+/// them. A comment whose line the PR diff does not show goes into the
+/// summary.
+pub fn post(review: &Review, comments: &[proto::Comment], verdict: Verdict) -> Result<Post> {
+    let pr = (review.pr.as_ref())
+        .context("this change is no pull request: send the comments to the agent, or commit")?;
+    let n = pr.number;
+    if verdict == Verdict::Approve && pr.is_approved() {
+        bail!("You approved PR #{n} at this head already.");
+    }
     // As clients list the units: most critical first.
+    let levels = assess_all(review);
     let mut order: Vec<usize> = (0..review.units.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(levels[i].level));
-    let waits = (review.units.iter()).any(|u| u.decision == Decision::Pending);
-    let says = !approve::collect_notes(review, &order).is_empty()
+    let says = !comments.is_empty()
+        || !approve::collect_notes(review, &order).is_empty()
         || !approve::collect_suggestions(review, &order).is_empty();
-    let n = pr.number;
-    let verdict = match (flagged.is_empty(), waits) {
-        (false, _) => Verdict::RequestChanges,
-        (true, false) if pr.is_approved() => bail!("You approved PR #{n} at this head already."),
-        (true, false) => Verdict::Approve,
-        (true, true) if says => Verdict::Comment,
-        (true, true) => bail!("nothing is flagged, and units still wait: there is nothing to post"),
-    };
+    if verdict != Verdict::Approve && !says {
+        bail!("there is nothing to post: write a comment with :TeerComment first");
+    }
     let intro = approve::intro_for(review);
-    let plan = approve::plan(review, &order, &intro, true);
-    let post = Post {
+    let mut plan = approve::plan(review, &order, &intro, true);
+    let room = approve::INLINE_MAX.saturating_sub(plan.inline.len());
+    let (inline, listed) = approve::line_comments(review, comments, room);
+    plan.inline.extend(inline);
+    let all: Vec<String> = comments.iter().map(approve::comment_line).collect();
+    Ok(Post {
         pr: pr.clone(),
         verdict,
-        body: plan.body,
+        body: approve::with_lines(&plan.body, &listed),
         inline: plan.inline,
-        flat_body: approve::plan(review, &order, &intro, false).body,
-    };
-    Ok(Outgoing::Pr {
-        units,
-        post: Box::new(post),
+        flat_body: approve::with_lines(&approve::plan(review, &order, &intro, false).body, &all),
     })
 }
 
@@ -419,7 +389,7 @@ fn lines(r: crate::review::model::Range) -> proto::Lines {
     }
 }
 
-fn unit(review: &Review, u: &Unit, level: proto::Level, answer: Option<&String>) -> UnitState {
+fn unit(review: &Review, u: &Unit, level: proto::Level) -> UnitState {
     let flow = &review.flow;
     let has = |ids: &[String]| ids.contains(&u.id);
     let fix = if flow.fixing && has(&flow.sent) {
@@ -523,8 +493,8 @@ fn unit(review: &Review, u: &Unit, level: proto::Level, answer: Option<&String>)
             Prep::Skipped => proto::Prep::Skipped,
         },
         fix,
-        answer: answer.cloned(),
         changed: changed_lines(review, u),
+        test: crate::units::whole::is_test_unit(&u.file, &u.symbol),
     }
 }
 
@@ -557,20 +527,19 @@ fn changed_lines(review: &Review, u: &Unit) -> Vec<proto::Lines> {
     runs
 }
 
-/// `review` as clients get it: its units most critical first, each with
-/// what the agent said about it (`answers`, by unit id). `revision` is
-/// the number of its last change.
+/// `review` as clients get it: its units most critical first. `revision`
+/// is the number of its last change.
 pub fn wire(
     item: &str,
     review: &Review,
-    answers: &BTreeMap<String, String>,
+    comments: &[proto::Comment],
     revision: u64,
 ) -> ReviewState {
     let mut units: Vec<UnitState> = review
         .units
         .iter()
         .zip(levels(review))
-        .map(|(u, l)| unit(review, u, l, answers.get(&u.id)))
+        .map(|(u, l)| unit(review, u, l))
         .collect();
     units.sort_by_key(|u| std::cmp::Reverse(u.level));
     ReviewState {
@@ -580,7 +549,7 @@ pub fn wire(
         head: review.head.clone(),
         title: review.title(),
         units,
-        can_undo: review.history.can_undo(),
         revision,
+        comments: comments.to_vec(),
     }
 }

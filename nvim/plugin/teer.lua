@@ -16,28 +16,28 @@ command('Teer', function(teer, args)
 end, {
   nargs = '?',
   complete = function()
-    return { 'inbox' }
+    return { 'prs', 'local', 'all', 'again' }
   end,
-  desc = 'teer: list the units of the review of this repository, or open the inbox',
+  desc = 'teer: pick a pull request or a local change of this repository to review',
 })
-command('TeerNextItem', function(teer)
-  teer.next_item()
-end, { desc = 'teer: open the next item that waits for you' })
 command('TeerNext', function(teer)
   teer.jump(1)
-end, { desc = 'teer: next unit that waits' })
+end, { desc = 'teer: next unit of the list' })
 command('TeerPrev', function(teer)
   teer.jump(-1)
-end, { desc = 'teer: previous unit that waits' })
-command('TeerAccept', function(teer)
-  teer.accept()
-end, { desc = 'teer: accept the unit under the cursor' })
-command('TeerFlag', function(teer)
-  teer.flag()
-end, { desc = 'teer: flag the unit under the cursor, or take the flag back' })
-command('TeerNote', function(teer, args)
-  teer.note(args.args)
-end, { nargs = '*', desc = 'teer: note on the unit under the cursor' })
+end, { desc = 'teer: previous unit of the list' })
+command('TeerComment', function(teer, args)
+  teer.comment(args.args)
+end, { nargs = '*', desc = 'teer: comment on the cursor line' })
+command('TeerFinish', function(teer, args)
+  teer.finish(args.args)
+end, {
+  nargs = '?',
+  complete = function()
+    return { 'approve', 'request', 'comment', 'send', 'commit' }
+  end,
+  desc = 'teer: finish the review: approve the pull request, send the comments to the agent, or commit',
+})
 command('TeerUseful', function(teer)
   teer.useful(true)
 end, { desc = 'teer: the finding is useful' })
@@ -64,4 +64,4 @@ command('TeerDrop', function(teer)
 end, { desc = 'teer: take the preview of the proposed change away' })
 command('TeerClose', function(teer, args)
   teer.close(args.bang)
-end, { bang = true, desc = 'teer: close the review; with ! the item leaves the inbox' })
+end, { bang = true, desc = 'teer: close the review; with ! the server forgets it and its comments' })

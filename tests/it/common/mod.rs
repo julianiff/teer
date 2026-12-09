@@ -3,9 +3,9 @@
 
 #![allow(dead_code)]
 
+pub mod model;
 pub mod run;
 pub mod sandbox;
-pub mod v2;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

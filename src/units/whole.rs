@@ -44,6 +44,70 @@ pub fn generated(path: &Path) -> Option<&'static str> {
     snapshot.then_some("test snapshot")
 }
 
+/// Whether `path` is test code, found from the path alone: a folder of
+/// tests (`tests`, `__tests__`, `spec`, `fixtures`, …) or a file named as
+/// a test (`pay_test.go`, `test_pay.py`, `pay.test.ts`, `pay.spec.ts`,
+/// `PayTest.java`, `PayTests.swift`, `conftest.py`). A client leaves such
+/// units out of the list: the reviewer reads what ships.
+pub fn is_test(path: &Path) -> bool {
+    const DIRS: [&str; 12] = [
+        "test",
+        "tests",
+        "__tests__",
+        "__snapshots__",
+        "spec",
+        "specs",
+        "testdata",
+        "fixtures",
+        "__fixtures__",
+        "__mocks__",
+        "e2e",
+        "cypress",
+    ];
+    let parts: Vec<String> = (path.components())
+        .map(|c| c.as_os_str().to_string_lossy().to_string())
+        .collect();
+    let Some((name, dirs)) = parts.split_last() else {
+        return false;
+    };
+    if dirs
+        .iter()
+        .any(|d| DIRS.contains(&d.to_ascii_lowercase().as_str()))
+    {
+        return true;
+    }
+    if name == "conftest.py" || name.ends_with(".snap") {
+        return true;
+    }
+    let stem = name.split('.').next().unwrap_or("");
+    let lower = stem.to_ascii_lowercase();
+    // `pay.test.ts`, `pay.spec.js`, `pay.e2e.ts`: a middle part says it.
+    let middle = name.split('.').skip(1).any(|part| {
+        matches!(
+            part.to_ascii_lowercase().as_str(),
+            "test" | "tests" | "spec" | "e2e"
+        )
+    }) && name.matches('.').count() >= 2;
+    middle
+        || lower.starts_with("test_")
+        || lower.ends_with("_test")
+        || lower.ends_with("_tests")
+        || lower.ends_with("_spec")
+        || (stem.len() > 4
+            && (stem.ends_with("Test") || stem.ends_with("Tests") || stem.ends_with("Spec")))
+}
+
+/// Whether the unit `symbol` of `path` is test code: the file is
+/// ([`is_test`]), or the unit is in a test module of a Rust file (`mod
+/// tests`, as `#[cfg(test)]` code is written).
+pub fn is_test_unit(path: &Path, symbol: &str) -> bool {
+    let in_module = path.extension().is_some_and(|e| e == "rs")
+        && symbol
+            .split("::")
+            .any(|part| matches!(part, "tests" | "test"));
+    in_module || is_test(path)
+}
+
 /// What kind of file this is, in words for the agent: "Markdown file".
 pub fn file_type(path: &Path) -> String {
     if let Some(what) = generated(path) {
@@ -212,6 +276,30 @@ mod tests {
             ("package.json", None),
         ] {
             assert_eq!(generated(Path::new(path)), want, "{path}");
+        }
+    }
+
+    #[test]
+    fn test_code_is_found_from_the_path() {
+        for (path, want) in [
+            ("tests/it/pr.rs", true),
+            ("src/__tests__/pay.ts", true),
+            ("pkg/pay_test.go", true),
+            ("app/test_pay.py", true),
+            ("web/pay.test.tsx", true),
+            ("web/pay.spec.ts", true),
+            ("src/PayTest.java", true),
+            ("Sources/PayTests.swift", true),
+            ("spec/pay_spec.rb", true),
+            ("conftest.py", true),
+            ("src/pay.rs", false),
+            ("src/latest.rs", false),
+            ("src/contest.py", false),
+            ("src/Test.java", false),
+            ("docs/testing.md", false),
+            ("src/attest/mod.rs", false),
+        ] {
+            assert_eq!(is_test(Path::new(path)), want, "{path}");
         }
     }
 

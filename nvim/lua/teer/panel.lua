@@ -19,14 +19,13 @@ local level_hl = {
 }
 --- In front of a line: its colour says the level or the risk.
 local BAR = '▌'
-local decision_text = { pending = 'waits', accepted = 'accepted', flagged = 'flagged' }
-local decision_hl = { pending = 'DiagnosticHint', accepted = 'DiagnosticOk', flagged = 'DiagnosticWarn' }
-local risk_hl = { high = 'DiagnosticError', medium = 'DiagnosticWarn', low = 'DiagnosticHint' }
-local fix_text = {
-  sent = 'with the agent now',
-  fixed = 'the agent changed it: check the fix',
-  not_fixed = 'the agent did not fix it',
+local level_text = {
+  close = 'needs a close look',
+  look = 'worth a look',
+  routine = 'routine',
+  same = 'no behavior change',
 }
+local risk_hl = { high = 'DiagnosticError', medium = 'DiagnosticWarn', low = 'DiagnosticHint' }
 
 --- Whether `finding` points at line `line` of the new file.
 function M.cites(finding, line)
@@ -106,16 +105,12 @@ function M.render(unit, line)
   add(unit.symbol, 'Function')
   add(('%s · %s'):format(unit.kind, unit.status), 'Comment')
   -- The colour of the bar is the level.
-  local decision = decision_text[unit.decision] or unit.decision
-  if unit.auto_accepted then
-    decision = decision .. ' by teer'
+  local level = level_text[unit.level] or unit.level
+  if unit.test then
+    level = level .. ' · test code'
   end
-  lines[#lines + 1] = BAR .. ' ' .. decision
-  hls[#hls + 1] = { #lines - 1, 0, #BAR, level_hl[unit.level] or 'Normal' }
-  hls[#hls + 1] = { #lines - 1, #BAR + 1, -1, decision_hl[unit.decision] or 'Normal' }
-  if unit.fix then
-    add(fix_text[unit.fix] or unit.fix, 'DiagnosticInfo')
-  end
+  lines[#lines + 1] = BAR .. ' ' .. level
+  hls[#hls + 1] = { #lines - 1, 0, -1, level_hl[unit.level] or 'Normal' }
 
   -- What points at the cursor line comes first.
   local here, rest = {}, {}
@@ -163,10 +158,6 @@ function M.render(unit, line)
       add('- ' .. reason, nil, 3)
     end
   end
-  if unit.note then
-    head(unit.note.stale and 'Your note (the code changed since)' or 'Your note')
-    add(unit.note.text, nil, 3)
-  end
   if unit.proposal then
     head('Proposed change')
     add(unit.proposal.summary, nil, 3)
@@ -176,10 +167,6 @@ function M.render(unit, line)
       add(('- %s:%s (%s) %s'):format(hunk.file, span, hunk.state, hunk.why), nil, 3)
     end
     add(':TeerPut puts it in · :TeerDrop drops it', 'Comment', 3)
-  end
-  if unit.answer and unit.answer ~= '' then
-    head("The agent's answer")
-    add(unit.answer, nil, 3)
   end
   if #(unit.findings or {}) == 0 and not short then
     add('')

@@ -180,7 +180,7 @@ function Client:take(msg)
       self.on_change('removed', u.item)
     end
   elseif msg.type == 'done' then
-    self:answer(msg['for'], { ok = true, item = msg.item, message = msg.message })
+    self:answer(msg['for'], { ok = true, item = msg.item, message = msg.message, text = msg.text })
   elseif msg.type == 'error' then
     if msg['for'] then
       self:answer(msg['for'], { ok = false, message = msg.message })
@@ -194,7 +194,7 @@ function Client:take(msg)
   end
 end
 
---- Write `action`. `on_answer(answer)` gets `{ ok, item, message }`;
+--- Write `action`. `on_answer(answer)` gets `{ ok, item, message, text }`;
 --- without it, the answer waits in `answers` for `act`. Returns the id.
 function Client:send(action, on_answer)
   local id = self.next_id

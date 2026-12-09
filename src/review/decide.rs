@@ -1,16 +1,13 @@
-//! Decisions, notes and undo on a review, with no screen around them: what
-//! the teer server applies for its clients. The same steps the terminal
-//! session makes (`session::App::decide_each`, `write_note`, `undo`), so a
-//! review decided through the server undoes and restores as one decided on
-//! the screen.
+//! Decisions and notes on a review, with no screen around them: what
+//! the teer server applies for its clients.
 
 use super::history::{Change, Note, NoteChange, Step};
 use super::model::{Decision, Review};
 
 /// Set each unit to its decision as one undo step. With `archive`, a unit
 /// this accepts puts away its note when the code changed since it was
-/// written ([`super::model::Unit::archive_note`]); the step holds that, so
-/// [`undo`] brings the note back. How many changed.
+/// written ([`super::model::Unit::archive_note`]); the step holds that.
+/// How many changed.
 pub fn decide(review: &mut Review, each: &[(String, Decision)], archive: bool) -> usize {
     let mut changes = Vec::new();
     let mut notes = Vec::new();
@@ -58,42 +55,6 @@ pub fn write_note(review: &mut Review, id: &str, text: &str) -> bool {
     true
 }
 
-/// Put back what the last step changed: the decisions, and the notes it
-/// put away or wrote. The step taken back, or `None` with nothing to undo.
-pub fn undo(review: &mut Review) -> Option<Step> {
-    let step = review.history.undo()?;
-    for n in step.notes.iter().rev() {
-        let Some(u) = review.unit_mut(&n.id) else {
-            continue;
-        };
-        if archives(&step, n) {
-            u.unarchive_note(&n.before.text, n.before.on.as_deref());
-        } else {
-            u.dive.note = n.before.text.clone();
-            u.dive.note_on = n.before.on.clone();
-        }
-    }
-    for c in step.changes.iter().rev() {
-        if let Some(u) = review.unit_mut(&c.id) {
-            u.decision = c.before;
-        }
-    }
-    // A useful mark goes back as it was, and the log says so.
-    for m in step.marks.iter().rev() {
-        review.set_useful(&m.id, &m.finding, m.before);
-    }
-    Some(step)
-}
-
-/// Whether note change `n` of `step` put a note away: the step accepted its
-/// unit and the note went.
-fn archives(step: &Step, n: &NoteChange) -> bool {
-    n.after == Note::default()
-        && step.changes.iter().any(|c| {
-            c.id == n.id && c.after == Decision::Accepted && c.before != Decision::Accepted
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,7 +81,7 @@ mod tests {
     }
 
     #[test]
-    fn a_decision_is_one_step_and_undo_takes_it_back() {
+    fn a_decision_is_one_step() {
         let mut r = review();
         let each = [
             ("a".to_string(), Decision::Accepted),
@@ -129,13 +90,10 @@ mod tests {
         assert_eq!(decide(&mut r, &each, true), 2);
         assert_eq!(decide(&mut r, &each, true), 0, "nothing changed");
         assert_eq!(r.history.undo.len(), 1);
-        assert!(undo(&mut r).is_some());
-        assert!(r.units.iter().all(|u| u.decision == Decision::Pending));
-        assert!(undo(&mut r).is_none());
     }
 
     #[test]
-    fn accepting_puts_a_note_on_changed_code_away_and_undo_brings_it_back() {
+    fn accepting_puts_a_note_on_changed_code_away() {
         let mut r = review();
         assert!(write_note(&mut r, "a", "why this?"));
         assert_eq!(r.units[0].dive.note_on.as_deref(), Some("now"));
@@ -143,9 +101,6 @@ mod tests {
         decide(&mut r, &[("a".to_string(), Decision::Accepted)], true);
         assert!(r.units[0].dive.note.is_empty());
         assert_eq!(r.units[0].dive.archived.len(), 1);
-        undo(&mut r);
-        assert_eq!(r.units[0].dive.note, "why this?");
-        assert!(r.units[0].dive.archived.is_empty());
         assert!(write_note(&mut r, "a", ""));
         assert_eq!(r.units[0].dive.note_on, None);
         assert!(!write_note(&mut r, "none", "x"));

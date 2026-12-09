@@ -9,9 +9,6 @@
 //! in a module of their own and reach the server only through
 //! [`ServerHandle`]. `docs/server.md` is the contract.
 
-pub mod alert;
-pub mod fixloop;
-pub mod github;
 pub mod inbox;
 pub mod prepare;
 pub mod reviews;
@@ -36,13 +33,14 @@ use crate::config::Config;
 use crate::fix::model::HunkState;
 use crate::pr::PrWorktree;
 use crate::proto::{
-    Action, AgentRef, Bye, Event, Item, ItemKey, Message, PROTOCOL_VERSION, Prepared, Request,
-    ReviewState, State, Target, Turn, Update,
+    Action, AgentRef, Bye, Comment, Event, Finish, Item, ItemKey, Message, PROTOCOL_VERSION,
+    Prepared, Request, ReviewState, State, Target, Update,
 };
+use crate::review::attention::assess_all;
 use crate::review::decide;
-use crate::review::model::{Decision, DiveKind, DiveResult, Review, SessionRef};
+use crate::review::model::{DiveKind, DiveResult, Review, SessionRef};
 use inbox::{Arrival, Cause, Entry, Inbox};
-use reviews::{Outgoing, Source, Stamp};
+use reviews::{Source, Stamp};
 use store::Paths;
 
 /// How a server is started.
@@ -82,8 +80,6 @@ pub enum Change {
     /// The model part of prepare is done for the item
     /// ([`ServerHandle::set_prepared`] with [`Prepared::Ready`]).
     Prepared(String),
-    /// The turn came to the user.
-    Turn(String),
     /// A client stopped following the item's review: it follows another,
     /// none, or it left.
     Closed(String),
@@ -138,13 +134,23 @@ impl Core {
 struct Reply {
     item: Option<String>,
     message: Option<String>,
+    /// Text for the user to keep (`Message::Done::text`).
+    text: Option<String>,
 }
 
 impl Reply {
     fn item(item: String) -> Reply {
         Reply {
             item: Some(item),
-            message: None,
+            ..Reply::default()
+        }
+    }
+
+    fn said(item: &str, message: String) -> Reply {
+        Reply {
+            item: Some(item.to_string()),
+            message: Some(message),
+            text: None,
         }
     }
 }
@@ -169,17 +175,14 @@ struct Shared {
     next_conn: AtomicU64,
     /// The number of the last change of any review.
     revision: AtomicU64,
-    /// What the loop without a human keeps between an agent's stop and
-    /// the round it starts.
-    fixloop: fixloop::State,
     /// Items a `send` is on its way for ([`Sending`]).
     sending: Mutex<HashSet<String>>,
 }
 
 /// A `send` of an item that is on its way: from its check that nothing is
 /// out to the round it begins, with the message to the agent in between.
-/// While it lives no second `send` of the item starts and the loop
-/// without a human begins no round on it, so what goes out goes once.
+/// While it lives no second `send` of the item starts, so what goes out
+/// goes once.
 struct Sending<'a> {
     handle: &'a ServerHandle,
     item: &'a str,
@@ -216,48 +219,19 @@ fn end_round(review: &mut Review, changed: &[String]) {
     review.flow.not_fixed = not_fixed;
 }
 
-/// A fix round begins with the units in `sent` that are still flagged
-/// (as `session::App::round_out` begins one).
-fn begin_round(review: &mut Review, sent: Vec<String>) {
-    let still =
-        |id: &String| (review.unit(id)).is_some_and(|u| u.decision == Decision::Investigate);
-    let sent: Vec<String> = sent.into_iter().filter(still).collect();
-    let flow = &mut review.flow;
-    flow.round += 1;
-    flow.fixing = true;
-    flow.fixed.clear();
-    flow.not_fixed.clear();
-    flow.sent = sent;
+/// Send `text` to the agent session that runs in `root` (the one that
+/// was active last, when there are several), as a message it reads like
+/// one typed to it. The session in words, or why it did not go.
+fn deliver_in(root: &std::path::Path, text: &str) -> std::result::Result<String, String> {
+    let sessions = crate::pick::sessions_in(root);
+    let target = (sessions.first()).ok_or("no agent session runs in this repository")?;
+    crate::send::deliver(&crate::send::Dirs::from_env(), target, text)?;
+    Ok(format!("{} session {}", target.agent.title(), target.name))
 }
 
-/// Send `text` to the session `agent` stopped in, as a message it reads
-/// like one typed to it. The session in words, or why it did not go.
-fn deliver(agent: Option<&AgentRef>, text: &str) -> std::result::Result<String, String> {
-    use crate::send::{Agent, Dirs, Target};
-    let by = agent.ok_or("teer knows no agent of this change")?;
-    let agent = match by.agent.as_str() {
-        "claude" => Agent::ClaudeCode,
-        "codex" => Agent::Codex,
-        "pi" => Agent::Pi,
-        other => {
-            return Err(format!(
-                "teer can't send to {}",
-                crate::util::sanitize(other)
-            ));
-        }
-    };
-    let id = (by.session_id.clone()).ok_or("the agent gave no session id when it stopped")?;
-    let target = Target {
-        agent,
-        name: id.chars().take(8).collect(),
-        id,
-        cwd: by.cwd.clone(),
-        status: String::new(),
-        active_at: 0,
-        socket: None,
-    };
-    crate::send::deliver(&Dirs::from_env(), &target, text)?;
-    Ok(format!("{} session {}", agent.title(), target.name))
+/// `3 comments`.
+fn count_comments(n: usize) -> String {
+    format!("{n} comment{}", if n == 1 { "" } else { "s" })
 }
 
 impl ServerHandle {
@@ -446,9 +420,9 @@ impl ServerHandle {
     /// The item's review, when the server holds it.
     fn review_now(&self, item: &str) -> Option<ReviewState> {
         let core = self.core();
-        let answers = &core.inbox.get(item)?.answers;
+        let entry = core.inbox.get(item)?;
         let open = core.open.get(item)?;
-        Some(reviews::wire(item, &open.review, answers, open.rev))
+        Some(reviews::wire(item, &open.review, &entry.comments, open.rev))
     }
 
     /// Read the item's review as the engine has it (`review::model`).
@@ -635,11 +609,7 @@ impl ServerHandle {
                 }
                 // Their work ends the round; on a pull request, new code
                 // with any event does.
-                let returned = match cause {
-                    Cause::Work => true,
-                    Cause::Requested | Cause::Received => !b.changed.is_empty(),
-                    Cause::User => false,
-                };
+                let returned = cause == Cause::Work;
                 if returned && review.flow.fixing {
                     end_round(&mut review, &b.changed);
                 }
@@ -704,22 +674,17 @@ impl ServerHandle {
                 Source::Repo { .. } => return Err(e),
             },
         };
-        let (id, came) = core.inbox.arrive(arrival);
+        let id = core.inbox.arrive(arrival);
         let described = described.or_else(|| core.named.get(&id).map(|n| n.1.clone()));
         if let (Some(body), Some(e)) = (described, core.inbox.get_mut(&id))
             && !body.trim().is_empty()
         {
             e.item.description = Some(body);
         }
-        // The loop without a human may take the item first: no turn comes yet.
-        let came = fixloop::arrived(self, &mut core, &id, came);
         self.save_inbox(&core);
         drop(core);
         self.tell(Change::Item(id.clone()));
         self.tell(Change::Review(id.clone()));
-        if came {
-            self.tell(Change::Turn(id.clone()));
-        }
         Ok(Some(id))
     }
 
@@ -728,22 +693,6 @@ impl ServerHandle {
     pub async fn emit(&self, event: Event) -> Result<Option<String>> {
         self.log(&format!("event: {}", serde_json::to_string(&event)?));
         match event {
-            Event::AgentStopped {
-                agent,
-                cwd,
-                session_id,
-            } => {
-                let by = AgentRef {
-                    agent,
-                    session_id,
-                    cwd: cwd.clone(),
-                };
-                let source = Source::Repo {
-                    dir: cwd,
-                    base: None,
-                };
-                fixloop::stopped(self, source, by, None).await
-            }
             Event::TreeQuiet { repo } => {
                 let source = Source::Repo {
                     dir: repo,
@@ -751,27 +700,6 @@ impl ServerHandle {
                 };
                 self.arrive(source, Cause::Work, None).await
             }
-            Event::ReviewRequested { pr, repo } => {
-                self.arrive(Source::Pr { url: pr, repo }, Cause::Requested, None)
-                    .await
-            }
-            Event::ReviewReceived { pr, repo } => {
-                self.arrive(Source::Pr { url: pr, repo }, Cause::Received, None)
-                    .await
-            }
-            Event::UserOpened { cwd } => {
-                let source = Source::Repo {
-                    dir: cwd,
-                    base: None,
-                };
-                self.arrive(source, Cause::User, None).await
-            }
-            Event::AgentWaits {
-                agent,
-                cwd,
-                session_id,
-                seconds,
-            } => fixloop::waits(self, agent, cwd, session_id, seconds).await,
         }
     }
 
@@ -794,27 +722,49 @@ impl ServerHandle {
                 done(id.context("there is nothing to review there")?)
             }
             Action::Close { item } => {
-                let mut core = self.core();
-                let gone = core.inbox.remove(&item);
-                gone.with_context(|| format!("no item {item}"))?;
-                core.open.remove(&item);
-                core.editors.retain(|e| e.item != item);
-                self.save_inbox(&core);
-                drop(core);
-                self.tell(Change::Removed(item.clone()));
+                self.close(&item)?;
                 done(item)
             }
-            Action::Accept { item, unit } => {
-                self.decide(&item, unit, Decision::Accepted).await?;
+            Action::Comment {
+                item,
+                file,
+                line,
+                text,
+                code,
+            } => {
+                let plain = !file.as_os_str().is_empty()
+                    && (file.components()).all(|c| matches!(c, std::path::Component::Normal(_)));
+                if !plain || line == 0 {
+                    bail!("a comment is on a line of a file of the repository");
+                }
+                self.with(&item, |_, entry| {
+                    entry
+                        .comments
+                        .retain(|c| !(c.file == file && c.line == line));
+                    if let Some(text) = text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+                    {
+                        let code = code.map(|c| crate::util::sanitize(c.trim()));
+                        entry.comments.push(Comment {
+                            file,
+                            line,
+                            text,
+                            code: code.filter(|c| !c.is_empty()),
+                        });
+                        (entry.comments).sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
+                    }
+                    Ok(())
+                })
+                .await?;
                 done(item)
             }
-            Action::Flag { item, unit } => {
-                self.decide(&item, unit, Decision::Investigate).await?;
-                done(item)
-            }
-            Action::Unflag { item, unit } => {
-                self.decide(&item, unit, Decision::Pending).await?;
-                done(item)
+            Action::Finish { item, how, message } => self.finish(&item, how, message).await,
+            Action::Draft { item } => {
+                let text = Some(self.draft(&item).await?);
+                Ok(Reply {
+                    item: Some(item),
+                    message: None,
+                    text,
+                })
             }
             Action::Note { item, unit, text } => {
                 self.with(&item, |review, _| {
@@ -846,70 +796,12 @@ impl ServerHandle {
                 .await?;
                 done(item)
             }
-            Action::Apply { item, unit, hunks } => {
-                self.put_in(&item, &unit, hunks, true).await?;
-                done(item)
-            }
             Action::Applied { item, unit, hunks } => {
-                self.put_in(&item, &unit, hunks, false).await?;
+                self.put_in(&item, &unit, hunks).await?;
                 done(item)
             }
             Action::Propose { item, unit } => {
                 self.propose(&item, &unit).await?;
-                done(item)
-            }
-            Action::Send { item } => {
-                let message = Some(self.send(&item).await?);
-                Ok(Reply {
-                    item: Some(item),
-                    message,
-                })
-            }
-            Action::Sent { item } => {
-                self.with(&item, |review, entry| {
-                    // The client's own save may be in already.
-                    if !review.flow.fixing {
-                        let flagged = (review.units.iter())
-                            .filter(|u| u.decision == Decision::Investigate)
-                            .map(|u| u.id.clone())
-                            .collect();
-                        begin_round(review, flagged);
-                    }
-                    entry.item.turn = Turn::Theirs;
-                    entry.item.sent = Some("sent by the terminal screen".to_string());
-                    entry.item.updated_at = chrono::Utc::now();
-                    Ok(())
-                })
-                .await?;
-                done(item)
-            }
-            Action::TakeBack { item } => {
-                self.with(&item, |review, entry| {
-                    review.flow.fixing = false;
-                    entry.item.turn = Turn::Yours;
-                    entry.item.sent = None;
-                    Ok(())
-                })
-                .await?;
-                done(item)
-            }
-            Action::Answer { item, unit, text } => {
-                self.with(&item, |review, entry| {
-                    if review.unit(&unit).is_none() {
-                        bail!("no unit {unit}");
-                    }
-                    entry.answers.insert(unit, text);
-                    Ok(())
-                })
-                .await?;
-                done(item)
-            }
-            Action::Undo { item } => {
-                self.with(&item, |review, _| {
-                    decide::undo(review).context("nothing to undo")?;
-                    Ok(())
-                })
-                .await?;
                 done(item)
             }
             Action::Subscribe { item: Some(item) } => {
@@ -937,29 +829,177 @@ impl ServerHandle {
                 self.tell(Change::Item(item.clone()));
                 done(item)
             }
-            Action::RequestReview { item, summary } => {
-                let source = {
-                    let core = self.core();
-                    let entry = core.inbox.get(&item);
-                    entry
-                        .with_context(|| format!("no item {item}"))?
-                        .source
-                        .clone()
-                };
-                let id = self.arrive(source, Cause::Work, None).await?;
-                let id = id.context("nothing is left to review in this item")?;
-                let mut core = self.core();
-                if let Some(e) = core.inbox.get_mut(&id) {
-                    e.item.summary = summary.filter(|s| !s.trim().is_empty());
-                }
-                self.save_inbox(&core);
-                drop(core);
-                self.tell(Change::Item(id.clone()));
-                done(id)
-            }
             Action::Shutdown => {
                 self.shutdown();
                 Ok(Reply::default())
+            }
+        }
+    }
+
+    /// Take the item out of the inbox, with its comments. Its saved
+    /// review stays.
+    fn close(&self, item: &str) -> Result<()> {
+        let mut core = self.core();
+        let gone = core.inbox.remove(item);
+        gone.with_context(|| format!("no item {item}"))?;
+        core.open.remove(item);
+        core.editors.retain(|e| e.item != item);
+        self.save_inbox(&core);
+        drop(core);
+        self.tell(Change::Removed(item.to_string()));
+        Ok(())
+    }
+
+    /// End the review of `item` ([`Action::Finish`]). What to tell the
+    /// user about it.
+    ///
+    /// A pull request: the review goes to GitHub with the verdict, the
+    /// comments on their lines; then the item leaves the inbox. A local
+    /// change: the comments go to the agent session that runs in the
+    /// repository (when none takes them, the answer carries the message),
+    /// or the reviewed files are committed and the change is read again.
+    async fn finish(&self, item: &str, how: Finish, message: Option<String>) -> Result<Reply> {
+        let _sending = self.sending(item)?;
+        let comments = {
+            let core = self.core();
+            let entry = core.inbox.get(item);
+            entry
+                .with_context(|| format!("no item {item}"))?
+                .comments
+                .clone()
+        };
+        let forget = |entry: &mut Entry| {
+            entry.comments.clear();
+            entry.item.updated_at = chrono::Utc::now();
+        };
+        let verdict = match how {
+            Finish::Approve => Some(Verdict::Approve),
+            Finish::RequestChanges => Some(Verdict::RequestChanges),
+            Finish::Comment => Some(Verdict::Comment),
+            Finish::Send | Finish::Commit => None,
+        };
+        if let Some(verdict) = verdict {
+            let post = (self.read(item, |r| reviews::post(r, &comments, verdict))).await??;
+            let tools = (self.0.tools.lock())
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let posted = crate::approve::post(
+                &tools,
+                &post.pr,
+                verdict,
+                post.body,
+                post.inline,
+                post.flat_body,
+            );
+            let line = posted.await.map_err(|why| anyhow!(why))?;
+            // Saved with the review: the next one of this head knows.
+            self.with(item, |review, entry| {
+                if verdict == Verdict::Approve
+                    && let Some(p) = review.pr.as_mut()
+                {
+                    p.approved_head = p.head_sha.clone();
+                }
+                forget(entry);
+                Ok(())
+            })
+            .await?;
+            self.close(item)?;
+            return Ok(Reply::said(item, line));
+        }
+        let review = self.read(item, Review::clone).await?;
+        if review.pr.is_some() {
+            bail!("this is a pull request: approve it, request changes or comment");
+        }
+        let root = review.repo_root.clone();
+        if how == Finish::Send {
+            if comments.is_empty() {
+                bail!("there is no comment to send: write one with :TeerComment");
+            }
+            let text = crate::notes::comments_prompt(&review, &comments);
+            let n = count_comments(comments.len());
+            let went = {
+                let text = text.clone();
+                blocking(move || Ok(deliver_in(&root, &text))).await?
+            };
+            self.with(item, |_, entry| {
+                forget(entry);
+                Ok(())
+            })
+            .await?;
+            return Ok(match went {
+                Ok(to) => Reply::said(
+                    item,
+                    format!("Sent {n} to {to}. Run :Teer again when the agent is done."),
+                ),
+                Err(why) => {
+                    self.log(&format!("finish {item}: {why}"));
+                    Reply {
+                        item: Some(item.to_string()),
+                        message: Some(format!("No agent session took {n} ({why}).")),
+                        text: Some(text),
+                    }
+                }
+            });
+        }
+        let message = message.unwrap_or_default();
+        let outcome = blocking(move || {
+            use crate::commit::{Io, check_anyway, run_commit};
+            let paths = check_anyway(&review).map_err(|r| anyhow!(r.text(":Teer")))?;
+            Ok(run_commit(&root, &paths, &message, Io::Capture))
+        })
+        .await?;
+        let short = match outcome {
+            crate::commit::Outcome::Committed { short } => short,
+            crate::commit::Outcome::Failed { code, output } => {
+                bail!(crate::commit::failure_status(code, &output))
+            }
+            crate::commit::Outcome::Refused(why) => bail!(why),
+        };
+        // The files are committed: what is left of the change, if anything.
+        let source = self.with(item, |_, entry| {
+            forget(entry);
+            Ok(entry.source.clone())
+        });
+        let left = self.arrive(source.await?, Cause::User, None).await?;
+        let rest = match left {
+            Some(_) => " The branch has more to review: :Teer lists it.",
+            None => "",
+        };
+        Ok(Reply::said(item, format!("Committed {short}.{rest}")))
+    }
+
+    /// A commit message for the change of `item`: the agent's, written
+    /// from the units and the repository's last subjects; the plain
+    /// `Update <files>` one when no agent answers in time.
+    async fn draft(&self, item: &str) -> Result<String> {
+        let (input, plain, session, is_pr) = self
+            .read(item, |r| {
+                let levels = assess_all(r);
+                let mut order: Vec<usize> = (0..r.units.len()).collect();
+                order.sort_by_key(|&i| std::cmp::Reverse(levels[i].level));
+                let plain = crate::commit::template_message(
+                    &crate::commit::file_names(r),
+                    &crate::commit::summaries(r, &order),
+                );
+                let session = r.agent_session.clone().unwrap_or_else(|| {
+                    SessionRef::fresh(self.0.config.provider().name(), r.repo_root.clone())
+                });
+                let input = crate::commit::draft_input(r, &order);
+                (input, plain, session, r.pr.is_some())
+            })
+            .await?;
+        let (repo, cfg) = (input.repo.clone(), self.config_for(item));
+        let agent =
+            blocking(move || Ok(crate::start::discover_agent(&repo, is_pr, &cfg).ok())).await?;
+        let Some(agent) = agent else {
+            return Ok(plain);
+        };
+        let wait = crate::commit::DRAFT_TIMEOUT;
+        match crate::commit::draft_message(agent.adapter, session, input, wait).await {
+            Ok(message) => Ok(message),
+            Err(why) => {
+                self.log(&format!("draft {item}: {why}"));
+                Ok(plain)
             }
         }
     }
@@ -980,130 +1020,24 @@ impl ServerHandle {
         }
     }
 
-    /// Give the turn away: what is flagged goes to the agent that wrote
-    /// the change, or the review goes to the pull request on GitHub
-    /// ([`reviews::outgoing`]). What to tell the user about it.
-    ///
-    /// The agent's session gets the message when teer can reach it
-    /// (`send::deliver`). When it can't, the turn is theirs all the same:
-    /// the agent gets what is flagged with the teer MCP tool `flagged`.
-    /// A review that GitHub does not take changes nothing.
-    async fn send(&self, item: &str) -> Result<String> {
-        let _sending = self.sending(item)?;
-        match self.read(item, reviews::outgoing).await?? {
-            Outgoing::Agent { units, text } => {
-                let agent = self.item(item).and_then(|i| i.agent);
-                let went = blocking(move || Ok(deliver(agent.as_ref(), &text))).await?;
-                let n = crate::session::flow::flagged(units.len());
-                let (sent, said) = match went {
-                    Ok(to) => (
-                        format!("sent to {to}"),
-                        format!("Sent {n} to {to}. teer checks the changes when the agent stops."),
-                    ),
-                    Err(why) => {
-                        self.log(&format!("send {item}: {why}"));
-                        (
-                            format!(
-                                "not sent ({why}): the agent gets it with the teer MCP tool `flagged`"
-                            ),
-                            format!(
-                                "No agent session took {n} ({why}). It is the agent's turn: it gets them with the teer MCP tool `flagged`."
-                            ),
-                        )
-                    }
-                };
-                self.with(item, |review, entry| {
-                    begin_round(review, units);
-                    entry.item.turn = Turn::Theirs;
-                    entry.item.sent = Some(sent);
-                    entry.item.updated_at = chrono::Utc::now();
-                    Ok(())
-                })
-                .await?;
-                Ok(said)
-            }
-            Outgoing::Pr { units, post } => {
-                let tools = self
-                    .0
-                    .tools
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                let verdict = post.verdict;
-                let post = *post;
-                let posted = crate::approve::post(
-                    &tools,
-                    &post.pr,
-                    verdict,
-                    post.body,
-                    post.inline,
-                    post.flat_body,
-                );
-                let line = posted.await.map_err(|why| anyhow!(why))?;
-                self.with(item, |review, entry| {
-                    match verdict {
-                        Verdict::Approve => {
-                            if let Some(p) = review.pr.as_mut() {
-                                p.approved_head = p.head_sha.clone();
-                            }
-                        }
-                        // The author has what is flagged: a fix round.
-                        Verdict::RequestChanges => begin_round(review, units),
-                        Verdict::Comment => {}
-                    }
-                    entry.item.turn = Turn::Theirs;
-                    entry.item.sent = Some(line.clone());
-                    entry.item.updated_at = chrono::Utc::now();
-                    Ok(())
-                })
-                .await?;
-                Ok(line)
-            }
-        }
-    }
-
     /// Take the one `send` item `item` can have on its way.
     fn sending<'a>(&'a self, item: &'a str) -> Result<Sending<'a>> {
         let mut sending = self.0.sending.lock().unwrap_or_else(|e| e.into_inner());
         if !sending.insert(item.to_string()) {
-            bail!("what is flagged goes out now: wait for it");
+            bail!("the review is being finished: wait for it");
         }
         Ok(Sending { handle: self, item })
     }
 
-    /// A `send` of `item` is on its way.
-    fn is_sending(&self, item: &str) -> bool {
-        let sending = self.0.sending.lock().unwrap_or_else(|e| e.into_inner());
-        sending.contains(item)
-    }
-
-    /// Set unit `unit` to `d` as one undo step.
-    async fn decide(&self, item: &str, unit: String, d: Decision) -> Result<()> {
-        self.with(item, |review, _| {
-            if review.unit(&unit).is_none() {
-                bail!("no unit {unit}");
-            }
-            decide::decide(review, &[(unit, d)], d == Decision::Accepted);
-            Ok(())
-        })
-        .await
-    }
-
-    /// Put proposed hunks of a unit into the working tree and read the
-    /// change again; on a pull request, keep them as suggestions and flag
-    /// the unit (as `session::App::suggest_hunks`). Without `write`, the
-    /// client wrote the hunks itself: they are marked as put in.
-    async fn put_in(&self, item: &str, unit: &str, hunks: Vec<usize>, write: bool) -> Result<()> {
-        let (root, proposal, is_pr) = self
+    /// The client wrote proposed hunks of a unit into the working tree
+    /// itself: mark them as put in and read the change again.
+    async fn put_in(&self, item: &str, unit: &str, hunks: Vec<usize>) -> Result<()> {
+        let proposal = self
             .read(item, |r| {
                 let fix = r
                     .unit(unit)
                     .and_then(|u| u.dive.results.get(&DiveKind::Fix));
-                (
-                    r.repo_root.clone(),
-                    fix.and_then(|d| d.proposal.clone()),
-                    r.pr.is_some(),
-                )
+                fix.and_then(|d| d.proposal.clone())
             })
             .await?;
         let proposal = proposal.context("there is no proposed change on this unit")?;
@@ -1118,40 +1052,20 @@ impl ServerHandle {
         if let Some(&i) = hunks.iter().find(|&&i| i >= proposal.hunks.len()) {
             bail!("not put in: there is no proposed hunk {}", i + 1);
         }
-        let is_pr = is_pr && write;
-        let state = if is_pr {
-            HunkState::Suggested
-        } else if !write {
-            HunkState::Applied
-        } else {
-            let hunks = hunks.clone();
-            blocking(move || {
-                crate::fix::apply::apply(&root, &proposal, &hunks)
-                    .map_err(|e| anyhow!("not put in: {e}"))
-            })
-            .await?;
-            HunkState::Applied
-        };
         let source = self
             .with(item, |review, entry| {
                 if let Some(p) = review.proposal_mut(unit) {
                     for &i in &hunks {
                         if let Some(h) = p.hunks.get_mut(i) {
-                            h.state = state;
+                            h.state = HunkState::Applied;
                         }
                     }
-                }
-                let pending = (review.unit(unit)).is_some_and(|u| u.decision == Decision::Pending);
-                if is_pr && pending {
-                    decide::decide(review, &[(unit.to_string(), Decision::Investigate)], false);
                 }
                 Ok(entry.source.clone())
             })
             .await?;
-        if !is_pr {
-            // The code changed: the review is of what is there now.
-            self.arrive(source, Cause::User, None).await?;
-        }
+        // The code changed: the review is of what is there now.
+        self.arrive(source, Cause::User, None).await?;
         Ok(())
     }
 
@@ -1269,7 +1183,6 @@ pub async fn start(opts: Options) -> Result<Running> {
         config_file: OnceLock::new(),
         next_conn: AtomicU64::new(1),
         revision: AtomicU64::new(0),
-        fixloop: fixloop::State::default(),
         sending: Mutex::new(HashSet::new()),
     }));
     handle.log(&format!(
@@ -1279,10 +1192,7 @@ pub async fn start(opts: Options) -> Result<Running> {
         handle.items().len()
     ));
     watch::spawn(handle.clone());
-    github::spawn(handle.clone());
     prepare::spawn(handle.clone());
-    fixloop::spawn(handle.clone());
-    alert::spawn(handle.clone());
     let done = tokio::spawn(accept(handle.clone(), listener));
     Ok(Running { handle, done })
 }
@@ -1382,11 +1292,7 @@ impl Conn {
             Change::Review(id) if self.following.as_deref() == Some(&id) => (self.handle)
                 .review_now(&id)
                 .map(|review| Update::Review { review }),
-            Change::Review(_)
-            | Change::Opened(_)
-            | Change::Prepared(_)
-            | Change::Turn(_)
-            | Change::Closed(_) => None,
+            Change::Review(_) | Change::Opened(_) | Change::Prepared(_) | Change::Closed(_) => None,
         };
         match update {
             Some(update) => send(&mut self.w, &Message::Update { update }).await,
@@ -1417,10 +1323,15 @@ impl Conn {
 /// The answer to request `id`.
 fn answer(id: u64, result: Result<Reply>) -> Message {
     match result {
-        Ok(Reply { item, message }) => Message::Done {
+        Ok(Reply {
+            item,
+            message,
+            text,
+        }) => Message::Done {
             r#for: id,
             item,
             message,
+            text,
         },
         Err(e) => Message::Error {
             r#for: Some(id),
@@ -1534,7 +1445,7 @@ async fn request(
                 id,
                 item.map(|item| Reply {
                     item,
-                    message: None,
+                    ..Reply::default()
                 }),
             )
         }
@@ -1542,7 +1453,7 @@ async fn request(
         // connection goes on while it runs.
         Ok(Request::Action {
             id,
-            action: action @ (Action::Propose { .. } | Action::Send { .. }),
+            action: action @ (Action::Propose { .. } | Action::Finish { .. } | Action::Draft { .. }),
         }) => {
             let (late, conn) = (late.clone(), conn.id);
             tokio::spawn(async move {

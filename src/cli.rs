@@ -9,15 +9,12 @@ use clap::{Parser, Subcommand};
 use crate::client::{Blocking, Endpoint};
 use crate::config::{Config, Provider};
 use crate::git::{self, Target};
-use crate::keymap::{Action, Keymap};
 use crate::proto::{ClientKind, Item, ItemKey, Prepared, Turn};
 use crate::review::model::{BranchNames, Review, SessionRef};
 use crate::review::{BuildOptions, build_review, store};
 use crate::start::{
     discover_agent, nothing_to_review, pr_base_ref, pr_url, prepare_all, session_by_id,
-    writer_session,
 };
-use crate::tui::setup::{Ended, Opened};
 use crate::util::sanitize;
 
 pub const TAGLINE: &str = "teer: the essence of every revision.";
@@ -27,13 +24,13 @@ pub const TAGLINE: &str = "teer: the essence of every revision.";
     name = "teer",
     about = TAGLINE,
     long_about = "teer: the essence of every revision.\n\n\
-Review code changes by what they mean instead of by their lines. An agent prepares the review \
-underneath (Claude Code or Codex; teer asks which on the first start, \
-`teer setup` changes it); you read it in the terminal.\n\n\
-Plain `teer` works out what to review: your uncommitted changes (staged, unstaged or untracked); \
-with none, this branch since its base; on the default branch with none, there is nothing to review.",
-    after_help = "Examples:\n  teer                 review your changes, or this branch since its base\n  teer --base main     review this branch since main\n  teer <url>           review a GitHub pull request of this repository (fetched with git)\n  teer 482             review pull request #482 of this repository\n  teer --no-agent      review without an agent: no change statements, no questions\n  teer --json          print the prepared review as JSON and exit\n  teer notes           print your notes from the last review as Markdown, for an agent\n  teer ls              print the inbox: the changes that wait for you\n  teer status          the inbox in one line, for a status line\n\nConfig: ~/.config/teer/config.toml   Data: ~/.local/share/teer/",
-    override_usage = "teer [--base <REF>] [--no-agent] [--json]\n       teer <URL>\n       teer notes",
+Review code changes by what they mean instead of by their lines. A background server holds the \
+changes that wait for you; an agent prepares each review underneath (Claude Code or Codex; \
+`teer setup` picks it). The review screen is `:Teer` in Neovim.\n\n\
+Plain `teer` prints the inbox, as `teer ls` does. `teer --json` prints the review of your \
+uncommitted changes (staged, unstaged or untracked); with none, of this branch since its base.",
+    after_help = "Examples:\n  teer                 print the inbox: the changes that wait for you\n  teer --json          print the prepared review as JSON and exit\n  teer --json --base main     the review of this branch since main\n  teer --json <url>    the review of a GitHub pull request of this repository (fetched with git)\n  teer --json 482      the review of pull request #482 of this repository\n  teer --json --no-agent      without an agent: no change statements\n  teer notes           print your notes from the last review as Markdown, for an agent\n  teer setup           pick the agent and its model, install the agent hooks\n\nConfig: ~/.config/teer/config.toml   Data: ~/.local/share/teer/",
+    override_usage = "teer\n       teer --json [--base <REF>] [--no-agent] [URL]\n       teer notes",
     disable_version_flag = true,
     disable_help_subcommand = true
 )]
@@ -41,26 +38,27 @@ pub struct Args {
     #[command(subcommand)]
     pub command: Option<Command>,
 
-    /// A pull request to review: its URL, or its number in this repository.
+    /// With `--json`: a pull request to review, by its URL or its number in
+    /// this repository.
     #[arg(value_name = "URL")]
     pub target: Option<String>,
 
-    /// Review this branch since its merge base with REF, instead of the base
-    /// teer finds (the pull request's, else origin/HEAD, else main or master).
+    /// With `--json`: review this branch since its merge base with REF, instead
+    /// of the base teer finds (the pull request's, else origin/HEAD, else main
+    /// or master).
     #[arg(long, value_name = "REF")]
     pub base: Option<String>,
 
-    /// The Claude Code session to ask (a throwaway fork of it) and hand the
-    /// notes to, instead of the one teer finds: the newest session in this
-    /// repository that edited the changed files in the last 24 hours.
+    /// With `--json`: the Claude Code session to ask (a throwaway fork of it),
+    /// instead of a fresh one.
     #[arg(global = true, long, value_name = "ID", hide = true)]
     pub session: Option<String>,
 
-    /// Print the prepared review as JSON and exit (no TUI).
+    /// Print the prepared review as JSON and exit. With `ls`: the items as JSON.
     #[arg(global = true, long)]
     pub json: bool,
 
-    /// Review without an agent: no change statements, no questions.
+    /// With `--json`: review without an agent: no change statements.
     #[arg(global = true, long)]
     pub no_agent: bool,
 
@@ -72,13 +70,6 @@ pub struct Args {
     /// Print version. Hidden, as `-C` is.
     #[arg(short = 'V', long, hide = true)]
     pub version: bool,
-}
-
-/// What `teer mcp` does in place of serving.
-#[derive(Debug, Clone, Subcommand)]
-pub enum McpCommand {
-    /// Print the entry for an MCP client's config file: this teer, run as `teer mcp`.
-    Config,
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -96,31 +87,35 @@ pub enum Command {
         #[arg(value_name = "URL")]
         url: Option<String>,
     },
-    /// Pick what prepares reviews and its models; teer asks this on the first start.
+    /// Pick what prepares reviews and its model.
     ///
-    /// Claude Code (`claude -p`) or Codex (`codex exec`) headless. Then the fast model, which
-    /// describes every change. The choice goes to the config.
-    #[command(hide = true)]
+    /// Asks line by line: Claude Code (`claude -p`) or Codex (`codex exec`) headless, then
+    /// the fast model, which describes every change. The choice goes to the config. It
+    /// also says what it finds of git and gh.
     Setup,
-    /// Print the inbox: the changes that wait for you.
+    /// Print the reviews the teer server holds.
     ///
-    /// One row for each item: whose turn it is, the kind, the place, the title, and
-    /// what waits. Your turn comes first. `--json` prints the items for a script.
-    /// Starts the teer server when none runs.
+    /// One row for each change you opened and did not finish: the place, the title, and
+    /// its units by level. `--json` prints the items for a script. Starts the teer server
+    /// when none runs.
     Ls,
-    /// Print the inbox in one line, for a status line.
+    /// Print the pull requests of this repository that ask for your review.
     ///
-    /// `3 · 1 close · 1 fixed`: the items that wait for you, how many of them need a
-    /// close look, and how many are a fix that came back. Prints nothing when none
-    /// waits. Starts no server: without one it reads the saved inbox.
-    Status,
+    /// Asks `gh`, each time. `--json` prints them for a script: the Neovim plugin
+    /// lists them in `:Teer`.
+    Prs,
+    /// Print the local changes of this repository.
+    ///
+    /// Each worktree with uncommitted files, or on a branch its base does not have,
+    /// and the agent that runs there. `--json` prints them for a script.
+    Changes,
     /// Stop the teer server.
     ///
     /// Its state is saved. The next client starts it again.
     KillServer,
     /// Run the teer server in this terminal.
     ///
-    /// The server holds the inbox and the reviews, and clients attach to it. You do
+    /// The server builds and holds the reviews, and clients attach to it. You do
     /// not need this command: the first client starts the server in the background.
     Server {
         /// Run in the background's way: log to the file only, and stay up when the
@@ -139,35 +134,6 @@ pub enum Command {
     /// It shows the review of that repository: findings as diagnostics, decisions as
     /// code actions.
     Lsp,
-    /// Run the MCP server, for an agent.
-    ///
-    /// Your agent starts it, over stdio: `claude mcp add teer -- teer mcp`. The agent
-    /// reads the inbox, a review and what you flagged, and says what it did.
-    /// `teer mcp config` prints the block for an MCP client's config file.
-    Mcp {
-        #[command(subcommand)]
-        command: Option<McpCommand>,
-    },
-    /// Tell the teer server that an agent stopped. Hidden: the agent's hook runs it
-    /// (`teer setup` installs the hooks).
-    #[command(hide = true)]
-    Notify {
-        /// The agent that stopped.
-        #[arg(long, value_parser = crate::notify::AGENTS)]
-        agent: String,
-        /// Where it worked, instead of the current directory.
-        #[arg(long, value_name = "DIR")]
-        cwd: Option<PathBuf>,
-        /// Its session id, to send a fix back to.
-        #[arg(long, value_name = "ID")]
-        session: Option<String>,
-        /// Wait this long for a finding to give back to the agent.
-        #[arg(long, value_name = "SECONDS")]
-        wait: Option<u64>,
-        /// What the agent hands its notify program: one JSON argument (Codex).
-        #[arg(value_name = "JSON")]
-        payload: Option<String>,
-    },
     /// Print the help, or a command's (`teer help pr`). Hidden: `--help`
     /// says it.
     #[command(hide = true)]
@@ -178,7 +144,7 @@ pub enum Command {
     /// Print which kinds of finding you marked useful or not useful.
     ///
     /// A table by the finding's source and risk: marked, useful, not useful, percent
-    /// useful. `+` and `-` in a review set the marks. `--json` prints the numbers.
+    /// useful. The review screen sets the marks. `--json` prints the numbers.
     Useful,
 }
 
@@ -202,49 +168,6 @@ pub fn version_text() -> String {
     format!("{TAGLINE} (v{})", env!("CARGO_PKG_VERSION"))
 }
 
-/// The screens teer opens on the terminal: setup and the review. [`Terminal`]
-/// draws them; tests stand in for the user.
-#[async_trait::async_trait(?Send)]
-pub trait Screens {
-    /// The setup screen, opened from `opened`, until it is left; `None` when
-    /// there is no terminal to show it on.
-    async fn setup(
-        &self,
-        cfg: Config,
-        path: &Path,
-        opened: Opened,
-        keys: Keymap,
-    ) -> Result<Option<Ended>>;
-
-    /// The review, until the user leaves it.
-    async fn review(&self, launch: crate::start::Launch) -> Result<()>;
-}
-
-/// The screens on the terminal teer runs in.
-pub struct Terminal;
-
-#[async_trait::async_trait(?Send)]
-impl Screens for Terminal {
-    async fn setup(
-        &self,
-        cfg: Config,
-        path: &Path,
-        opened: Opened,
-        keys: Keymap,
-    ) -> Result<Option<Ended>> {
-        if !crate::tui::setup::can_run() {
-            return Ok(None);
-        }
-        crate::tui::setup::run(cfg, path, opened, keys)
-            .await
-            .map(Some)
-    }
-
-    async fn review(&self, launch: crate::start::Launch) -> Result<()> {
-        crate::tui::run(launch).await
-    }
-}
-
 /// What a start reviews, worked out before anything is asked or built.
 enum Start {
     /// The repository: its changes, or its branch ([`git::detect`]).
@@ -254,14 +177,12 @@ enum Start {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    run_on(args, &store::config_path(), &Terminal).await
+    run_on(args, &store::config_path()).await
 }
 
 /// One row of `teer ls`: whose turn, the kind, where, the title, and
 /// what waits (or why there is no review), then how far the item is
-/// prepared when the model part is not done, and the fix rounds: the
-/// reviewer's own, then the ones teer started with no human
-/// ([`Item::auto_fix`]).
+/// prepared when the model part is not done, and the fix rounds.
 fn ls_row(item: &Item) -> String {
     let turn = match item.turn {
         Turn::Yours => "yours",
@@ -304,13 +225,8 @@ fn ls_row(item: &Item) -> String {
     if let Some(prepared) = prepared {
         what.push_str(&format!(" · {prepared}"));
     }
-    let by_teer = item.auto_fix.as_ref().map_or(0, |a| a.rounds);
-    let own = item.fix_rounds.saturating_sub(by_teer);
-    if own > 0 {
-        what.push_str(&format!(" · fixed by the agent: {own}"));
-    }
-    if by_teer > 0 {
-        what.push_str(&format!(" · teer's own fix rounds: {by_teer}"));
+    if item.fix_rounds > 0 {
+        what.push_str(&format!(" · fixed by the agent: {}", item.fix_rounds));
     }
     format!(
         "{turn:<6}  {:<16}  {}  {}  {}",
@@ -333,21 +249,6 @@ pub fn print_inbox(ep: &Endpoint, json: bool) -> Result<()> {
         for item in items {
             println!("{}", ls_row(item));
         }
-    }
-    Ok(())
-}
-
-/// `teer status`: [`crate::server::alert::status_line`] of the inbox at
-/// `ep`, from the server when one runs, else from what it saved.
-pub fn print_status(ep: &Endpoint) -> Result<()> {
-    let items = match Blocking::attach(ep, ClientKind::Cli)? {
-        Some(client) => client.state().items.clone(),
-        None => (crate::server::store::load(&ep.paths.inbox()).into_iter())
-            .map(|e| e.item)
-            .collect(),
-    };
-    if let Some(line) = crate::server::alert::status_line(&items) {
-        println!("{line}");
     }
     Ok(())
 }
@@ -388,8 +289,16 @@ async fn serve(path: &Path, detach: bool) -> Result<()> {
     Ok(())
 }
 
-/// [`run`] with the config at `path`, opening `screens`.
-pub async fn run_on(args: Args, path: &Path, screens: &dyn Screens) -> Result<()> {
+/// The directory a command works in: `-C`, else the current one.
+fn here(args: &Args) -> Result<PathBuf> {
+    match &args.dir {
+        Some(d) => Ok(d.clone()),
+        None => std::env::current_dir().context("no current directory"),
+    }
+}
+
+/// [`run`] with the config at `path`.
+pub async fn run_on(args: Args, path: &Path) -> Result<()> {
     if args.version {
         println!("{}", version_text());
         return Ok(());
@@ -397,7 +306,7 @@ pub async fn run_on(args: Args, path: &Path, screens: &dyn Screens) -> Result<()
     if let Some(Command::Help { command }) = &args.command {
         return print_help(command.as_deref());
     }
-    // The server and its clients: no review starts here, and no keys load.
+    // The server and its clients: no review starts here.
     let review = matches!(
         args.command,
         None | Some(Command::Notes { .. } | Command::Setup | Command::Help { .. })
@@ -434,30 +343,30 @@ pub async fn run_on(args: Args, path: &Path, screens: &dyn Screens) -> Result<()
             return Ok(());
         }
         Some(Command::Ls) => return print_inbox(&Endpoint::user()?, args.json),
-        Some(Command::Status) => return print_status(&Endpoint::user()?),
         Some(Command::Lsp) => return crate::lsp::run(),
-        Some(Command::Mcp { command: None }) => return crate::mcp::run(),
-        Some(Command::Mcp {
-            command: Some(McpCommand::Config),
-        }) => {
-            println!("{}", crate::mcp::config()?);
+        Some(Command::Prs) => {
+            let prs = crate::pick::prs(&here(&args)?).await?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&prs)?);
+            } else if prs.is_empty() {
+                println!("No pull request asks for your review here.");
+            }
+            for p in prs.iter().filter(|_| !args.json) {
+                println!("{}", crate::pick::pr_row(p));
+            }
             return Ok(());
         }
-        Some(Command::Notify {
-            agent,
-            cwd,
-            session,
-            wait,
-            payload,
-        }) => {
-            let notify = crate::notify::Notify {
-                agent: agent.clone(),
-                cwd: cwd.clone().or_else(|| args.dir.clone()),
-                session: session.clone(),
-                wait: *wait,
-                payload: payload.clone(),
-            };
-            return crate::notify::run(&Endpoint::user()?, notify);
+        Some(Command::Changes) => {
+            let changes = crate::pick::changes(&here(&args)?)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&changes)?);
+            } else if changes.is_empty() {
+                println!("No local change is here.");
+            }
+            for c in changes.iter().filter(|_| !args.json) {
+                println!("{}", crate::pick::change_row(c));
+            }
+            return Ok(());
         }
         Some(Command::Useful) => {
             print!("{}", crate::useful::report(args.json));
@@ -469,44 +378,34 @@ pub async fn run_on(args: Args, path: &Path, screens: &dyn Screens) -> Result<()
         Some(d) => d.clone(),
         None => std::env::current_dir().context("no current directory")?,
     };
-    let no_color = std::env::var_os("NO_COLOR");
-    let mut cfg = Config::load(path)?.with_no_color(no_color.as_deref());
-    let keys = cfg
-        .keymap()
-        .with_context(|| format!("invalid [keys] in {}", path.display()));
-    let warn = |warnings: &[String]| {
-        for w in warnings {
-            eprintln!("teer: {w} (in {})", path.display());
-        }
-    };
     if matches!(args.command, Some(Command::Setup)) {
-        // Keys that don't load don't keep setup from running.
-        let keymap = match keys {
-            Ok((keymap, warnings)) => {
-                warn(&warnings);
-                keymap
-            }
-            Err(e) => {
-                eprintln!("teer: {e:#}; setup uses the default keys");
-                Keymap::default()
-            }
-        };
-        match screens.setup(cfg, path, Opened::Command, keymap).await? {
-            None => bail!("teer setup needs a terminal"),
-            Some(Ended::Saved(_)) => println!("teer: saved to {}", path.display()),
-            Some(Ended::Left | Ended::Quit) => {}
+        let stdin = std::io::stdin();
+        let saved = crate::setup::run(path, &mut stdin.lock(), &mut std::io::stdout()).await?;
+        if saved {
+            println!("teer: saved to {}", path.display());
         }
         return Ok(());
     }
-    let (keymap, key_warnings) = keys?;
-    warn(&key_warnings);
+    if args.command.is_none() && !args.json {
+        // No screen here: the inbox, and where the screen is.
+        if let Some(what) = (args.target.as_deref()).or(args.base.as_deref()) {
+            bail!(
+                "'{}' needs --json here: the review screen is `:Teer` in Neovim",
+                sanitize(what)
+            );
+        }
+        print_inbox(&Endpoint::user()?, false)?;
+        println!("The review screen is `:Teer` in Neovim.");
+        return Ok(());
+    }
+    let cfg = Config::load(path)?;
     let start = match (args.command.clone(), args.target.clone()) {
         (Some(_), Some(t)) => bail!(
             "give either a pull request ('{}') or a command, not both",
             sanitize(&t)
         ),
         (Some(Command::Notes { url }), None) => {
-            return print_notes(&cwd, url.as_deref(), &keymap);
+            return print_notes(&cwd, url.as_deref());
         }
         (Some(_), None) => unreachable!("handled above"),
         (None, Some(u)) => Start::Pr(pr_url(&cwd, &u)?),
@@ -527,29 +426,14 @@ pub async fn run_on(args: Args, path: &Path, screens: &dyn Screens) -> Result<()
         }
         _ => {}
     }
-    let needs_agent = !args.no_agent;
-    if needs_agent && !args.json && !path.exists() {
-        // The first start: setup, then on into the review. Without a
-        // terminal (scripts) the agent CLI that is there is used
-        // (`discover_agent`), and teer asks next time.
-        match screens
-            .setup(cfg.clone(), path, Opened::First, keymap.clone())
-            .await?
-        {
-            Some(Ended::Saved(saved)) => cfg = saved.with_no_color(no_color.as_deref()),
-            Some(Ended::Quit) => return Ok(()),
-            Some(Ended::Left) | None => {}
-        }
-    }
     if args.session.is_some() && cfg.provider() != Provider::Claude {
         bail!(
             "--session works with Claude Code only (the provider is {})",
             cfg.provider().name()
         );
     }
-    cfg.editor()?;
     // Bad model settings fail at start, not when the agent is first asked.
-    if needs_agent {
+    if !args.no_agent {
         cfg.prepare_model()?;
     }
     match start {
@@ -566,16 +450,15 @@ pub async fn run_on(args: Args, path: &Path, screens: &dyn Screens) -> Result<()
                 });
             }
             store::restore(&mut review);
-            run_review(args, review, cfg, keymap, screens).await
+            run_review(args, review, cfg).await
         }
-        Start::Pr(url) => review_pr(args, cwd, url, cfg, keymap, screens).await,
+        Start::Pr(url) => review_pr(args, cwd, url, cfg).await,
     }
 }
 
 /// `teer notes`: the notes of the repository's last review, or of the pull
-/// request at `url`, as Markdown on stdout. `keys` name the key that
-/// writes a note.
-fn print_notes(cwd: &Path, url: Option<&str>, keys: &Keymap) -> Result<()> {
+/// request at `url`, as Markdown on stdout.
+fn print_notes(cwd: &Path, url: Option<&str>) -> Result<()> {
     let pr = url.map(crate::pr::parse_url).transpose()?;
     let repo = match &pr {
         // A pull request's reviews are kept by the pull request.
@@ -584,16 +467,18 @@ fn print_notes(cwd: &Path, url: Option<&str>, keys: &Keymap) -> Result<()> {
     };
     let Some(review) = store::load_latest(&repo, pr.as_ref()) else {
         match pr {
-            Some(p) => anyhow::bail!("no saved review of PR #{0}; run teer {0} first", p.number),
-            None => anyhow::bail!("no saved review of this repository; run teer first"),
+            Some(p) => anyhow::bail!(
+                "no saved review of PR #{}; review it first (`:Teer` in Neovim)",
+                p.number
+            ),
+            None => anyhow::bail!(
+                "no saved review of this repository; review it first (`:Teer` in Neovim)"
+            ),
         }
     };
     let notes = crate::notes::markdown(&review);
     if notes.is_empty() {
-        eprintln!(
-            "teer: the last review has no notes ({} writes one on the unit on show)",
-            keys.label(Action::NoteEdit)
-        );
+        eprintln!("teer: the last review has no notes");
     } else {
         print!("{notes}");
     }
@@ -601,15 +486,8 @@ fn print_notes(cwd: &Path, url: Option<&str>, keys: &Keymap) -> Result<()> {
 }
 
 /// Fetch the pull request at `url` into teer's worktree and review it.
-async fn review_pr(
-    args: Args,
-    cwd: PathBuf,
-    url: String,
-    cfg: Config,
-    keymap: Keymap,
-    screens: &dyn Screens,
-) -> Result<()> {
-    // Fetching and checking out block; no TUI is up yet.
+async fn review_pr(args: Args, cwd: PathBuf, url: String, cfg: Config) -> Result<()> {
+    // Fetching and checking out block.
     let opts = BuildOptions {
         languages: cfg.languages.clone(),
         ..Default::default()
@@ -627,8 +505,8 @@ async fn review_pr(
         review,
         mut worktree,
     } = session;
-    let result = run_review(args, review, cfg, keymap, screens).await;
-    // The terminal is restored by now; the worktree is released on every path.
+    let result = run_review(args, review, cfg).await;
+    // The worktree is released on every path.
     worktree.release();
     exit_if_signalled();
     result
@@ -636,20 +514,15 @@ async fn review_pr(
 
 /// The signal that asked teer to stop (0: none yet).
 static SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-/// Wakes the TUI loop so it can save the review and leave the terminal cleanly.
-pub static SHUTDOWN: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Exit status of a process ended by signal `sig`, by shell convention.
 pub fn exit_code_for_signal(sig: i32) -> i32 {
     128 + sig
 }
 
-/// A signal (ctrl+c outside the TUI, SIGTERM, SIGHUP) must not leave a
-/// throwaway PR worktree (`dir`) behind or the terminal in raw mode. While the
-/// TUI is up it is asked to quit through [`SHUTDOWN`], which saves the review
-/// and restores the terminal; if that does not happen soon, the terminal is
-/// restored here. Either way `dir` is removed and the exit status is 128 +
-/// signal. The kept checkout's lock goes with the process.
+/// A signal (ctrl+c, SIGTERM, SIGHUP) must not leave a throwaway PR worktree
+/// (`dir`) behind: it is removed and the exit status is 128 + signal. The
+/// kept checkout's lock goes with the process.
 fn watch_signals(repo: PathBuf, dir: Option<PathBuf>) {
     #[cfg(unix)]
     use tokio::signal::unix::{SignalKind, signal};
@@ -675,12 +548,6 @@ fn watch_signals(repo: PathBuf, dir: Option<PathBuf>) {
             2
         };
         SIGNAL.store(sig, std::sync::atomic::Ordering::SeqCst);
-        if crate::tui::is_active() {
-            SHUTDOWN.notify_one();
-            // The TUI saves and returns; the main task then exits with our code.
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-            crate::tui::restore_terminal();
-        }
         if let Some(dir) = dir {
             crate::pr::remove_worktree(&repo, &dir);
         }
@@ -696,86 +563,49 @@ fn exit_if_signalled() {
     }
 }
 
-/// Prepare and show a built review: `--json`, or the TUI.
-async fn run_review(
-    args: Args,
-    mut review: Review,
-    mut cfg: Config,
-    keymap: Keymap,
-    screens: &dyn Screens,
-) -> Result<()> {
+/// Why `--no-agent` has no agent.
+const NO_AGENT: &str = "started with --no-agent";
+
+/// Prepare a built review and print it as JSON (`--json`).
+async fn run_review(args: Args, mut review: Review, mut cfg: Config) -> Result<()> {
     let repo = review.repo_root.clone();
     let is_pr = review.pr.is_some();
 
     let agent = if args.no_agent {
-        Err(crate::session::app::NO_AGENT.to_string())
+        Err(NO_AGENT.to_string())
     } else {
         discover_agent(&repo, is_pr, &cfg)
     };
     if let Ok(a) = &agent {
-        // Labels and session names follow the agent found.
+        // Session names follow the agent found.
         cfg.provider = Some(a.provider);
     }
-
-    if args.json {
-        match &agent {
-            Ok(a) => {
-                let s = match &args.session {
-                    Some(id) => {
-                        let mut s = session_by_id(id, &a.sessions, &repo);
-                        if is_pr {
-                            // Read the PR's code, not the checkout the session was made in.
-                            s.cwd = repo.clone();
-                        }
-                        s
+    match &agent {
+        Ok(a) => {
+            let s = match &args.session {
+                Some(id) => {
+                    let mut s = session_by_id(id, &a.sessions, &repo);
+                    if is_pr {
+                        // Read the PR's code, not the checkout the session was made in.
+                        s.cwd = repo.clone();
                     }
-                    None => SessionRef::fresh(cfg.provider().name(), repo.clone()),
-                };
-                review.set_session(Some(s.clone()));
-                prepare_all(&mut review, a.adapter.clone(), s, cfg.concurrency).await;
-            }
-            Err(why) if !args.no_agent => eprintln!("teer: {why}"),
-            Err(_) => {}
-        }
-        // Levels, reasons and what is accepted for you, as the queue would have them.
-        review.settle(cfg.auto_accept);
-        if let Err(e) = store::save(&review) {
-            eprintln!("teer: couldn't save review: {e:#}");
-        }
-        println!("{}", serde_json::to_string_pretty(&review)?);
-        return Ok(());
-    }
-
-    if review.files.is_empty() && review.skipped.is_empty() {
-        println!("{}", crate::start::nothing_to_show(&review));
-        return Ok(());
-    }
-
-    // The session asked and handed the notes: --session, else the Claude
-    // Code session that wrote these changes, else a fresh agent.
-    let mut agent = agent;
-    let session_arg = match (&args.session, &mut agent) {
-        (Some(id), _) => Some(id.clone()),
-        (None, Ok(a)) if a.provider == Provider::Claude && !is_pr => {
-            writer_session(&review).map(|found| {
-                let id = found.id.clone();
-                if !a.sessions.iter().any(|s| s.id == id) {
-                    a.sessions.push(found);
+                    s
                 }
-                id
-            })
+                None => SessionRef::fresh(cfg.provider().name(), repo.clone()),
+            };
+            review.set_session(Some(s.clone()));
+            prepare_all(&mut review, a.adapter.clone(), s, cfg.concurrency).await;
         }
-        _ => None,
-    };
-    screens
-        .review(crate::start::Launch {
-            review,
-            agent,
-            session_arg,
-            cfg,
-            keymap,
-        })
-        .await
+        Err(why) if !args.no_agent => eprintln!("teer: {why}"),
+        Err(_) => {}
+    }
+    // Levels, reasons and what is accepted for you, as the server has them.
+    review.settle(cfg.auto_accept);
+    if let Err(e) = store::save(&review) {
+        eprintln!("teer: couldn't save review: {e:#}");
+    }
+    println!("{}", serde_json::to_string_pretty(&review)?);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -813,11 +643,14 @@ mod tests {
             Some(Command::KillServer)
         ));
         assert!(parse(&["ls", "--json"]).json);
+        assert!(matches!(parse(&["prs"]).command, Some(Command::Prs)));
         assert!(matches!(
-            parse(&["notify", "--agent", "claude", "--session", "s1", "--wait", "5"]).command,
-            Some(Command::Notify { ref agent, wait: Some(5), .. }) if agent == "claude"
+            parse(&["changes", "--json"]).command,
+            Some(Command::Changes)
         ));
-        assert!(Args::try_parse_from(["teer", "notify", "--agent", "gemini"]).is_err());
+        // Gone with the status line and the agent hooks.
+        assert!(parse(&["status"]).command.is_none());
+        assert!(Args::try_parse_from(["teer", "notify", "--agent", "claude"]).is_err());
         // `pr` is no command: a word that names no pull request.
         assert!(parse(&["pr"]).command.is_none());
         assert!(Args::try_parse_from(["teer", "pr", "list"]).is_err());
@@ -842,13 +675,11 @@ mod tests {
         assert!(plain.target.is_none() && plain.command.is_none());
         // Still there, only hidden.
         assert_eq!(parse(&["--session", "abc"]).session.as_deref(), Some("abc"));
-        // Gone with the v1 screens.
-        assert!(Args::try_parse_from(["teer", "--swipe"]).is_err());
         assert_eq!(parse(&["--base", "main"]).base.as_deref(), Some("main"));
     }
 
     #[test]
-    fn help_shows_the_v2_flags_and_hides_the_rest() {
+    fn help_shows_the_flags_and_commands_and_hides_the_rest() {
         let help = Args::command().render_long_help().to_string();
         for shown in [
             "--base",
@@ -857,20 +688,20 @@ mod tests {
             "[URL]",
             "  notes ",
             "  ls ",
-            "  status ",
+            "  setup ",
             "  kill-server ",
             "  server ",
             "  lsp ",
-            "  mcp ",
+            "  prs ",
+            "  changes ",
             "  useful ",
         ] {
             assert!(help.contains(shown), "{shown} missing:\n{help}");
         }
         for hidden in [
             "--session",
-            "  setup ",
+            "  status ",
             "  help ",
-            "  notify ",
             "-C",
             "--version",
             "  pr ",
@@ -904,26 +735,8 @@ mod tests {
             row(&item),
             format!("{head}1 close · 2 look · fixed by the agent: 2")
         );
-        // Rounds of the loop without a human are counted apart.
-        item.fix_rounds = 3;
-        item.auto_fix = Some(crate::proto::AutoFix {
-            rounds: 1,
-            round: 1,
-            via: crate::proto::Via::Session,
-            text: "1 critical finding".into(),
-        });
-        assert_eq!(
-            row(&item),
-            format!("{head}1 close · 2 look · fixed by the agent: 2 · teer's own fix rounds: 1")
-        );
-        item.fix_rounds = 1;
-        assert_eq!(
-            row(&item),
-            format!("{head}1 close · 2 look · teer's own fix rounds: 1")
-        );
         item.turn = Turn::Theirs;
         item.fix_rounds = 0;
-        item.auto_fix = None;
         item.problem = Some("teer knows no clone of acme/shop".into());
         item.prepared = Prepared::Levels;
         assert_eq!(

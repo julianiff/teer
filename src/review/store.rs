@@ -126,20 +126,6 @@ pub fn save(review: &Review) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Save only where the queue's cursor is (`Review.cursor`), next to the
-/// review: a review can be tens of megabytes, and the cursor moves on every
-/// key.
-pub fn save_cursor(review: &Review) -> Result<()> {
-    let path = review_path(
-        &review.repo_root,
-        review.pr.as_ref(),
-        &review.base,
-        &review.head,
-        &review.head_commit,
-    );
-    write_atomic(&cursor_path(&path), cursor_bytes(review))
-}
-
 /// Where the cursor of the review saved at `path` is kept.
 fn cursor_path(path: &Path) -> PathBuf {
     path.with_extension("cursor")

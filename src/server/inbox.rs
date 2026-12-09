@@ -2,7 +2,6 @@
 //! turn each is. An event on a change that has an item updates that item;
 //! it never makes a second one.
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -18,20 +17,17 @@ pub struct Entry {
     pub item: Item,
     /// What the item's review is built from.
     pub source: Source,
-    /// What an agent said it did, by unit id (`Action::Answer`).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub answers: BTreeMap<String, String>,
+    /// The user's comments on lines (`Action::Comment`), by file and
+    /// line. They go out with `Action::Finish`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comments: Vec<crate::proto::Comment>,
 }
 
 /// Why a change arrives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cause {
-    /// An agent stopped, or the tree went quiet: their work is in.
+    /// The tree went quiet: their work is in.
     Work,
-    /// A review is requested from the user.
-    Requested,
-    /// Someone reviewed the user's pull request.
-    Received,
     /// The user asked for it (a client opened it, or its review is read
     /// again): no turn changes.
     User,
@@ -97,17 +93,15 @@ impl Inbox {
     }
 
     /// Put `a` into the inbox: a new item, or the item of the same change
-    /// brought up to date. Their work on an item that was their turn is a
-    /// fix returned, and the turn is the user's again. The item's id, and
-    /// whether a turn came to the user with this.
-    pub fn arrive(&mut self, a: Arrival) -> (String, bool) {
+    /// brought up to date. Their work on an item that was their turn gives
+    /// the turn to the user again. The item's id.
+    pub fn arrive(&mut self, a: Arrival) -> String {
         let id = id_of(&a.key);
         let now = chrono::Utc::now();
         let Some(e) = self.get_mut(&id) else {
-            let kind = match a.cause {
-                Cause::Work | Cause::User => ItemKind::AgentWork,
-                Cause::Requested => ItemKind::ReviewRequested,
-                Cause::Received => ItemKind::ReviewReceived,
+            let kind = match a.key {
+                ItemKey::Change { .. } => ItemKind::AgentWork,
+                ItemKey::Pr { .. } => ItemKind::ReviewRequested,
             };
             self.entries.push(Entry {
                 item: Item {
@@ -126,23 +120,15 @@ impl Inbox {
                     problem: a.problem,
                     sent: None,
                     editor: None,
-                    summary: None,
                     description: None,
                     updated_at: now,
-                    auto_fix: None,
                 },
                 source: a.source,
-                answers: BTreeMap::new(),
+                comments: Vec::new(),
             });
-            return (id, a.cause != Cause::User);
+            return id;
         };
         let theirs = e.item.turn == Turn::Theirs;
-        match a.cause {
-            Cause::Work if theirs => e.item.kind = ItemKind::FixReturned,
-            Cause::Requested => e.item.kind = ItemKind::ReviewRequested,
-            Cause::Received => e.item.kind = ItemKind::ReviewReceived,
-            Cause::Work | Cause::User => {}
-        }
         let came = theirs && a.cause != Cause::User;
         if came {
             e.item.turn = Turn::Yours;
@@ -171,7 +157,7 @@ impl Inbox {
             e.item.agent = Some(agent);
         }
         e.source = a.source;
-        (id, came)
+        id
     }
 }
 
@@ -206,42 +192,39 @@ mod tests {
     #[test]
     fn an_event_on_the_same_change_updates_its_item() {
         let mut inbox = Inbox::default();
-        let (a, came) = inbox.arrive(arrival("feat", Cause::Work));
-        assert!(came, "a new item is the user's turn");
+        let a = inbox.arrive(arrival("feat", Cause::Work));
+        assert_eq!(inbox.get(&a).unwrap().item.turn, Turn::Yours);
         let mut again = arrival("feat", Cause::Work);
         again.counts.close = 2;
-        let (b, came) = inbox.arrive(again);
+        let b = inbox.arrive(again);
         assert_eq!(a, b);
-        assert!(!came, "it was the user's turn already");
         assert_eq!(inbox.entries().len(), 1);
         assert_eq!(inbox.get(&a).unwrap().item.counts.close, 2);
-        let (c, _) = inbox.arrive(arrival("other", Cause::Work));
+        let c = inbox.arrive(arrival("other", Cause::Work));
         assert_ne!(a, c, "another branch is another item");
         assert_eq!(inbox.entries().len(), 2);
     }
 
     #[test]
-    fn their_work_on_their_turn_is_a_fix_returned_and_the_turn_comes_back() {
+    fn their_work_on_their_turn_gives_the_turn_back() {
         let mut inbox = Inbox::default();
-        let (id, _) = inbox.arrive(arrival("feat", Cause::User));
+        let id = inbox.arrive(arrival("feat", Cause::User));
         inbox.get_mut(&id).unwrap().item.turn = Turn::Theirs;
         inbox.get_mut(&id).unwrap().item.sent = Some("sent to Codex session 1".into());
         // Reading the review again gives no turn back.
-        let (_, came) = inbox.arrive(arrival("feat", Cause::User));
-        assert!(!came);
+        inbox.arrive(arrival("feat", Cause::User));
         assert_eq!(inbox.get(&id).unwrap().item.turn, Turn::Theirs);
-        let (_, came) = inbox.arrive(arrival("feat", Cause::Work));
-        assert!(came);
+        inbox.arrive(arrival("feat", Cause::Work));
         let item = &inbox.get(&id).unwrap().item;
-        assert_eq!((item.kind, item.turn), (ItemKind::FixReturned, Turn::Yours));
+        assert_eq!(item.turn, Turn::Yours);
         assert_eq!(item.sent, None, "what was sent is back");
     }
 
     #[test]
     fn the_users_turn_is_listed_first() {
         let mut inbox = Inbox::default();
-        let (a, _) = inbox.arrive(arrival("a", Cause::Work));
-        let (b, _) = inbox.arrive(arrival("b", Cause::Work));
+        let a = inbox.arrive(arrival("a", Cause::Work));
+        let b = inbox.arrive(arrival("b", Cause::Work));
         inbox.get_mut(&b).unwrap().item.turn = Turn::Theirs;
         let ids: Vec<String> = inbox.items().into_iter().map(|i| i.id).collect();
         assert_eq!(ids, [a, b]);

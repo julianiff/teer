@@ -51,15 +51,6 @@ pub fn annotate(review: &mut Review, cfg: &SecurityConfig) {
     }
 }
 
-/// The entry point `unit` is, or is called from within four callers:
-/// its route or name (`POST /users`, `SyncCommand`). `None` when none is
-/// found. Reads `security.toml` for the user's entry points; for many
-/// units, use one [`Reach`].
-pub fn entry_reachable(review: &Review, unit: &Unit) -> Option<String> {
-    let cfg = SecurityConfig::load();
-    Reach::new(review, &cfg).reachable(unit)
-}
-
 /// Finds entry points over a review: each file read and parsed once, and
 /// each unit's answer kept.
 pub struct Reach<'a> {

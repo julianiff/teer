@@ -335,6 +335,32 @@ the changed code again when you are done.\n\n{body}"
     )
 }
 
+/// The message for an agent session that carries the user's comments on
+/// lines (`:TeerComment`): what to do with them, then each with its file,
+/// line and the code of the line. Empty without comments.
+pub fn comments_prompt(review: &Review, comments: &[crate::proto::Comment]) -> String {
+    if comments.is_empty() {
+        return String::new();
+    }
+    let mut body = String::new();
+    for c in comments {
+        let file = sanitize(&c.file.to_string_lossy());
+        body.push_str(&format!("\n- `{file}:{}`", c.line));
+        if let Some(code) = c.code.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let code: String = sanitize(code).chars().take(160).collect();
+            body.push_str(&format!(" (`{}`)", code.replace('`', "'")));
+        }
+        body.push_str(&format!(": {}", c.text.trim().replace('\n', "\n  ")));
+    }
+    format!(
+        "These are my review comments on {}, written in teer. Each one names the line it is \
+about.\n\nWork through them one by one. Do what a comment asks; where you disagree, say why \
+instead of changing the code. Leave code that no comment is about alone. Keep each change small. \
+At the end, list each comment with what you did.\n{body}",
+        scope(review)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -272,7 +272,7 @@ pub fn log(path: &Path, msg: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::LoopAuto;
+    use crate::config::PrepareWhen;
 
     fn mode(path: &Path) -> u32 {
         std::fs::symlink_metadata(path).unwrap().mode() & 0o777
@@ -340,22 +340,25 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let text = "concurrency = 2\n[loop]\nauto = \"critical\"\nmax_rounds = 4\n\
-[repo.\"/work/shop\".loop]\nauto = \"off\"\n[repo.\"acme/shop\"]\nconcurrency = 7\n";
+        let text = "concurrency = 2\n[fix_loop]\nquiet_seconds = 4\n[prepare]\nwhen = \"quiet\"\n\
+[repo.\"/work/shop\".prepare]\nwhen = \"open\"\n[repo.\"acme/shop\"]\nconcurrency = 7\n";
         std::fs::write(&path, text).unwrap();
         let shop = repo_config(&path, &names(&["/work/shop/wt", "/work/shop"])).unwrap();
         let shop = shop.expect("its table");
-        assert_eq!(shop.auto_loop.auto, LoopAuto::Off);
-        assert_eq!(shop.auto_loop.max_rounds, 4, "what it leaves is the user's");
+        assert_eq!(shop.prepare.when, PrepareWhen::Open);
+        assert_eq!(
+            shop.fix_loop.quiet_seconds, 4.0,
+            "what it leaves is the user's"
+        );
         assert_eq!(shop.concurrency, 2);
         let pr = repo_config(&path, &names(&["acme/shop"])).unwrap().unwrap();
-        assert_eq!((pr.concurrency, pr.auto_loop.auto), (7, LoopAuto::Critical));
+        assert_eq!((pr.concurrency, pr.prepare.when), (7, PrepareWhen::Quiet));
         assert!(
             repo_config(&path, &names(&["/work/other"]))
                 .unwrap()
                 .is_none()
         );
-        std::fs::write(&path, "[repo.\"/work/shop\".loop]\nauto = \"never\"\n").unwrap();
+        std::fs::write(&path, "[repo.\"/work/shop\".prepare]\nwhen = \"never\"\n").unwrap();
         let err = repo_config(&path, &names(&["/work/shop"])).unwrap_err();
         assert!(err.to_string().starts_with("invalid config at "), "{err}");
     }

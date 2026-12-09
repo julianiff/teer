@@ -1,8 +1,8 @@
 //! `teer lsp`: a language server over stdio, so an editor shows a review
 //! with what it has already. A finding is a diagnostic on its lines, a
-//! unit's reasons and statements are its hover, accept / flag / note are
-//! code actions, a proposed change is a code action with an edit, and a
-//! code lens above a unit says its level and state.
+//! unit's reasons and statements are its hover, a note is a code action,
+//! a proposed change is a code action with an edit, and a code lens above
+//! a unit says its level.
 //!
 //! It is one more client of the teer server ([`crate::client::Blocking`]
 //! with [`crate::proto::ClientKind::Lsp`]): it translates the review of
@@ -27,7 +27,6 @@
 //! `workspace/executeCommand`. The first argument names the unit:
 //! `{"unit": "<id>"}`, or `{"uri": "file://…", "line": 12}` (from 0) for
 //! the unit at a place.
-//! - `teer.accept`, `teer.flag`, `teer.unflag` (pending again).
 //! - `teer.note`: the text is `text` of the first argument or a string as
 //!   the second one; an empty text deletes the note.
 //! - `teer.useful`: `finding` (its index in the unit) and `useful` (`true`,
@@ -42,8 +41,8 @@
 //! - `teer.units`: each unit in the review's order as `{id, file, uri,
 //!   symbol, kind, status, level, state, label, text, range, findingLine,
 //!   findings}`. `file` is absolute, `level` is `close`, `look`, `routine`
-//!   or `same`, `state` is `pending`, `accepted` or `flagged`, `label` is
-//!   the code lens (`close look`, `close look · flagged`), `range` is a range of the
+//!   or `same`, `state` is `pending` (no action sets another state now),
+//!   `label` is the code lens (`close look`), `range` is a range of the
 //!   protocol (`null` for removed code), `findingLine` (from 0) is the
 //!   first line a finding cites, and `findings` counts them.
 
@@ -68,14 +67,11 @@ use serde_json::{Value, json};
 
 use crate::client::{Blocking, Endpoint};
 use crate::proto::{
-    self, Action, ClientKind, Decision, HunkState, Item, ItemKey, ReviewState, Target, Turn,
-    UnitState, Update,
+    self, Action, ClientKind, HunkState, Item, ItemKey, ReviewState, Target, Turn, UnitState,
+    Update,
 };
 use paths::Workspace;
 
-const ACCEPT: &str = "teer.accept";
-const FLAG: &str = "teer.flag";
-const UNFLAG: &str = "teer.unflag";
 const NOTE: &str = "teer.note";
 const USEFUL: &str = "teer.useful";
 const APPLIED: &str = "teer.applied";
@@ -138,7 +134,7 @@ fn serve(conn: Connection, ep: &Endpoint) -> Result<()> {
 }
 
 fn capabilities() -> ServerCapabilities {
-    let commands = [ACCEPT, FLAG, UNFLAG, NOTE, USEFUL, APPLIED, NEXT, UNITS];
+    let commands = [NOTE, USEFUL, APPLIED, NEXT, UNITS];
     ServerCapabilities {
         // The text of an open file: where a proposed hunk goes into it.
         text_document_sync: Some(TextDocumentSyncCapability::Options(
@@ -690,20 +686,6 @@ impl Server {
                 })
             };
             let none = Value::Null;
-            match u.decision {
-                Decision::Pending => {
-                    actions.push(command("accept", ACCEPT, none.clone()));
-                    actions.push(command("flag", FLAG, none.clone()));
-                }
-                Decision::Flagged => {
-                    actions.push(command("accept", ACCEPT, none.clone()));
-                    actions.push(command("remove flag", UNFLAG, none.clone()));
-                }
-                Decision::Accepted => {
-                    actions.push(command("flag", FLAG, none.clone()));
-                    actions.push(command("take the flag back", UNFLAG, none.clone()));
-                }
-            }
             // The editor's plugin asks for the text and gives it as the
             // second argument.
             actions.push(command("note…", NOTE, none));
@@ -796,18 +778,6 @@ impl Server {
         };
         let (item, id) = (review.item.clone(), |u: &UnitState| u.id.clone());
         let action = match p.command.as_str() {
-            ACCEPT => Action::Accept {
-                item,
-                unit: id(unit()?),
-            },
-            FLAG => Action::Flag {
-                item,
-                unit: id(unit()?),
-            },
-            UNFLAG => Action::Unflag {
-                item,
-                unit: id(unit()?),
-            },
             NOTE => {
                 // No text is no wish to delete the note: an editor
                 // without the plugin ran the code action as it is.
@@ -914,7 +884,7 @@ mod tests {
         });
         let review = json!({
             "item": "i", "root": "/r", "base": "b", "head": "WORKTREE", "title": "t",
-            "units": [unit], "can_undo": false, "revision": revision,
+            "units": [unit], "revision": revision,
         });
         serde_json::from_value(review).unwrap()
     }

@@ -14,7 +14,6 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::Value;
 
-use super::live::LiveTx;
 use super::{AgentAdapter, SessionInfo};
 use crate::review::model::SessionRef;
 use crate::review::prompts::COMMIT_MARKER;
@@ -61,19 +60,6 @@ impl AgentAdapter for Ste {
         web: bool,
     ) -> Result<Value> {
         self.0.ask_dive(s, &with_rule(prompt), schema, web).await
-    }
-
-    async fn ask_live(
-        &self,
-        s: &SessionRef,
-        prompt: &str,
-        schema: &Value,
-        web: bool,
-        live: LiveTx,
-    ) -> Result<Value> {
-        self.0
-            .ask_live(s, &with_rule(prompt), schema, web, live)
-            .await
     }
 
     async fn ask_prepare(&self, s: &SessionRef, prompt: &str, schema: &Value) -> Result<Value> {

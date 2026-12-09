@@ -7,7 +7,6 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::Value;
 
-use super::live::{Live, LiveTx};
 use super::{AgentAdapter, SessionInfo};
 use crate::review::model::SessionRef;
 
@@ -23,8 +22,6 @@ pub struct MockAdapter {
     pub web_calls: Arc<Mutex<Vec<bool>>>,
     /// How many questions came through `ask_prepare`.
     pub prepare_calls: Arc<Mutex<usize>>,
-    /// What `ask_live` tells before it answers.
-    pub live: Vec<Live>,
 }
 
 impl MockAdapter {
@@ -35,7 +32,6 @@ impl MockAdapter {
             prompts: Arc::default(),
             web_calls: Arc::default(),
             prepare_calls: Arc::default(),
-            live: Vec::new(),
         }
     }
 }
@@ -62,34 +58,8 @@ impl AgentAdapter for MockAdapter {
         self.ask_structured(s, prompt, schema).await
     }
 
-    async fn ask_live(
-        &self,
-        s: &SessionRef,
-        prompt: &str,
-        schema: &Value,
-        web: bool,
-        live: LiveTx,
-    ) -> Result<Value> {
-        for l in &self.live {
-            let _ = live.send(l.clone());
-        }
-        self.ask_dive(s, prompt, schema, web).await
-    }
-
     async fn ask_prepare(&self, s: &SessionRef, prompt: &str, schema: &Value) -> Result<Value> {
         *self.prepare_calls.lock().unwrap() += 1;
         self.ask_structured(s, prompt, schema).await
     }
-}
-
-/// A responder for dive prompts: keys on the `DIVE:<kind>` marker and
-/// answers Recommend with `{text, sources}`. Other prompts get an error.
-pub fn dive_responder(prompt: &str, _schema: &Value) -> Result<Value> {
-    if prompt.contains("DIVE:Recommend") {
-        return Ok(serde_json::json!({
-            "text": "mock Recommend answer",
-            "sources": ["https://example.com/doc", "a.rs:1"],
-        }));
-    }
-    anyhow::bail!("not a dive prompt")
 }

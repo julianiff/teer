@@ -69,11 +69,6 @@ impl History {
         self.undo.is_empty()
     }
 
-    /// Is there a step to undo?
-    pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
-    }
-
     /// Record a step that was just made.
     /// Changes that change nothing are left out, and a step of none is not kept.
     pub fn record(&mut self, mut step: Step) {

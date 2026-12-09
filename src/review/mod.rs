@@ -1,7 +1,6 @@
 //! The review: building it from git and the semantic units, preparing it
 //! with an agent, validating claims, and persisting it.
 
-pub mod ask;
 pub mod attention;
 pub mod comments;
 pub mod decide;

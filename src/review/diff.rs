@@ -11,15 +11,10 @@
 
 use std::borrow::Cow;
 
-use crate::review::attention::Level;
 use crate::review::model::{LineRef, Range, Review, Side, Unit};
 use crate::syntax::{Cache, Class};
 use crate::util::{DiffOp, diff_lines};
 
-/// Units at this level or above show their code change: every unit, now
-/// that units without a behavior change are listed too (accepted for you,
-/// shown with `za`).
-pub const DIFF_LEVEL: Level = Level::Same;
 /// Unchanged lines kept before and after each change.
 pub const CONTEXT: usize = 2;
 /// Lines kept before and after each line a statement cites, when the
@@ -126,32 +121,6 @@ pub(crate) fn signature<'a>(lines: &[&'a str], r: Range) -> &'a str {
 /// removed. Empty when the file is unknown or nothing inside the unit changed.
 pub fn unit_rows(review: &Review, u: &Unit) -> Vec<Row> {
     rows_near(review, u, &[], None).0
-}
-
-/// The row a comment is written under: the last one it cites, else the
-/// one nearest its first cited line (a cited line may sit in a gap).
-pub fn anchor(evidence: &[LineRef], rows: &[Row]) -> Option<usize> {
-    let cites = |r: &Row| {
-        evidence.iter().any(|e| match e.side {
-            Side::New => r.line == Some(e.line),
-            Side::Old => r.old == Some(e.line),
-        })
-    };
-    if let Some(k) = rows.iter().rposition(cites) {
-        return Some(k);
-    }
-    let first = evidence.first()?;
-    rows.iter()
-        .enumerate()
-        .filter_map(|(k, r)| {
-            let n = match first.side {
-                Side::New => r.line,
-                Side::Old => r.old,
-            }?;
-            Some((n.abs_diff(first.line), k))
-        })
-        .min()
-        .map(|(_, k)| k)
 }
 
 /// [`unit_rows`] around the lines in `cites`, with how many lines the whole

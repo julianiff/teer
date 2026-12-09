@@ -1,7 +1,7 @@
 # teer
 
 <p align="center">
-  <a href="#install">install</a> · <a href="#start">start</a> · <a href="#the-inbox">the inbox</a> · <a href="FEATURES.md">docs</a>
+  <a href="#install">install</a> · <a href="#start">start</a> · <a href="#the-review">the review</a> · <a href="FEATURES.md">docs</a>
 </p>
 
 <p align="center">
@@ -21,19 +21,17 @@ https://github.com/user-attachments/assets/e1bdbb5d-a7ab-415f-9aba-e80b056169f1
 
 **review a code change by what it does, not line by line.**
 
-teer splits a git change into units: the functions, methods and classes that changed. it shows the changed files as a tree, with a mark in front of each file that has important changes, and the changes of the file beside it. an agent explains each unit, and each sentence points to the lines that prove it. teer finds, teer proposes, you answer: where a sentence says something is wrong, the change that fixes it shows under the code, and one key answers it. `p` puts it in, `f` flags it for your agent, `a` says it is fine as it is. then `␣M` sends what you flagged to your agent, and `:w` commits the change or posts your review on the pull request.
+teer splits a git change into units: the functions, methods and classes that changed. an agent explains each unit, and each sentence points to the lines that prove it. neovim is the review screen: `:Teer` lists the pull requests that ask for your review and your local changes. you pick one, and only the units that need you are in the quickfix list, most critical first. you write comments on lines, and `:TeerFinish` ends the review.
 
-- **risky files stand out.** each unit gets a level, shown as a vertical bar `┃`: red for close look, yellow for worth a look, grey for routine. a file shows the level of its most critical unit, in colour. facts from the code set the level. the agent can raise the level, but it cannot lower it. a unit that does not change behavior is accepted for you.
+- **only what needs you.** each unit gets a level: close look, worth a look, or routine. facts from the code set the level. the agent can raise the level, but it cannot lower it. routine units, units that do not change behavior, and test code are not in the list. one line says how many are hidden, and `:Teer all` shows them.
 - **no claim without its lines.** a fast model explains each unit in its code. a sentence that does not point to its lines is removed.
-- **one finding, one proposed change.** when the cursor gets to a file, teer asks the agent for the smallest change that fixes what it found there. teer checks each hunk, and shows it under the code. `p` puts it in, `f` flags it, `a` leaves the code as it is. `␣e` asks for a change yourself.
-- **one screen, answers before you ask.** `l` moves the focus into the code beside the tree: it shows why each unit got its level and all of what changed. `K` opens a tile with the agent beside the code, which offers what to do about the unit first. `h` goes back. the bottom bar names the keys that matter where you are.
-- **an inbox that is always on.** a server in the background has each change ready before you look: when your agent stops, and when a review waits on github. see [the inbox](#the-inbox).
-- **a fix loop.** `f` flags a unit, `i` writes a note, and `␣M` sends what is flagged to claude code or codex. when the agent is done, teer reviews the change again, with only the changed units in the queue.
-- **you say which findings help.** `+` marks the finding in the code as useful, `-` as not useful. the same key again takes the mark off. `teer useful` prints the numbers by kind of finding: marked, useful, not useful, percent useful.
-- **pull requests in their own checkout.** `teer <url>` reviews a pull request in a checkout that teer keeps for itself. the agent only reads. the agent instructions of the repository are not used. nothing is posted before you confirm.
-- **one review.** there are no modes. each key works in each review.
-- **neovim keys.** a key does the same on each screen. counts, `V` and undo work. you can rebind each key.
-- **any agent, or none.** use [claude code](https://claude.com/claude-code) or [codex](https://developers.openai.com/codex). `--no-agent` sorts the change without an agent.
+- **comments on lines.** `:TeerComment` writes a comment on the cursor line. on a pull request it is posted on that line. on a local change it goes to your agent.
+- **one end for each review.** `:TeerFinish` asks what to do. a pull request: approve, request changes, or comment. a local change: send the comments to claude code, codex or pi, or commit.
+- **nothing in the background.** teer asks `gh` and `git` when you open the picker, and the model when you open a change. it sends no notifications.
+- **proposed changes.** teer asks the agent for the smallest change that fixes a unit, checks each hunk, and shows it in the code as a preview. you put it in or leave it.
+- **you say which findings help.** mark a finding as useful or not useful. `teer useful` prints the numbers by kind of finding: marked, useful, not useful, percent useful.
+- **pull requests in their own checkout.** teer reviews a pull request in a checkout that it keeps for itself. the agent only reads. the agent instructions of the repository are not used. nothing is posted before you finish.
+- **any agent.** use [claude code](https://claude.com/claude-code) or [codex](https://developers.openai.com/codex).
 
 ## install
 
@@ -43,141 +41,66 @@ brew install julianiff/tap/teer
 
 or `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/julianiff/teer/releases/latest/download/teer-installer.sh | sh` · `cargo install --locked teer` · [binaries](https://github.com/julianiff/teer/releases)
 
-teer runs on macos and linux. it needs `git` and an agent. `gh` adds pull requests. `teer setup` checks what is installed, and installs the agent hooks after it shows them.
+teer runs on macos and linux. it needs `git`, an agent, and neovim 0.10 or newer for the review screen. `gh` adds pull requests.
 
 ## start
 
 ```bash
-teer                # your changes, or this branch since its base
-teer <url>          # a github pull request
-teer 482            # pull request 482 of this repo
+teer setup          # pick the agent and its model
 ```
 
-at the first start, teer asks which agent and models to use. `teer setup` changes them later.
+1. run `teer setup`. it asks line by line: the agent and the fast model. it says what it finds of `git` and `gh`.
+2. add the plugin in [`nvim/`](nvim/README.md) to neovim.
+3. in neovim, in the repository, run `:Teer`. the first tab has the pull requests that ask for your review. the second tab has the local changes. `<tab>` goes to the other tab, `<cr>` opens a change.
+4. the units that need you are in the quickfix list, most critical first. `]q` and `[q` go through them. a sign marks each changed line, and `:TeerDiff` shows the diff.
+5. `:TeerComment` writes a comment on the cursor line.
+6. `:TeerFinish` ends the review.
 
-**check what your agent wrote**
+[`nvim/README.md`](nvim/README.md) has each command and option.
 
-1. run `teer`.
-2. go down the tree. the changes of each file are beside it.
-3. where teer proposes a change (`proposed`, behind an accent bar), answer it: `p` puts it in, `f` flags it for your agent, `a` says the code is fine as it is.
-4. where it proposes none, press `a` or `f`: each decides one unit, the one the bar `▌` is on, and goes to the next. `]]` `[[` move the bar. `i` writes a note, and `l` then `K` asks about a unit.
-5. press `␣M` to send what is flagged to your agent. teer reviews the change again when the agent is done.
-6. press `a` on the changed units.
-7. press `:w` `enter` to commit.
+## the review
 
-**review a pull request of a teammate**
+| | pull request | local change |
+| --- | --- | --- |
+| where it comes from | `gh`: the open pull requests that ask for your review | `git`: each worktree with uncommitted files, or on a branch its base does not have |
+| where the code is | a checkout that teer keeps for itself | the worktree |
+| `:TeerComment` | an inline comment on that line of the pull request | a line of the message to your agent |
+| `:TeerFinish` | approve, request changes, or comment | send the comments to the agent, or commit |
 
-1. run `teer 482`, or `teer <url>`.
-2. go down the tree. the changes of each file are beside it. press `a` or `f` on each unit.
-3. press `l`, then `K` to ask.
-4. press `f` and `i` to write a note about the problem.
-5. press `:w` `enter`. teer requests changes, or approves when no unit is flagged.
+- **the list.** units at the levels close look and worth a look. routine units, units with no behavior change and test code are hidden. test code is found by rule, from the path (`tests/`, `pay_test.go`, `pay.spec.ts`) and from a rust `mod tests`: the model does not decide it. the last line of the list says how many units are hidden. `:Teer all` shows them.
+- **send to the agent.** the comments go to the agent session that runs in the worktree: claude code, codex or pi. when no session runs, the message is in the clipboard. while the review is open, teer reads the change again when the agent changed the files.
+- **commit.** the agent writes a commit message. you change it in a small window, and `:w` commits the reviewed files with your own `git`: your hooks and your signing apply. nothing else is staged.
+- **a pull request.** a comment on a line that the diff of the pull request does not show goes into the summary of the review. teer posts nothing when the pull request has new commits since you read it.
 
-| | |
-| --- | --- |
-| `a` · `f` | accept · flag one unit, then go to the next pending unit |
-| `]]` · `[[` | go to the next · previous unit |
-| `V`, then `a` · `f` | accept · flag every pending unit of the selected files |
-| `l` · `h` | move the focus into the code · back to the tree |
-| `K` | ask about the unit |
-| `p` · `P` | put the proposed hunk into the code · every hunk |
-| `␣e` | ask the agent for a proposed change, or scroll to the one there |
-| `gf` | open the unit in your editor |
-| `i` · `d` | edit the note · delete it |
-| `+` · `-` | mark the finding in the code as useful · not useful (`2+`: the unit's second) |
-| `u` | undo |
-| `/` | find a unit |
-| `␣M` | send what is flagged to your agent; teer waits and checks again |
-| `zp` | the severity listed: all, medium+, high (`1zp` high) |
-| `zf` | list only the flagged units |
-| `zc` | list only the units with a proposed change |
-| `:w` | finish: send what is flagged, commit, approve, request changes |
-| `:e` · `:e!` | review again · review again and reset each decision |
-| `?` | the keys that work now; `?` again adds the ones that do not |
+teer has a server in the background that builds the reviews and asks the model. you do not start it: the plugin starts it when none runs. `teer kill-server` stops it, and nothing is lost.
 
-teer saves your place at each change. a review can be open in more than one place: a decision in one terminal, or in your editor, shows in each other one.
-
-## the inbox
-
-teer has a server in the background. it holds the inbox: each change that waits for your judgment is one item. you do not start it: `teer`, `teer ls`, an agent hook or your editor starts it when none runs. it stays up when the terminal closes. `teer kill-server` stops it, and nothing is lost.
+## without the screen
 
 ```bash
-teer setup          # install the agent hooks (it shows them first)
-teer ls             # the inbox, your turn first
-teer status         # one line for a status line: 3 · 1 close
+teer --json                 # the review of your changes as json
+teer --json --base main     # this branch since main
+teer --json 482             # pull request 482 of this repo
+teer --json --no-agent      # sort the change without an agent
+teer prs                    # the pull requests that ask for your review here
+teer changes                # the local changes of this repository
+teer useful                 # which kinds of finding you marked useful
 ```
-
-- **your agent tells it.** with the hook, a change is in the inbox when claude code or codex stops: split into units, with the levels set. the model describes it when the files were quiet for 5 seconds.
-- **github tells it.** with `gh`, a review that someone requests from you, or a review on your pull request, becomes an item. teer needs a clone of that repository in the inbox.
-- **it tells you one time.** one desktop notification when a turn comes to you, and none for new work where only routine units wait. [`contrib/`](contrib/README.md) has the status line for tmux, starship, zsh and lualine.
-- **a critical finding goes back first.** when the agent stops and the code shows a critical finding (a removed function that is still called, a critical security fact), teer tells that session to fix it. after two rounds at most, the item comes to you. `teer ls` shows `fixed by the agent: 2`.
-- **neovim is a review screen.** the plugin in [`nvim/`](nvim/README.md) lists the units in the quickfix list and sends your decisions.
-- **other editors.** `teer lsp` is a language server: findings are diagnostics, decisions are code actions. start it with the repository as the workspace folder.
-- **your agent reads the inbox.** `teer mcp` is an mcp server: `claude mcp add teer -- teer mcp`. the agent gets what you flagged and says what it did. it cannot accept a unit.
-
-| to turn off | |
-| --- | --- |
-| the fix that teer starts by itself | `auto = "off"` under `[loop]` |
-| the model before you open an item | `when = "open"` under `[prepare]` |
-| the notification | `TEER_NO_NOTIFY=1` |
-| the github poll | `TEER_NO_GITHUB=1` |
-| an agent hook | `teer setup`, then `d` on the hook and `enter` |
-| the server for one terminal review | `TEER_NO_SERVER=1 teer` |
-
-the server reads the config and the two variables when it starts. set the variables in your shell profile, then run `teer kill-server`.
 
 ## config
 
 `~/.config/teer/config.toml`:
 
 ```toml
-theme = "light"                                # dark, light, mono
-editor = "code --wait --goto {file}:{line}"    # default: nvim +{line} {file}
-
-[propose]
-auto = false                                   # only ␣e asks for a proposed change
-
 [prepare]
-when = "open"                                  # the model describes an item when you open it. default: quiet
+when = "quiet"                                 # the model also describes a change that no editor has open. default: open
 
-[loop]
-auto = "off"                                   # teer sends no finding back by itself. default: critical
-max_rounds = 2                                 # rounds before the item comes to you
-
-[keys]
-"goto.editor" = ["gf", "e"]                    # action id = keys, in neovim notation
+[fix_loop]
+quiet_seconds = 5                              # how long the files must be quiet before teer reads the change again
 ```
-
-## from v1
-
-v2 has one queue in place of the list, the swipe and the flagged screen. `:w` is in place of the finish screens. the keys follow neovim. teer reads no v1 data now. `[keys]` takes action ids and neovim notation only: a v1 name gets a warning and is ignored. a review that v1 saved starts again.
-
-| v1 | v2 |
-| --- | --- |
-| `l` · `i` accept · flag | `a` · `f`; `i` writes a note |
-| `s` swipe | the queue: `a` and `f` go to the next pending unit |
-| `d` the flagged screen | `l` moves the focus into the code of any unit; `zf` lists only the flagged units |
-| `n` recommend · `x` disagreement | `K`, then `enter`: the advice, the first question the ask tile offers · gone |
-| `c` tests · `a` the agent reads them | gone |
-| `t` behavior · `v` visualize · `b` browser | gone |
-| `o` · `f` resolve | gone: a flag and its note say it |
-| `tab` `z` `r` tiles, zoom, ask again | `tab` `zz` with the focus in the code; to ask again, press `<c-r>` while you type |
-| `/` ask and chat | `K`; `/` finds a unit |
-| `m` note · `N` all notes | `i`; the notes are on their units, `teer notes` prints them |
-| `c` `a` `p` hand over, commit, approve, post | `:w` |
-| `e` editor | `gf` |
-| `r` · `R` re-run · reset | `:e` · `:e!` |
-| `J` `K` scroll | `<c-d>` `<c-u>` |
-| `g` · `]` `[` top · pending | `gg` · `n` `N` |
-| `ctrl+d` `ctrl+u` next file | `]f` `[f` |
-| `f` by file | gone: the queue is a tree of the files |
-| `C` commits | gone |
-| `teer --base main` | `teer` finds the base; `--base` still selects one |
-| `teer pr list` · `teer pr <url>` | `teer <url>`; the picker and the old forms are gone |
 
 ## docs
 
-[FEATURES.md](FEATURES.md): [how it works](FEATURES.md#how-it-works) · [start](FEATURES.md#start) · [agents](FEATURES.md#agents) · [the queue](FEATURES.md#the-queue) · [the code pane](FEATURES.md#the-code-pane) · [security](FEATURES.md#security) · [proposed changes](FEATURES.md#proposed-changes) · [send to your agent](FEATURES.md#send-to-your-agent) · [finish](FEATURES.md#finish) · [the fix loop](FEATURES.md#the-fix-loop) · [the server](FEATURES.md#the-server) · [editors and agents](FEATURES.md#editors-and-agents) · [notes](FEATURES.md#notes) · [keys](FEATURES.md#keys) · [config](FEATURES.md#config) · [safety](FEATURES.md#safety) · [limits](FEATURES.md#limits)
+[FEATURES.md](FEATURES.md): [how it works](FEATURES.md#how-it-works) · [commands](FEATURES.md#commands) · [agents](FEATURES.md#agents) · [security](FEATURES.md#security) · [proposed changes](FEATURES.md#proposed-changes) · [comments and finish](FEATURES.md#comments-and-finish) · [the server](FEATURES.md#the-server) · [editors](FEATURES.md#editors) · [config](FEATURES.md#config) · [safety](FEATURES.md#safety) · [limits](FEATURES.md#limits)
 
 ## development
 
@@ -186,7 +109,7 @@ git clone https://github.com/julianiff/teer
 cd teer
 cargo build --release
 
-cargo test                   # unit, fixture-repo and tui snapshot tests
+cargo test                   # unit and fixture-repo tests
 cargo nextest run            # the same, each test in its own process, with timings
 cargo clippy --all-targets
 ```

@@ -4,7 +4,7 @@
 //!
 //! [`Client`] is the async one, for a screen that also waits on keys.
 //! [`Blocking`] does the same on the calling thread, for the command line
-//! and for the servers over stdio (`teer lsp`, `teer mcp`).
+//! and for the servers over stdio (`teer lsp`).
 
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
@@ -246,6 +246,7 @@ impl Session {
                 r#for,
                 item,
                 message,
+                ..
             } if r#for == id => {
                 self.said = message;
                 Ok(Some(item))

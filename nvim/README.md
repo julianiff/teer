@@ -1,9 +1,12 @@
 # teer.nvim
 
-Neovim as the review screen of teer. The teer server holds the inbox and
-the reviews; this plugin lists the units of a review in the quickfix list,
-goes to the next unit that waits, and sends your decisions. The code comes
-first: a finding is one line that points at it.
+Neovim as the review screen of teer. `:Teer` lists what there is to review
+in this repository: the pull requests that ask for your review, and the
+local changes. The change you pick goes into the quickfix list: only the
+units that need you, most critical first. `:TeerComment` writes a comment
+on a line. `:TeerFinish` ends the review: it approves the pull request (or
+not) with your comments on their lines, or it sends your comments to the
+agent, or it commits.
 
 Needs Neovim 0.10 or newer and `teer` on your `PATH`
 (`brew install julianiff/tap/teer`). No other plugin is needed.
@@ -19,19 +22,16 @@ lazy.nvim, from a checkout of teer. It loads on the first command or key:
 {
   dir = '~/src/teer/nvim',
   name = 'teer.nvim',
-  cmd = 'Teer',
+  cmd = { 'Teer', 'TeerComment', 'TeerFinish' },
   keys = {
-    { '<leader>tt', '<cmd>Teer<cr>', desc = 'teer: the review of this repository' },
-    { '<leader>tn', '<cmd>TeerNext<cr>', desc = 'teer: next unit that waits' },
-    { '<leader>ta', '<cmd>TeerAccept<cr>', desc = 'teer: accept the unit' },
-    { '<leader>tf', '<cmd>TeerFlag<cr>', desc = 'teer: flag the unit' },
+    { '<leader>tt', '<cmd>Teer<cr>', desc = 'teer: pick a pull request or a local change' },
+    { '<leader>tc', '<cmd>TeerComment<cr>', desc = 'teer: comment on this line' },
+    { '<leader>td', '<cmd>TeerDiff<cr>', desc = 'teer: the diff of this file' },
+    { '<leader>tf', '<cmd>TeerFinish<cr>', desc = 'teer: finish the review' },
   },
   opts = {},
 }
 ```
-
-For the status line the plugin must load at the start: use `lazy = false`
-in place of `cmd` and `keys`.
 
 Without a plugin manager:
 
@@ -46,78 +46,116 @@ it. `:checkhealth teer` says whether the plugin finds teer and its server.
 
 | Command | What |
 | --- | --- |
-| `:Teer` | Read the change of this repository again and put its units into the quickfix list, most critical first: `level · symbol — first finding [note]` (a decided unit says its state after the level). Each entry is at the first line the change touched. Outside a repository: the inbox |
-| `:Teer inbox` | Open the inbox: a pop-up that lists the items of the server. See "The inbox" |
-| `:TeerNextItem` | Open the next item that waits for you, at its most critical unit that waits. The directory of the tab becomes its checkout (`:tcd`) |
-| `:TeerNext`, `:TeerPrev` | Go to the next or previous unit that waits |
-| `:TeerAccept` | Accept the unit under the cursor |
-| `:TeerFlag` | Flag the unit under the cursor; on a flagged unit, take the flag back |
-| `:TeerNote [text]` | Set the note of the unit. Without text it asks; an empty answer deletes the note |
-| `:TeerUseful`, `:TeerNotUseful` | Mark the finding on the cursor line (else the only one, else one you pick). The same mark again takes it back |
+| `:Teer` | Open the picker of this repository. See "The picker" |
+| `:Teer prs`, `:Teer local` | Open the picker on that tab |
+| `:Teer all` | List every unit of the open review: the routine ones and the test code too. The same command again hides them |
+| `:Teer again` | Read the open change again, now |
+| `:TeerNext`, `:TeerPrev` | Go to the next or previous unit of the list. It wraps |
+| `:TeerComment [text]` | Write a comment on the cursor line. Without text it asks; an empty answer deletes the comment |
+| `:TeerFinish [how]` | End the review. See "Finish" |
 | `:TeerDiff` | This file against the base of the review: diffview.nvim when installed, else a diff split. The same command again closes the split |
-| `:TeerPanel` | Open or close the panel of the unit under the cursor |
 | `:TeerMore` | All about the unit under the cursor, in a small window at the cursor. It closes when the cursor moves |
+| `:TeerPanel` | Open or close the panel of the unit under the cursor |
+| `:TeerUseful`, `:TeerNotUseful` | Mark the finding on the cursor line (else the only one, else one you pick). The same mark again takes it back |
 | `:TeerPropose` | Ask the agent for a proposed change on the unit under the cursor. The answer takes a while; the editor stays free |
 | `:TeerPut` | Put the proposed change under the cursor into the buffer, as one edit. `u` takes it back |
 | `:TeerDrop` | Take the preview of the proposed change under the cursor away. The file never had it |
-| `:TeerClose` | Stop following the review. `:TeerClose!` also takes the item out of the inbox |
+| `:TeerClose` | Stop following the review. The server keeps it and its comments for the next `:Teer`. `:TeerClose!`: the server forgets them |
 
 The unit under the cursor is the smallest unit of the file whose lines
-hold the cursor line. In the quickfix window it is the unit of the entry;
-decide there on a unit whose file was removed.
+hold the cursor line. In the quickfix window it is the unit of the entry.
 
-The quickfix list updates in place when a decision changes, also when
-another client (the terminal screen, an agent) made it. `]q`, `[q` and
-`:copen` work as always.
+## The picker
 
-## The inbox
-
-`:Teer inbox` opens the inbox as a pop-up in the middle of the screen.
-While it is open it follows the server: an item that an agent or another
-client changes shows at once. A line that is longer than the pop-up goes
-on in the next row. It closes when you open an item, and when
-the cursor leaves it.
+`:Teer` opens a pop-up in the middle of the screen with two tabs. Both
+are read when it opens: nothing waits in the background.
 
 ```
-teer inbox · 2 wait for you
+ Pull requests (2)   Local changes (1)
 
-Waits for you
-  teer  your changes  [feat/flow]  5 min · open here
-    1 close · 2 look · 2/5 accepted · teer describes the units now
-    the agent: Fixed the retry loop.
-
-With the agent or the author
-  api  your changes  [feat/x]  2 h
-    none waits · 2/3 accepted · 1 flagged · fix round 2
-    sent to claude 1a2b3c4d
+ #482  Pay once · ana · 2 h
+ #479  Refunds for a part of an order (draft) · ben · 3 d
 ```
 
-The inbox shows only the items whose code is there to open: the item has
-a review, its directory exists, and its branch is the one checked out in
-the worktree. A last line says how many items it left out.
-
-In a repository, the pull requests of that repository that ask for your
-review come first, under "Review requested in <repository>". The plugin
-knows them by the remotes of the repository. The rest comes under them.
-
-What waits for you comes first, then what is with the agent or the
-author, then what has a problem (with the problem in words). Each item
-says its repository, title, branch or pull request and age; then the
-units that wait by level, the decisions, and what the agent said it did.
+- **Pull requests**: the open pull requests of this repository that ask
+  for your review, as `gh` lists them. Without `gh`, the tab says so.
+- **Local changes**: each worktree of this repository with uncommitted
+  files, or on a branch that its base does not have. A line says the
+  folder, the branch, what changed, and the agent that runs there:
+  `shop  feat/pay · uncommitted, 3 files · Claude Code runs here · here`.
 
 | Key | What |
 | --- | --- |
-| `j`, `k`, `<tab>`, `<s-tab>` | Next or previous item |
-| `<cr>`, `o`, `l`, double click | Open the item: the directory of the tab becomes its checkout (`:tcd`), and the cursor goes to its most critical unit that waits |
-| `t` | The same in a new tab: the directory of this tab stays |
-| `p` | More about the item, or less: the full summary, what teer told the agent by itself, the agent, the path |
-| `s` | Send what is flagged, after a question: to the agent, or as a review on the pull request |
-| `dd` | Take the item out of the inbox. Its saved review stays |
-| `R` | Read the inbox again; start the server when none runs |
-| `q`, `<esc>` | Close the inbox |
+| `<tab>`, `h`, `l`, `1`, `2` | The other tab |
+| `j`, `k` | Next or previous line |
+| `<cr>`, `o`, double click | Open the change |
+| `R` | Read both lists again |
+| `q`, `<esc>` | Close the picker |
 
-After the last unit of a review, teer says how many other items wait:
-`:TeerNextItem` opens the next one, without the inbox.
+A local change opens where it is. A pull request is fetched into a
+checkout that teer keeps for itself, which takes a moment; the editor
+stays free. The directory of the tab becomes the checkout (`:tcd`), and
+`:TeerFinish` or `:TeerClose` puts it back.
+
+## The list
+
+The quickfix list has the units that need you, most critical first:
+`level · symbol — first finding`. Each entry is at the first line the
+change touched. `]q`, `[q` and `:copen` work as always.
+
+Not in the list: routine units, units with no behavior change, and test
+code. teer finds test code from the path (`tests/`, `pay_test.go`,
+`pay.spec.ts`) and from a Rust `mod tests`. The last line says what is
+hidden:
+
+```
+23 units hidden (14 tests, 9 routine): `:Teer all` lists them
+```
+
+Your comments are in the list too, under the units. The list updates in
+place while the model describes the units, and when the files change.
+
+Beside the code:
+
+- a sign on each line that the change touched, in the units of the list.
+  Its colour is the level of the unit. `change_signs = false` shows none.
+- the level at the end of the first line of each unit (`marks`).
+- one line under the cursor line: the finding that points at the line,
+  else the unit in short (`line`).
+- your comment under its line, and a sign beside it.
+
+## Comments
+
+`:TeerComment` writes a comment on the cursor line of a file of the
+repository. A line has one comment: the command on the same line changes
+it. The server keeps the comments until you finish the review, also when
+you close Neovim.
+
+The comment has the text of its line with it, so the reader knows the
+line when the numbers moved.
+
+## Finish
+
+`:TeerFinish` asks what to do. What it offers:
+
+| The review | Choices |
+| --- | --- |
+| A pull request | Approve · Request changes · Comment (with one comment or more) |
+| A local change | Send the comments to the agent (with one comment or more) · Commit (for uncommitted changes) |
+
+- **A pull request.** teer posts the review on GitHub with your comments
+  on their lines. A comment on a line that the diff of the pull request
+  does not show goes into the summary. Then the review is closed.
+- **Send.** The comments go to the agent session that runs in the
+  worktree: Claude Code, Codex or pi. When no session runs, the message is
+  in the clipboard. The review stays open, and the list changes when the
+  agent changed the files.
+- **Commit.** The agent writes a message, and a small window shows it.
+  `:w` commits the reviewed files with your own `git`; `q` does not
+  commit.
+
+`:TeerFinish approve`, `request`, `comment`, `send` or `commit` does it
+without the question, for a key map.
 
 ## Proposed changes
 
@@ -149,21 +187,20 @@ small window at the cursor.
 opens it with the review. It says what teer knows
 about the unit under the cursor, and it follows the cursor. A finding that
 points at the cursor line comes first, under "On this line"; then the
-other findings of the unit, the unit in short, why it has its level,
-your note, a proposed change and the agent's answer. Between two units it
+other findings of the unit, the unit in short, why it has its level, and
+a proposed change. Between two units it
 says that no unit is there. The cursor never goes into the panel by
 itself.
 
-By default teer puts nothing into the code and no sign of its own into the
-sign column. For more:
+`teer lsp` can show the findings in the code too. By default it shows
+none:
 
 ```lua
 require('teer').setup({
   signs = true,          -- a sign beside the line of each finding
   virtual_text = true,   -- the text of each finding beside its line
   underline = true,      -- the lines of each finding underlined
-  lens = true,           -- accept / flag / note above each unit
-  marks = true,          -- level and state beside a unit, without `teer lsp`
+  lens = true,           -- the level above each unit
 })
 ```
 
@@ -177,12 +214,12 @@ The defaults:
 ```lua
 require('teer').setup({
   bin = 'teer',          -- the teer binary
-  lsp = true,            -- start `teer lsp` in repositories the inbox has
-  advance = true,        -- after accept or flag, go to the next unit that waits
-  open_list = true,      -- open the quickfix window on :Teer
-  list_routine = false,  -- true: the quickfix list also has the routine units
+  lsp = true,            -- start `teer lsp` in repositories with an open review
+  open_list = true,      -- open the quickfix window when a review opens
+  list_routine = false,  -- true: the list always has every unit, as after :Teer all
+  change_signs = true,   -- a sign beside each line the change touched
   gitsigns = true,       -- set the gitsigns base to the base of the review
-  marks = true,          -- level, state and note beside a unit, while `teer lsp` is not attached
+  marks = true,          -- the level beside a unit, while `teer lsp` is not attached
   line = true,           -- one line under the cursor line: the finding there, else the unit in short
   panel = false,         -- true: open the panel with the review
   panel_position = 'right', -- or 'left', 'bottom'
@@ -190,7 +227,7 @@ require('teer').setup({
   signs = false,         -- true: `teer lsp` puts a sign beside the line of each finding
   virtual_text = false,  -- true: `teer lsp` puts the text of each finding beside its line
   underline = false,     -- true: `teer lsp` underlines the lines of each finding
-  lens = false,          -- true: accept / flag / note above each unit, as code lenses
+  lens = false,          -- true: the level above each unit, as a code lens
   proposals = true,      -- preview a proposed change in the code
   mappings = false,      -- true: the key maps below
   prefix = '<leader>t',  -- the prefix of the key maps
@@ -205,17 +242,17 @@ The plugin sets no key map by itself. Map the commands you use, or let
 | Keys | Command |
 | --- | --- |
 | `<leader>tt` | `:Teer` |
-| `<leader>ti` | `:Teer inbox` |
-| `<leader>tN` | `:TeerNextItem` |
 | `<leader>tn` | `:TeerNext` |
 | `<leader>tp` | `:TeerPrev` |
-| `<leader>ta` | `:TeerAccept` |
-| `<leader>tf` | `:TeerFlag` |
-| `<leader>tm` | `:TeerNote` |
+| `<leader>tc` | `:TeerComment` |
+| `<leader>tf` | `:TeerFinish` |
+| `<leader>ta` | `:Teer all` |
+| `<leader>tr` | `:Teer again` |
 | `<leader>tu` | `:TeerUseful` |
 | `<leader>tU` | `:TeerNotUseful` |
 | `<leader>td` | `:TeerDiff` |
 | `<leader>tv` | `:TeerPanel` |
+| `<leader>tk` | `:TeerMore` |
 | `<leader>te` | `:TeerPropose` |
 | `<leader>ty` | `:TeerPut` |
 | `<leader>tx` | `:TeerDrop` |
@@ -223,9 +260,9 @@ The plugin sets no key map by itself. Map the commands you use, or let
 
 ## Status line
 
-`require('teer').status()` is the inbox in one line, as `teer status`:
-`3 · 1 close` says three items wait for you and one of them needs a close
-look. It is empty when none waits. It never starts the server.
+`require('teer').status()` is the open review in one line:
+`4 units · 2 comments` says four units are in the list and you wrote two
+comments. It is empty when no review is open.
 
 ```lua
 vim.o.statusline = "%f %{v:lua.require'teer'.status()}"
@@ -240,9 +277,8 @@ plugin and the binary always agree. A binary that is not there, or one
 from before that command, gives one message that says so.
 
 When the server stops while a review is open, the plugin says so and
-keeps the list. The next teer command starts the server again. When
-another client starts it, the plugin finds it within a few seconds and
-follows the review again.
+keeps the list. The next teer command starts the server again, and the
+plugin follows the review again.
 
 While a review is open the server knows where this Neovim listens
 (`v:servername`), so another client of teer can send it to a file and
@@ -254,16 +290,14 @@ The plugin needs no language server.
 
 `teer lsp` is a second client of the same server. The plugin starts it
 (`vim.lsp.start`, name `teer`, root: the git root) for each file of a
-repository that has an item in the inbox. It shows the findings as
-diagnostics, the full text on hover, and the decisions as code actions.
-A decision made through either one shows in both.
+repository with an open review. It shows the findings as diagnostics and
+the full text on hover.
 
 ## Test
 
-`cargo test --test it nvim::` runs `tests/run.lua` in headless Neovim
-against a server in a temp data dir: once with a server the plugin starts,
-loses and finds again, once with a server that has a finding and with
-`teer lsp` attached.
+`tests/run.lua` is the test for headless Neovim; its head says how to run
+it by hand. `cargo test --test it nvim::` runs it, with a server and a
+repository of its own.
 
 [gitsigns.nvim]: https://github.com/lewis6991/gitsigns.nvim
 [diffview.nvim]: https://github.com/sindrets/diffview.nvim

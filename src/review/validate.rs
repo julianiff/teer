@@ -9,10 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::model::{
-    Answer, Change, Cite, Cost, LineRef, Marker, Related, Risk, Shown, Side, Unit, Unmentioned,
-};
-use crate::git::ChangedFile;
+use super::model::{Change, Cost, LineRef, Marker, Risk, Side, Unit, Unmentioned};
 
 const MAX_CHANGES: usize = 3;
 
@@ -222,19 +219,6 @@ pub fn validate_cost(unit: &Unit, raw: &Value) -> (Option<Cost>, Option<Dropped>
     }
 }
 
-/// The questions an answer offers to ask next: one line each, the blank
-/// and the repeated left out, at most `max`.
-pub(crate) fn questions(raw: &[String], max: usize) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for q in raw {
-        let q = one_line(q, super::prompts::MAX_QUESTION);
-        if !q.is_empty() && !out.contains(&q) && out.len() < max {
-            out.push(q);
-        }
-    }
-    out
-}
-
 #[derive(Debug, Deserialize)]
 struct RawUnmentioned {
     #[serde(default)]
@@ -271,156 +255,6 @@ pub fn validate_unmentioned(unit: &Unit, raw: &Value) -> (Option<Unmentioned>, O
 pub(crate) fn one_line(s: &str, max: usize) -> String {
     let s = crate::util::sanitize_agent_text(s);
     crate::util::truncate(&s.split_whitespace().collect::<Vec<_>>().join(" "), max)
-}
-
-/// Validate an Ask answer. Each region it shows must be lines that exist in a
-/// plain file of the repository under `root`; teer reads them itself, from
-/// the reviewed version when the file is one of `files` (the change), and
-/// marks the lines the change adds or edits. A region longer than
-/// [`MAX_SHOWN_LINES`](super::prompts::MAX_SHOWN_LINES) is cut. Related
-/// units must be `units` of the change; units holding shown code of the
-/// change are added. Fails when the answer has neither text nor code.
-pub fn validate_answer(
-    raw: &Value,
-    root: &Path,
-    files: &[ChangedFile],
-    units: &[Unit],
-) -> (Result<Answer, String>, Vec<Dropped>) {
-    use super::prompts::{MAX_RELATED, MAX_SHOWN, MAX_SHOWN_LINES};
-    let mut dropped = Vec::new();
-    let mut drop = |what: String, reason: &str| {
-        dropped.push(Dropped {
-            unit_id: "the question".into(),
-            statement: what,
-            reason: reason.into(),
-        });
-    };
-    let text = crate::util::sanitize_agent_text(raw["text"].as_str().unwrap_or(""))
-        .trim()
-        .to_string();
-    let mut shown: Vec<Shown> = Vec::new();
-    for item in raw["show"].as_array().into_iter().flatten().take(MAX_SHOWN) {
-        let name = one_line(item["file"].as_str().unwrap_or(""), 200);
-        let (start, end) = (item["start"].as_i64(), item["end"].as_i64());
-        let what = format!("{name}:{}-{}", start.unwrap_or(0), end.unwrap_or(0));
-        let Some(file) = repo_path(&name, root) else {
-            drop(what, "outside the repository");
-            continue;
-        };
-        let (Some(start), Some(end)) = (start, end) else {
-            drop(what, "no lines");
-            continue;
-        };
-        if start < 1 || end < start || start > u32::MAX as i64 {
-            drop(what, "bad lines");
-            continue;
-        }
-        let changed_file = files.iter().find(|f| f.path == file);
-        let text = match changed_file {
-            Some(f) => f.new_content.clone().or_else(|| f.old_content.clone()),
-            None => crate::git::read_text_file(root, &file, 4 * 1024 * 1024),
-        };
-        let Some(text) = text else {
-            drop(what, "can't be read");
-            continue;
-        };
-        let lines: Vec<&str> = text.lines().collect();
-        let start = start as u32;
-        if start as usize > lines.len() {
-            drop(what, "no such lines");
-            continue;
-        }
-        let end = (end.min(u32::MAX as i64) as u32)
-            .min(lines.len() as u32)
-            .min(start + MAX_SHOWN_LINES - 1);
-        let cite = Cite { file, start, end };
-        if shown.iter().any(|s| s.cite == cite) {
-            continue;
-        }
-        let changed = changed_file
-            .map(added_lines)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|n| (start..=end).contains(n))
-            .collect();
-        shown.push(Shown {
-            code: lines[start as usize - 1..end as usize]
-                .iter()
-                .map(|l| l.to_string())
-                .collect(),
-            why: one_line(item["why"].as_str().unwrap_or(""), 100),
-            in_change: changed_file.is_some(),
-            changed,
-            cite,
-        });
-    }
-    let mut related: Vec<Related> = Vec::new();
-    for item in raw["related"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .take(MAX_RELATED)
-    {
-        let id = item["id"].as_str().unwrap_or("").trim();
-        if !units.iter().any(|u| u.id == id) {
-            drop(one_line(id, 200), "not a unit of this change");
-            continue;
-        }
-        if !related.iter().any(|r| r.id == id) {
-            related.push(Related {
-                id: id.to_string(),
-                why: one_line(item["why"].as_str().unwrap_or(""), 100),
-            });
-        }
-    }
-    // Code of the change on show: its units are related whatever the agent
-    // said. Not `(top level)`, whose range is the whole file.
-    for s in shown.iter().filter(|s| s.in_change) {
-        for u in units
-            .iter()
-            .filter(|u| u.file == s.cite.file && u.kind != super::model::UnitKind::Module)
-        {
-            let overlaps = u
-                .new_range
-                .is_some_and(|r| r.start <= s.cite.end && s.cite.start <= r.end);
-            if overlaps && related.len() < MAX_RELATED && !related.iter().any(|r| r.id == u.id) {
-                related.push(Related {
-                    id: u.id.clone(),
-                    why: "its code is shown below".into(),
-                });
-            }
-        }
-    }
-    if text.is_empty() && shown.is_empty() {
-        return (Err("the agent returned no answer".into()), dropped);
-    }
-    (
-        Ok(Answer {
-            text,
-            shown,
-            related,
-            next: questions(
-                &serde_json::from_value::<Vec<String>>(raw["next"].clone()).unwrap_or_default(),
-                super::prompts::MAX_NEXT,
-            ),
-        }),
-        dropped,
-    )
-}
-
-/// Lines (1-based) of the new version of `f` that the change adds or edits;
-/// every line of an added file.
-fn added_lines(f: &ChangedFile) -> Vec<u32> {
-    let Some(new) = f.new_content.as_deref() else {
-        return Vec::new();
-    };
-    let new: Vec<&str> = new.lines().collect();
-    let old: Vec<&str> = f.old_content.as_deref().unwrap_or("").lines().collect();
-    crate::util::diff_lines(&old, &new)
-        .into_iter()
-        .filter(|(op, _, _)| *op == crate::util::DiffOp::Insert)
-        .map(|(_, _, j)| j as u32 + 1)
-        .collect()
 }
 
 /// A cited path relative to the repository: `./` and the absolute prefix

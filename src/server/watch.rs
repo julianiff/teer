@@ -271,9 +271,7 @@ mod tests {
     fn item(id: &str, key: ItemKey) -> Item {
         Item {
             sent: None,
-            auto_fix: None,
             editor: None,
-            summary: None,
             description: None,
             id: id.into(),
             kind: ItemKind::AgentWork,

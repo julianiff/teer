@@ -1,12 +1,19 @@
 --- teer.nvim: Neovim as the review screen of teer.
 ---
---- The teer server holds the inbox and the reviews. This plugin is one of
---- its clients: it puts the units of a review into the quickfix list,
---- jumps to the next unit that waits, and sends the decisions. Findings
---- on the code come from `teer lsp`, which this plugin starts.
+--- `:Teer` lists what there is to review in this repository: the pull
+--- requests that ask for your review, and the local changes. The one you
+--- pick goes into the quickfix list: only the units that need you, most
+--- critical first. `:TeerComment` writes a comment on a line, and
+--- `:TeerFinish` ends the review: the pull request is approved (or not)
+--- with your comments on their lines; a local change goes to the agent
+--- with your comments, or is committed.
+---
+--- The teer server builds the reviews and asks the model; this plugin is
+--- one of its clients. Findings on the code come from `teer lsp`, which
+--- this plugin starts.
 
 local Client = require('teer.client')
-local Inbox = require('teer.inbox')
+local Picker = require('teer.picker')
 local Panel = require('teer.panel')
 local Proposal = require('teer.proposal')
 
@@ -16,20 +23,22 @@ local M = {}
 local defaults = {
   --- The teer binary.
   bin = 'teer',
-  --- Start `teer lsp` in the files of a repository the inbox has.
+  --- Start `teer lsp` in the files of a repository with an open review.
   lsp = true,
-  --- After accept or flag, go to the next unit that waits.
-  advance = true,
-  --- Open the quickfix window when `:Teer` fills the list.
+  --- Open the quickfix window when a review fills the list.
   open_list = true,
-  --- true: the quickfix list also has the routine units and the units
-  --- with no behavior change. A flagged unit is in the list in any case.
+  --- true: the quickfix list also has the routine units, the units with no
+  --- behavior change and the test code. `:Teer all` shows them for the
+  --- review that is open.
   list_routine = false,
+  --- A sign beside each line the change touched, in the units of the list.
+  --- Its colour is the level of the unit.
+  change_signs = true,
   --- Set the gitsigns base to the base of the review while it is open, so
   --- its signs show the change of the review.
   gitsigns = true,
-  --- Level and state beside a unit's first line, while `teer lsp` is not
-  --- attached to the buffer.
+  --- The level beside a unit's first line, while `teer lsp` is not attached
+  --- to the buffer.
   marks = true,
   --- A window beside the code that says what teer knows about the unit
   --- under the cursor, and first what points at the cursor line. It opens
@@ -56,7 +65,7 @@ local defaults = {
   virtual_text = false,
   --- true: the lines of each finding are underlined.
   underline = false,
-  --- true: accept / flag / note above each unit, as code lenses.
+  --- true: the level above each unit, as a code lens.
   lens = false,
   --- true: define the key maps of the README under `prefix`.
   mappings = false,
@@ -68,25 +77,22 @@ M.opts = vim.deepcopy(defaults)
 
 local ns = vim.api.nvim_create_namespace('teer')
 local ns_line = vim.api.nvim_create_namespace('teer.line')
+local ns_comment = vim.api.nvim_create_namespace('teer.comment')
 local group = vim.api.nvim_create_augroup('teer', { clear = true })
 
 --- What is open here: the item whose review this Neovim follows, the
---- quickfix list that shows it, and whether the gitsigns base is ours.
-local open = { item = nil, qf_id = nil, qf_item = nil, gitsigns = false }
+--- quickfix list that shows it, whether the list has every unit
+--- (`:Teer all`), whether the gitsigns base is ours, and the directory
+--- the tab had before a pull request's checkout took its place.
+local open = { item = nil, qf_id = nil, qf_item = nil, all = false, gitsigns = false, back = nil }
 local client
 local started = false
-local last_attach = 0
 --- Looks for the server again after it stopped.
 local again
 --- Show the unit under the cursor in the panel (defined with the units).
 local panel_update
 --- Show the one line under the cursor line (defined with the units).
 local line_update
-
---- The inbox buffer says what the server says now.
-local function inbox_update()
-  Inbox.redraw()
-end
 
 local function say(msg, level)
   vim.notify('teer: ' .. msg, level or vim.log.levels.INFO)
@@ -133,53 +139,85 @@ local function unit_line(unit)
   return line, unit.new_range and unit.new_range['end'] or nil
 end
 
---- The first line of the unit's note, as the list and the marks say it.
-local function note_text(unit)
-  if unit.note then
-    return 'note: ' .. vim.split(unit.note.text, '\n')[1]
-  end
-end
-
---- The state of a unit when the user decided: a unit that waits says
---- nothing, because that is what each unit is until then.
-local function decided(unit)
-  return unit.decision ~= 'pending' and unit.decision or nil
-end
-
---- `level · symbol — first finding line [note: its first line]`; a
---- decided unit says its state after the level: `look · accepted · pay`.
+--- `level · symbol — first finding line`.
 local function unit_text(unit)
-  local state = decided(unit)
-  local text = state and ('%s · %s · %s'):format(unit.level, state, unit.symbol)
-    or ('%s · %s'):format(unit.level, unit.symbol)
+  local text = ('%s · %s'):format(unit.level, unit.symbol)
   local first = unit.findings[1] and unit.findings[1].statement or unit.summary
   if first and first ~= '' then
     text = text .. ' — ' .. vim.split(first, '\n')[1]
   end
-  local note = note_text(unit)
-  return note and ('%s [%s]'):format(text, note) or text
+  return text
 end
 
---- Whether `unit` is in the quickfix list: a routine unit and a unit with
---- no behavior change only with `list_routine`, or when it is flagged.
+--- Why `unit` is not in the list: `tests` (test code, found from its
+--- path) or `routine` (routine, or no behavior change). nil: it is in.
+local function hidden(unit)
+  if open.all or M.opts.list_routine then
+    return nil
+  end
+  if unit.test then
+    return 'tests'
+  end
+  return (unit.level == 'routine' or unit.level == 'same') and 'routine' or nil
+end
+
 local function listed(unit)
-  local quiet = unit.level == 'routine' or unit.level == 'same'
-  return not quiet or M.opts.list_routine or unit.decision == 'flagged'
+  return hidden(unit) == nil
 end
 
+--- The units of `r` that are in the list, in its order.
+local function listed_units(r)
+  return vim.tbl_filter(listed, r.units)
+end
+
+--- `23 units hidden (14 tests, 9 routine)`; nil when none is.
+local function hidden_text(r)
+  local n = { tests = 0, routine = 0 }
+  for _, unit in ipairs(r.units) do
+    local why = hidden(unit)
+    if why then
+      n[why] = n[why] + 1
+    end
+  end
+  local total = n.tests + n.routine
+  if total == 0 then
+    return nil
+  end
+  local parts = {}
+  if n.tests > 0 then
+    parts[#parts + 1] = ('%d test%s'):format(n.tests, n.tests == 1 and '' or 's')
+  end
+  if n.routine > 0 then
+    parts[#parts + 1] = ('%d routine'):format(n.routine)
+  end
+  return ('%d unit%s hidden (%s)'):format(total, total == 1 and '' or 's', table.concat(parts, ', '))
+end
+
+--- The entries of the list: the units that need the user, then each
+--- comment, then one line that says what is left out.
 local function qf_entries(r)
   local entries = {}
-  for _, unit in ipairs(r.units) do
-    if listed(unit) then
-      local lnum, end_lnum = unit_line(unit)
-      entries[#entries + 1] = {
-        filename = r.root .. '/' .. unit.file,
-        lnum = lnum,
-        end_lnum = end_lnum,
-        text = unit_text(unit),
-        user_data = unit.id,
-      }
-    end
+  for _, unit in ipairs(listed_units(r)) do
+    local lnum, end_lnum = unit_line(unit)
+    entries[#entries + 1] = {
+      filename = r.root .. '/' .. unit.file,
+      lnum = lnum,
+      end_lnum = end_lnum,
+      text = unit_text(unit),
+      user_data = unit.id,
+    }
+  end
+  for _, comment in ipairs(r.comments or {}) do
+    entries[#entries + 1] = {
+      filename = r.root .. '/' .. comment.file,
+      lnum = comment.line,
+      text = 'your comment — ' .. vim.split(comment.text, '\n')[1],
+      type = 'I',
+    }
+  end
+  local left_out = hidden_text(r)
+  if left_out then
+    entries[#entries + 1] = { text = left_out .. ': `:Teer all` lists them', valid = 0 }
   end
   return entries
 end
@@ -239,33 +277,54 @@ end
 
 -- Marks without the language server -----------------------------------------
 
-local mark_hl = { pending = 'DiagnosticHint', accepted = 'DiagnosticOk', flagged = 'DiagnosticWarn' }
+local level_hl = { close = 'DiagnosticError', look = 'DiagnosticWarn', routine = 'DiagnosticHint', same = 'Comment' }
 
---- Level, state and note at the end of each unit's first line in `buf`. Left
---- out when `teer lsp` is attached: its diagnostics and lenses say more.
+--- What teer shows in `buf` beside the code: a sign on each line the
+--- change touched in the units of the list (its colour is the level),
+--- the level at the end of each unit's first line (left out when `teer
+--- lsp` is attached: its diagnostics say more), and each comment under
+--- its line.
 local function mark(buf)
   if not vim.api.nvim_buf_is_loaded(buf) then
     return
   end
   vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  vim.api.nvim_buf_clear_namespace(buf, ns_comment, 0, -1)
   local r = review()
   local name = vim.api.nvim_buf_get_name(buf)
-  if not (r and M.opts.marks) or name == '' or vim.bo[buf].buftype ~= '' then
-    return
-  end
-  if #vim.lsp.get_clients({ bufnr = buf, name = 'teer' }) > 0 then
+  if not r or name == '' or vim.bo[buf].buftype ~= '' then
     return
   end
   local file = relative(r, name)
   local last = vim.api.nvim_buf_line_count(buf)
+  local lsp = #vim.lsp.get_clients({ bufnr = buf, name = 'teer' }) > 0
   for _, unit in ipairs(r.units) do
-    if unit.file == file and unit.new_range and unit.new_range.start <= last then
-      local state = decided(unit)
-      local text = 'teer: ' .. unit.level .. (state and (' · ' .. state) or '')
-      local note = note_text(unit)
-      vim.api.nvim_buf_set_extmark(buf, ns, unit.new_range.start - 1, 0, {
-        virt_text = { { note and (text .. ' · ' .. note) or text, mark_hl[unit.decision] } },
-        virt_text_pos = 'eol',
+    if unit.file == file and listed(unit) then
+      local hl = level_hl[unit.level]
+      if M.opts.marks and not lsp and unit.new_range and unit.new_range.start <= last then
+        vim.api.nvim_buf_set_extmark(buf, ns, unit.new_range.start - 1, 0, {
+          virt_text = { { 'teer: ' .. unit.level, hl } },
+          virt_text_pos = 'eol',
+        })
+      end
+      for _, run in ipairs(M.opts.change_signs and unit.changed or {}) do
+        for line = run.start, math.min(run['end'], last) do
+          vim.api.nvim_buf_set_extmark(buf, ns, line - 1, 0, { sign_text = '▎', sign_hl_group = hl, priority = 20 })
+        end
+      end
+    end
+  end
+  for _, comment in ipairs(r.comments or {}) do
+    if comment.file == file and comment.line <= last then
+      local rows = {}
+      for i, part in ipairs(vim.split(comment.text, '\n')) do
+        rows[i] = { { (i == 1 and '  ▍ you: ' or '  ▍      ') .. part, 'DiagnosticInfo' } }
+      end
+      vim.api.nvim_buf_set_extmark(buf, ns_comment, comment.line - 1, 0, {
+        virt_lines = rows,
+        sign_text = '●',
+        sign_hl_group = 'DiagnosticInfo',
+        priority = 30,
       })
     end
   end
@@ -371,7 +430,7 @@ end
 --- No review is open here any more: the marks and the gitsigns base go.
 --- The server is told by who calls this, when it does not know yet.
 local function forget()
-  open.item = nil
+  open.item, open.all = nil, false
   if client then
     client.following = nil
   end
@@ -380,7 +439,13 @@ local function forget()
   proposal_all()
   Panel.close()
   line_update()
-  inbox_update()
+  -- A pull request's checkout was the directory of the tab: back to the
+  -- one before it.
+  local back = open.back
+  open.back = nil
+  if back and vim.uv.fs_stat(back) then
+    vim.cmd.tcd(vim.fn.fnameescape(back))
+  end
 end
 
 --- The server stopped: look for one every two seconds, without starting
@@ -422,7 +487,7 @@ local function on_change(what, data)
     forget()
   elseif what == 'lost' and data == open.item then
     forget()
-    say('the item of the open review is not in the inbox any more')
+    say('the server has the open review no more: run :Teer')
   elseif what == 'closed' then
     say('the teer server stopped. The next teer command starts it again')
     look_again()
@@ -430,7 +495,6 @@ local function on_change(what, data)
   if what == 'item' or what == 'state' then
     lsp_start_all()
   end
-  inbox_update()
   redraw_status()
 end
 
@@ -541,7 +605,7 @@ local function open_item(id)
   if open.item and open.item ~= id then
     gitsigns_base(nil)
   end
-  open.item = id
+  open.item, open.all = id, false
   -- The server learns where this Neovim listens: another client can send
   -- it to a file and line of the item.
   local ok, err = c:follow(id, vim.v.servername)
@@ -554,7 +618,7 @@ local function open_item(id)
       end
     end
     forget()
-    return fail(problem or 'this item has no review')
+    return fail(problem or 'this change has no review')
   end
   show_list()
   gitsigns_base(r.base)
@@ -562,297 +626,167 @@ local function open_item(id)
     Panel.open(M.opts.panel_position, M.opts.panel_size)
     panel_update()
   end
+  mark_all()
   line_update()
-  local waits = #vim.tbl_filter(function(unit)
-    return unit.decision == 'pending'
-  end, r.units)
-  inbox_update()
-  say(('%s: %d units, %d wait'):format(r.title, #r.units, waits))
+  local n = #listed_units(r)
+  local left_out = hidden_text(r)
+  say(('%s: %d unit%s to look at%s'):format(r.title, n, n == 1 and '' or 's', left_out and (', ' .. left_out) or ''))
   return true
 end
 
-local open_from_inbox
+--- The item of the review that is open here, as the server has it.
+local function open_entry()
+  for _, item in ipairs(client and client.items or {}) do
+    if item.id == open.item then
+      return item
+    end
+  end
+end
 
---- Fetch the pull request of `item` into the clone it names (`item.fetch`),
---- then open it. The fetch takes a while; the editor stays free.
-local function fetch_then_open(item, tab)
+--- The root of the repository this window is in.
+local function root_here()
+  local name = vim.api.nvim_buf_get_name(0)
+  return (vim.bo.buftype == '' and name ~= '' and git_root(name)) or git_root(vim.fn.getcwd())
+end
+
+--- Open the review of item `id`, whose code is in `dir`, and go to its
+--- most critical unit. A checkout that is not the directory of the tab
+--- becomes it (`:tcd`); `:TeerFinish` and `:TeerClose` go back.
+local function open_in(id, dir)
+  local before = vim.fn.getcwd()
+  local back = open.back
+  -- Another review was open: its directory is not the one to go back to.
+  if open.item then
+    open.back = nil
+    if back and vim.uv.fs_stat(back) then
+      before = back
+    end
+  end
+  if real(dir) ~= real(before) then
+    vim.cmd.tcd(vim.fn.fnameescape(dir))
+  end
+  if not open_item(id) then
+    if real(vim.fn.getcwd()) ~= real(before) then
+      vim.cmd.tcd(vim.fn.fnameescape(before))
+    end
+    return
+  end
+  if real(dir) ~= real(before) then
+    open.back = before
+  end
+  if #listed_units(review()) > 0 then
+    M.jump(1)
+  end
+end
+
+--- Open what the picker's cursor was on: a pull request (tab 1) is
+--- fetched into teer's checkout first, which takes a while; the editor
+--- stays free. A local change (tab 2) is read where it is.
+local function open_picked(tab, row, root)
   local c = connect()
   if not c then
     return
   end
-  say(('fetching %s…'):format(item.title))
-  c:send({ name = 'open', target = { kind = 'pr', url = item.fetch.url, repo = item.fetch.repo } }, function(answer)
+  local target, what
+  if tab == 1 then
+    target, what = { kind = 'pr', url = row.url, repo = root }, ('#%d %s'):format(row.number, row.title)
+  else
+    target, what = { kind = 'repo', path = row.path }, row.name
+  end
+  say(('reading %s…'):format(what))
+  c:send({ name = 'open', target = target }, function(answer)
     vim.schedule(function()
       if not answer.ok then
-        return fail(answer.message or ('%s was not fetched'):format(item.title))
+        return fail(answer.message or ('%s has no review'):format(what))
       end
-      for _, now in ipairs(c.items) do
-        if now.id == answer.item then
-          return open_from_inbox(now, tab)
+      for _, item in ipairs(c.items) do
+        if item.id == answer.item then
+          if item.problem then
+            return fail(item.problem)
+          end
+          return open_in(item.id, item.repo)
         end
       end
+      fail(('%s has nothing to review'):format(what))
     end)
   end)
 end
 
---- Make the directory of the tab the checkout of `item`, follow its
---- review, and go to its most critical unit that waits. With `tab`, in a
---- new tab: the directory of this one stays.
-function open_from_inbox(item, tab)
-  if item.fetch then
-    return fetch_then_open(item, tab)
-  end
-  if item.problem then
-    return fail(item.problem)
-  end
-  if tab then
-    vim.cmd.tabnew()
-  end
-  vim.cmd.tcd(vim.fn.fnameescape(item.repo))
-  if not open_item(item.id) then
-    return
-  end
-  local r = review()
-  for _, unit in ipairs(r and r.units or {}) do
-    if unit.decision == 'pending' then
-      return M.jump(1)
-    end
-  end
-end
-
---- What `send` does with `item`, as a question; nil, with a message,
---- when there is nothing to send.
-local function send_question(item)
-  local c = item.counts
-  if item.turn ~= 'yours' then
-    return say('what is flagged is out already: ' .. (item.sent or 'the agent has it'))
-  end
-  local units = ('%d flagged unit%s'):format(c.flagged, c.flagged == 1 and '' or 's')
-  if not item.pr then
-    if c.flagged == 0 then
-      return say(('nothing is flagged in "%s"'):format(item.title))
-    end
-    return ('Send %s of "%s" to the agent?'):format(units, item.title)
-  end
-  local n = item.pr.number
-  if c.flagged > 0 then
-    return ('Request changes on pull request #%d with %s?'):format(n, units)
-  elseif Inbox.waits(item) == 0 then
-    return ('Approve pull request #%d?'):format(n)
-  end
-  return ('Post your notes as a comment on pull request #%d?'):format(n)
-end
-
---- Send what is flagged in `item`, after a question: the turn goes to
---- the agent or the author. The answer takes a while; the editor stays free.
-local function send_item(item)
-  if item.problem then
-    return fail(item.problem)
-  end
-  local question = send_question(item)
-  if not question or vim.fn.confirm(question, '&Send\n&Cancel', 2) ~= 1 then
-    return
-  end
-  local c = connect()
-  if not c then
-    return
-  end
-  c:send({ name = 'send', item = item.id }, function(answer)
+--- Run `teer <args> --json` in `root` and give `done` what it printed,
+--- decoded, or nil and why it failed.
+local function ask_cli(root, args, done)
+  local cmd = vim.list_extend({ M.opts.bin, '-C', root }, args)
+  cmd[#cmd + 1] = '--json'
+  local ok, err = pcall(vim.system, cmd, { text = true }, function(out)
     vim.schedule(function()
-      if not answer.ok then
-        return fail(answer.message or 'nothing was sent')
+      if out.code ~= 0 then
+        local why = vim.trim(out.stderr or ''):gsub('^teer: ', '')
+        return done(nil, why ~= '' and why or ('teer %s failed'):format(args[1]))
       end
-      say(answer.message or ('sent what is flagged in "%s"'):format(item.title))
+      local decoded, rows = pcall(vim.json.decode, out.stdout)
+      if not decoded or type(rows) ~= 'table' then
+        return done(nil, ('teer %s printed no list'):format(args[1]))
+      end
+      done(rows)
     end)
   end)
-end
-
---- Take `item` out of the inbox. Its saved review stays.
-local function remove_item(item)
-  if act({ name = 'close', item = item.id }) then
-    say(('"%s" is out of the inbox'):format(item.title))
-  end
-end
-
---- The branch that is checked out in worktree `repo`, read from its
---- HEAD file; false when no branch is (a detached HEAD), nil when the
---- file can't be read.
-local function head_branch(repo)
-  local function first_line(path)
-    local file = io.open(path)
-    local line = file and file:read('*l')
-    if file then
-      file:close()
-    end
-    return line
-  end
-  local git = repo .. '/.git'
-  local st = uv.fs_stat(git)
-  if not st then
-    return nil
-  end
-  if st.type == 'file' then
-    -- A linked worktree: the file says where its git directory is.
-    local dir = (first_line(git) or ''):match('^gitdir: (.+)$')
-    if not dir then
-      return nil
-    end
-    git = dir:sub(1, 1) == '/' and dir or (repo .. '/' .. dir)
-  end
-  local head = first_line(git .. '/HEAD')
-  if not head then
-    return nil
-  end
-  return head:match('^ref: refs/heads/(.+)$') or false
-end
-
---- True when the code of `item` is there to open: it has a review, its
---- directory exists, and the branch of a change in a worktree is the one
---- that is checked out there.
-local function can_open(item)
-  if item.problem or not uv.fs_stat(item.repo) then
-    return false
-  end
-  if not item.pr and item.branch then
-    local head = head_branch(item.repo)
-    if head ~= nil and head ~= item.branch then
-      return false
-    end
-  end
-  return true
-end
-
---- The pull request of `item` when its repository is one of `slugs`
---- (`owner/repo` in lower case, as a set): its URL.
-local function pr_here(item, slugs)
-  local key = item.key
-  if not slugs or not key or key.by ~= 'pr' or not slugs[(key.owner .. '/' .. key.repo):lower()] then
-    return nil
-  end
-  return ('https://%s/%s/%s/pull/%d'):format(key.host, key.owner, key.repo, key.number)
-end
-
---- The items of the inbox that can open, and how many can't. In the
---- repository at `root` (its remotes are `slugs`), a pull request of it
---- that teer did not fetch yet can open too: `fetch` of the item says
---- from where.
-local function items_to_open(root, slugs)
-  local all = client and client.items or {}
-  local items = {}
-  for _, item in ipairs(all) do
-    local url = item.problem and pr_here(item, slugs)
-    if url then
-      item = vim.tbl_extend('force', {}, item)
-      item.problem, item.fetch = nil, { url = url, repo = root }
-      items[#items + 1] = item
-    elseif can_open(item) then
-      items[#items + 1] = item
-    end
-  end
-  return items, #all - #items
-end
-
---- The `owner/repo` of each remote of the repository at `root`, as a set.
-local function remote_slugs(root)
-  local slugs = {}
-  local ok, job = pcall(vim.system, { 'git', '-C', root, 'config', '--get-regexp', [[^remote\..*\.url$]] }, { text = true })
-  local out = ok and job:wait(5000) or {}
-  for line in (out.stdout or ''):gmatch('[^\n]+') do
-    local slug = Inbox.slug(line:match('^%S+%s+(.+)$') or '')
-    if slug then
-      slugs[slug] = true
-    end
-  end
-  return slugs
-end
-
---- What comes first in the inbox opened in the repository at `root`: of
---- `items`, the pull requests of that repository that ask for your review.
-local function requested_here(items, root, slugs)
-  local ids = {}
-  for _, item in ipairs(items) do
-    if item.kind == 'review_requested' and pr_here(item, slugs) then
-      ids[item.id] = true
-    end
-  end
-  return { title = 'Review requested in ' .. vim.fs.basename(root), ids = ids }
-end
-
---- The items that wait for the user and can open, in the order of the inbox.
-local function items_that_wait()
-  return vim.tbl_filter(function(item)
-    return item.turn == 'yours' and Inbox.waits(item) > 0
-  end, (items_to_open()))
-end
-
---- `:Teer inbox`: the inbox as a pop-up, with the items that can open.
---- It follows the server; its keys open, send and remove the item under
---- the cursor.
-function M.inbox()
-  local c = connect()
-  if not c then
-    return
-  end
-  -- In a repository, its pull requests that ask for your review come first.
-  local name = vim.api.nvim_buf_get_name(0)
-  local root = (vim.bo.buftype == '' and name ~= '' and git_root(name)) or git_root(vim.fn.getcwd())
-  local slugs = root and remote_slugs(root)
-  Inbox.open({
-    source = function()
-      local items, hidden = items_to_open(root, slugs)
-      local first = root and requested_here(items, root, slugs) or nil
-      return items, open.item, client ~= nil and client:connected(), hidden, first
-    end,
-    open = open_from_inbox,
-    send = send_item,
-    remove = remove_item,
-    refresh = connect,
-  })
-end
-
---- `:TeerNextItem`: open the next item that waits for you, after the one
---- that is open here, at its most critical unit that waits. It wraps.
-function M.next_item()
-  if not connect() then
-    return
-  end
-  local items = items_that_wait()
-  local at = 0
-  for i, item in ipairs(items) do
-    if item.id == open.item then
-      at = i
-    end
-  end
-  local item = items[at % math.max(#items, 1) + 1]
-  if not item or item.id == open.item then
-    return say(item and 'no other item waits for you' or 'no item waits for you')
-  end
-  open_from_inbox(item, false)
-end
-
---- `:Teer`: the item of this repository, read again; outside a
---- repository, or with `inbox`, the inbox.
-function M.open(arg)
-  if arg == 'inbox' then
-    return M.inbox()
-  end
-  local name = vim.api.nvim_buf_get_name(0)
-  local root = (vim.bo.buftype == '' and name ~= '' and git_root(name)) or git_root(vim.fn.getcwd())
-  if not root then
-    return M.inbox()
-  end
-  local ok, id = act({ name = 'open', target = { kind = 'repo', path = root } })
   if not ok then
-    return
+    done(nil, ("can't run %s: %s"):format(M.opts.bin, tostring(err)))
   end
-  if not id then
-    return say('nothing to review in ' .. root)
-  end
-  open_item(id)
 end
 
---- `:TeerClose`: stop following the review; the gitsigns base goes back.
---- With `remove`, the item also leaves the inbox.
+--- `:Teer`: the picker of this repository. Its first tab has the pull
+--- requests that ask for your review, its second the local changes.
+--- `:Teer prs` and `:Teer local` open it on that tab.
+function M.pick(tab)
+  local root = root_here()
+  if not root then
+    return fail('this is no git repository: open a file of one, or :cd into it')
+  end
+  Picker.open({
+    load = function(which, done)
+      ask_cli(root, { which == 1 and 'prs' or 'changes' }, done)
+    end,
+    open = function(which, row)
+      open_picked(which, row, root)
+    end,
+  }, tab)
+end
+
+--- `:Teer`: the picker. `:Teer all`: the list of the open review with
+--- every unit, the routine ones and the test code too; again, without
+--- them. `:Teer again`: read the open change again.
+function M.open(arg)
+  if arg == 'all' then
+    local r = review()
+    if not r then
+      return say('no review is open: run :Teer')
+    end
+    open.all = not open.all
+    fill(r)
+    mark_all()
+    return say(open.all and 'the list has every unit' or 'the list has the units that need you')
+  elseif arg == 'again' then
+    local item = open_entry()
+    if not item then
+      return say('no review is open: run :Teer')
+    end
+    local target = item.pr and { kind = 'pr', url = item.pr.url } or { kind = 'repo', path = item.repo }
+    if act({ name = 'open', target = target }) then
+      say('read again')
+    end
+    return
+  elseif arg == 'prs' then
+    return M.pick(1)
+  elseif arg == 'local' then
+    return M.pick(2)
+  end
+  M.pick()
+end
+
+--- `:TeerClose`: stop following the review; the gitsigns base and the
+--- directory of the tab go back. The server keeps the review and its
+--- comments for the next `:Teer`. With `remove`, it lets them go.
 function M.close(remove)
   local id = open.item
   if not id then
@@ -1129,9 +1063,9 @@ local function go(r, index)
   vim.cmd('normal! zv')
 end
 
---- Go to the next (`step` 1) or previous (`step` -1) unit that waits, in
---- the order of the review, from unit `from` (default: the one under the
---- cursor). It wraps.
+--- Go to the next (`step` 1) or previous (`step` -1) unit of the list, in
+--- its order, from unit `from` (default: the one under the cursor). It
+--- wraps.
 function M.jump(step, from)
   local r = review()
   if not r then
@@ -1146,57 +1080,203 @@ function M.jump(step, from)
   at = at or (step > 0 and 0 or n + 1)
   for i = 1, n do
     local index = (at - 1 + step * i) % n + 1
-    if r.units[index].decision == 'pending' then
+    if listed(r.units[index]) then
       return go(r, index)
     end
   end
-  local others = #vim.tbl_filter(function(item)
-    return item.id ~= r.item
-  end, items_that_wait())
-  if others == 0 then
-    return say('no unit waits')
-  end
-  say(('no unit waits here. %d other item%s for you: :TeerNextItem'):format(others, others == 1 and ' waits' or 's wait'))
+  say('no unit is in the list: :Teer all shows the routine ones')
 end
 
-local function decide(name)
-  local r, unit = target()
-  if not unit then
-    return
-  end
-  if name == 'flag' and unit.decision == 'flagged' then
-    name = 'unflag'
-  end
-  if act({ name = name, item = r.item, unit = unit.id }) and M.opts.advance and name ~= 'unflag' then
-    M.jump(1, unit.id)
-  end
-end
+-- Comments and the end of a review ------------------------------------------------
 
-function M.accept()
-  decide('accept')
-end
-
---- Flag the unit; a flagged unit waits again.
-function M.flag()
-  decide('flag')
-end
-
---- Set the note of the unit. Without `text`, ask; an empty answer deletes
---- the note.
-function M.note(text)
-  local r, unit = target()
-  if not unit then
-    return
-  end
-  local function set(answer)
-    if answer then
-      act({ name = 'note', item = r.item, unit = unit.id, text = answer ~= '' and answer or nil })
+--- The comment of `r` on line `line` of `file`.
+local function comment_at(r, file, line)
+  for _, comment in ipairs(r.comments or {}) do
+    if comment.file == file and comment.line == line then
+      return comment
     end
+  end
+end
+
+--- `:TeerComment [text]`: write a comment on the cursor line. Without
+--- text it asks, with the comment that is there; an empty answer deletes
+--- it. On a pull request the comment is posted on that line; on a local
+--- change it goes to the agent with the line.
+function M.comment(text)
+  local r = review()
+  if not r then
+    return say('no review is open: run :Teer')
+  end
+  local name = vim.api.nvim_buf_get_name(0)
+  local file = vim.bo.buftype == '' and name ~= '' and relative(r, name)
+  if not file then
+    return say('this file is not in the repository of the review')
+  end
+  local line = vim.api.nvim_win_get_cursor(0)[1]
+  local code = vim.api.nvim_get_current_line()
+  local had = comment_at(r, file, line)
+  local function set(answer)
+    if not answer or (answer == '' and not had) then
+      return
+    end
+    act({
+      name = 'comment',
+      item = r.item,
+      file = file,
+      line = line,
+      text = answer ~= '' and answer or nil,
+      code = code,
+    })
   end
   if text and text ~= '' then
     return set(text)
   end
-  vim.ui.input({ prompt = 'teer note: ', default = unit.note and unit.note.text or '' }, set)
+  vim.ui.input({ prompt = 'teer comment: ', default = had and had.text or '' }, set)
+end
+
+--- Send `finish` for the open review and say what the server says. A
+--- message no agent session took goes to the clipboard.
+local function finish(r, how, message)
+  local c = connect()
+  if not c then
+    return
+  end
+  c:send({ name = 'finish', item = r.item, how = how, message = message }, function(answer)
+    vim.schedule(function()
+      if not answer.ok then
+        return fail(answer.message or 'the review was not finished')
+      end
+      local said = answer.message or 'done'
+      if answer.text then
+        vim.fn.setreg('"', answer.text)
+        pcall(vim.fn.setreg, '+', answer.text)
+        said = said .. ' The message is in the clipboard: paste it into your agent.'
+      end
+      say(said)
+    end)
+  end)
+end
+
+--- Ask for the commit message in a small window below, with what the
+--- agent wrote in it. `:w` commits; `q` (or closing the window) does not.
+local function commit_window(r, draft)
+  vim.cmd('botright 10new')
+  local buf, win = vim.api.nvim_get_current_buf(), vim.api.nvim_get_current_win()
+  vim.api.nvim_buf_set_name(buf, 'teer://commit')
+  vim.bo[buf].buftype = 'acwrite'
+  vim.bo[buf].bufhidden = 'wipe'
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].filetype = 'gitcommit'
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(draft, '\n'))
+  vim.bo[buf].modified = false
+  vim.wo[win].winbar = ' teer: the commit message · :w commits · q cancels '
+  local function leave()
+    if vim.api.nvim_win_is_valid(win) then
+      vim.api.nvim_win_close(win, true)
+    end
+  end
+  vim.api.nvim_create_autocmd('BufWriteCmd', {
+    buffer = buf,
+    callback = function()
+      local message = vim.trim(table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), '\n'))
+      if message == '' then
+        return fail('the commit message is empty')
+      end
+      vim.bo[buf].modified = false
+      leave()
+      say('committing…')
+      finish(r, 'commit', message)
+    end,
+  })
+  vim.keymap.set('n', 'q', leave, { buffer = buf, nowait = true, desc = 'teer: do not commit' })
+end
+
+--- Commit the reviewed files: the agent writes a message first, which
+--- takes a moment; the editor stays free.
+local function commit(r)
+  local c = connect()
+  if not c then
+    return
+  end
+  say('writing a commit message…')
+  c:send({ name = 'draft', item = r.item }, function(answer)
+    vim.schedule(function()
+      if not answer.ok then
+        return fail(answer.message or 'no commit message')
+      end
+      commit_window(r, answer.text or '')
+    end)
+  end)
+end
+
+--- What `:TeerFinish` offers for review `r` of `item`: `{ label, run }`
+--- each. A pull request: approve, request changes, comment. A local
+--- change: send the comments to the agent, commit.
+local function finish_choices(r, item)
+  local n = #(r.comments or {})
+  local with = n == 0 and '' or (' with %d comment%s'):format(n, n == 1 and '' or 's')
+  local choices = {}
+  local function add(label, run)
+    choices[#choices + 1] = { label = label, run = run }
+  end
+  if item.pr then
+    local pr = '#' .. item.pr.number
+    add(('Approve %s%s'):format(pr, with), function()
+      finish(r, 'approve')
+    end)
+    add(('Request changes on %s%s'):format(pr, with), function()
+      finish(r, 'request_changes')
+    end)
+    if n > 0 then
+      add(('Comment on %s: %d comment%s, no verdict'):format(pr, n, n == 1 and '' or 's'), function()
+        finish(r, 'comment')
+      end)
+    end
+  else
+    if n > 0 then
+      add(('Send %d comment%s to the agent'):format(n, n == 1 and '' or 's'), function()
+        finish(r, 'send')
+      end)
+    end
+    if r.head == 'WORKTREE' then
+      add(n > 0 and 'Commit the changes (the comments are dropped)' or 'Commit the changes', function()
+        commit(r)
+      end)
+    end
+  end
+  return choices
+end
+
+--- `:TeerFinish`: end the review. It asks what to do. `how` (`approve`,
+--- `request`, `comment`, `send`, `commit`) answers for a key map.
+function M.finish(how)
+  local r, item = review(), open_entry()
+  if not r or not item then
+    return say('no review is open: run :Teer')
+  end
+  local choices = finish_choices(r, item)
+  if #choices == 0 then
+    return say('nothing to do here: the branch is committed and has no comment. :TeerComment writes one')
+  end
+  if how and how ~= '' then
+    local words = { approve = 'Approve', request = 'Request', comment = 'Comment', send = 'Send', commit = 'Commit' }
+    for _, choice in ipairs(choices) do
+      if words[how] and choice.label:find(words[how], 1, true) == 1 then
+        return choice.run()
+      end
+    end
+    return fail(('%s is not possible for this review'):format(how))
+  end
+  vim.ui.select(choices, {
+    prompt = 'Finish the review of ' .. r.title,
+    format_item = function(choice)
+      return choice.label
+    end,
+  }, function(choice)
+    if choice then
+      choice.run()
+    end
+  end)
 end
 
 --- Mark a finding of the unit useful (`value` true) or not. The finding
@@ -1300,50 +1380,26 @@ end
 
 -- Status line and setup ---------------------------------------------------------
 
---- The inbox in one line, as `teer status`: the items that wait for you,
---- and how many of those need a close look (`3 · 1 close`). Empty when
---- none waits or no server runs. It never starts the server; it looks
---- for one again every few seconds.
+--- The open review in one line, for a status line: the units in the list
+--- and your comments (`4 units · 2 comments`). Empty when none is open.
 function M.status()
-  if not (client and client:connected()) then
-    local now = uv.now()
-    if now - last_attach > 5000 or last_attach == 0 then
-      last_attach = now
-      M.attach()
-    end
+  local r = review()
+  if not r then
     return ''
   end
-  local yours, close = 0, 0
-  for _, item in ipairs(client.items) do
-    if item.turn == 'yours' then
-      yours = yours + 1
-      close = close + (item.counts.close > 0 and 1 or 0)
-    end
-  end
-  if yours == 0 then
-    return ''
-  end
-  return close == 0 and tostring(yours) or ('%d · %d close'):format(yours, close)
-end
-
---- Connect when a server runs, without waiting and without starting one.
-function M.attach()
-  start()
-  if not client then
-    client = Client.new({ bin = M.opts.bin, on_change = on_change })
-  end
-  client:attach()
+  local n, c = #listed_units(r), #(r.comments or {})
+  local text = ('%d unit%s'):format(n, n == 1 and '' or 's')
+  return c == 0 and text or ('%s · %d comment%s'):format(text, c, c == 1 and '' or 's')
 end
 
 local maps = {
-  { 't', 'Teer', 'the review of this repository' },
-  { 'i', 'Teer inbox', 'the inbox' },
-  { 'N', 'TeerNextItem', 'next item that waits for you' },
-  { 'n', 'TeerNext', 'next unit that waits' },
-  { 'p', 'TeerPrev', 'previous unit that waits' },
-  { 'a', 'TeerAccept', 'accept the unit' },
-  { 'f', 'TeerFlag', 'flag the unit, or take the flag back' },
-  { 'm', 'TeerNote', 'note on the unit' },
+  { 't', 'Teer', 'pick a pull request or a local change' },
+  { 'n', 'TeerNext', 'next unit' },
+  { 'p', 'TeerPrev', 'previous unit' },
+  { 'c', 'TeerComment', 'comment on this line' },
+  { 'f', 'TeerFinish', 'finish the review' },
+  { 'a', 'Teer all', 'list every unit, or only the ones that need you' },
+  { 'r', 'Teer again', 'read the change again' },
   { 'u', 'TeerUseful', 'the finding is useful' },
   { 'U', 'TeerNotUseful', 'the finding is not useful' },
   { 'd', 'TeerDiff', 'this file against the base of the review' },
@@ -1368,7 +1424,6 @@ function M.setup(opts)
       vim.keymap.set('n', M.opts.prefix .. map[1], '<cmd>' .. map[2] .. '<cr>', { desc = 'teer: ' .. map[3] })
     end
   end
-  vim.schedule(M.attach)
 end
 
 return M

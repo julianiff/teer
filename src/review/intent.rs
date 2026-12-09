@@ -486,28 +486,6 @@ impl Review {
     }
 }
 
-/// The agent's summary of the whole change, cleaned: one paragraph, at most
-/// 300 characters.
-pub fn clean_summary(answer: &serde_json::Value) -> Option<String> {
-    let s = clean_line(answer["summary"].as_str()?, 300);
-    (!s.is_empty()).then_some(s)
-}
-
-/// Whether to ask for the summary of the whole change now: there is
-/// something the author said (commits or a PR), no summary yet, and every
-/// unit that changes behavior has been described.
-pub fn wants_summary(review: &Review) -> bool {
-    use super::model::Prep;
-    let i = &review.intent;
-    let units: Vec<&Unit> = review.units.iter().filter(|u| u.needs_agent()).collect();
-    i.summary.is_none()
-        && (!i.commits.is_empty() || i.pr.is_some())
-        && units.iter().any(|u| u.prep == Prep::Ready)
-        && units
-            .iter()
-            .all(|u| matches!(u.prep, Prep::Ready | Prep::Unavailable))
-}
-
 /// What a describe prompt is told about the author's intent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Brief {

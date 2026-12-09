@@ -20,6 +20,12 @@ function M.check()
     health.error('git is not on PATH', { ':TeerDiff and the reviews need git' })
   end
 
+  if vim.fn.executable('gh') == 1 then
+    health.ok('gh is on PATH: :Teer lists the pull requests that ask for your review')
+  else
+    health.info('gh is not on PATH: :Teer lists no pull request')
+  end
+
   local about, err = Client.endpoint(bin)
   if not about then
     health.error(err, {
@@ -48,7 +54,7 @@ function M.check()
     end
   end
   if teer.opts.lsp then
-    health.info("teer lsp starts in the files of a repository the inbox has (option 'lsp')")
+    health.info("teer lsp starts in the files of a repository with an open review (option 'lsp')")
   else
     health.info("teer lsp is switched off (option 'lsp')")
   end

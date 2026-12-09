@@ -2,44 +2,33 @@
 name = "teer"
 version = "0.6.0"
 edition = "2024"
-description = "teer: the essence of every revision. Semantic code review in the terminal."
+description = "teer: the essence of every revision. Semantic code review in Neovim."
 license = "Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/julianiff/teer"
 homepage = "https://github.com/julianiff/teer"
-keywords = ["code-review", "tui", "git", "claude", "tree-sitter"]
+keywords = ["code-review", "neovim", "git", "claude", "tree-sitter"]
 categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]
 name = "teer"
 path = "src/main.rs"
-# The binary is the terminal front end.
-required-features = ["tui"]
 
 [lib]
 name = "teer"
 path = "src/lib.rs"
-
-[features]
-default = ["tui"]
-# The terminal front end (`src/tui`, `src/cli.rs` and the `teer` binary).
-# Off, the library has no terminal crates: the review core and
-# `session` only.
-tui = ["dep:crossterm", "dep:ratatui"]
 
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 clap = { version = "4.6", features = ["derive"] }
-crossterm = { version = "0.29", features = ["event-stream"], optional = true }
 directories = "6"
 futures = "0.3"
 # `teer lsp`: the language server over stdio (`src/lsp`).
 lsp-server = "0.10"
 lsp-types = "0.97"
 regex = "1.13"
-ratatui = { version = "0.30", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Splits the `editor` command into words (quotes keep spaces); no shell runs it.
@@ -62,11 +51,9 @@ unicode-width = "0.2"
 [dev-dependencies]
 insta = "1"
 
-# The integration tests drive the terminal front end.
 [[test]]
 name = "it"
 path = "tests/it/main.rs"
-required-features = ["tui"]
 
 [profile.release]
 lto = "thin"

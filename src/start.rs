@@ -2,7 +2,7 @@
 //! repository's changes, its branch, a pull request), the agent that
 //! prepares it, and the session it works in.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -192,119 +192,4 @@ pub fn pr_base_ref(repo: &Path) -> Option<String> {
         .into_iter()
         .chain([name])
         .find(|r| git::commit_of(repo, r).is_some())
-}
-
-/// The Claude Code session that wrote `review`'s changes in the last day
-/// ([`crate::agent::sessions::wrote_changes`]), if there is one.
-pub fn writer_session(review: &Review) -> Option<SessionInfo> {
-    let root = crate::agent::sessions::projects_root()?;
-    let changed: Vec<PathBuf> = review
-        .files
-        .iter()
-        .flat_map(|f| std::iter::once(&f.path).chain(&f.old_path))
-        .chain(review.skipped.iter().map(|f| &f.path))
-        .cloned()
-        .collect();
-    crate::agent::sessions::wrote_changes(
-        &root,
-        &review.repo_root,
-        &changed,
-        std::time::SystemTime::now(),
-    )
-}
-
-/// A review ready to show: the review, the agent found (or why there is
-/// none), the session asked for (`--session`, or the Claude Code session
-/// that wrote the changes), the config and the keys.
-pub struct Launch {
-    pub review: Review,
-    pub agent: std::result::Result<Agent, String>,
-    pub session_arg: Option<String>,
-    pub cfg: Config,
-    pub keymap: crate::keymap::Keymap,
-}
-
-/// A review begun: the app on its first screen, the runtime that carries
-/// out its effects, the channel their answers come back on, and the
-/// effects to carry out first.
-pub struct Begun {
-    pub app: crate::session::App,
-    pub runtime: crate::session::Runtime,
-    pub events: tokio::sync::mpsc::UnboundedReceiver<crate::session::AppEvent>,
-    pub initial: Vec<crate::session::Effect>,
-}
-
-/// Begin `l` as every front end does: the app on the queue, started with
-/// the agent and the session (a fresh one in the repo when none was asked
-/// for), and the runtime with the configured editor. With `server`, the
-/// app is a client of the teer server there
-/// ([`crate::session::link`]): the review is every client's, and what only
-/// this screen has of it comes back from its own copy. Without, the app
-/// works alone and saves the review itself.
-pub fn begin(mut l: Launch, server: Option<crate::client::Endpoint>) -> Result<Begun> {
-    if server.is_some() {
-        crate::session::own::restore(&mut l.review);
-    }
-    let base = (l.review.head != git::WORKTREE).then(|| l.review.base.clone());
-    let build = crate::review::BuildOptions {
-        base,
-        languages: l.cfg.languages.clone(),
-    };
-    let editor = l.cfg.editor()?;
-    let mut app = crate::session::App::new(l.review, l.cfg, l.keymap);
-    let repo = app.review.repo_root.clone();
-    let (adapter, sessions, note) = match l.agent {
-        Ok(a) => (Some(a.adapter), a.sessions, None),
-        Err(why) => (None, Vec::new(), Some(why)),
-    };
-    let session = match l.session_arg {
-        Some(id) => {
-            let mut s = session_by_id(&id, &sessions, &repo);
-            if app.review.pr.is_some() {
-                // Read the PR's code, not the checkout the session was made in.
-                s.cwd = repo.clone();
-            }
-            s
-        }
-        None => SessionRef::fresh(app.cfg.provider().name(), repo),
-    };
-    let (tx, events) = tokio::sync::mpsc::unbounded_channel();
-    app.link = server.map(|ep| crate::session::link::Link::attach(ep, &app.review, tx.clone()));
-    let initial = app.start(adapter.is_some(), note, sessions, Some(session));
-    if let Some(b) = app.review.pr.as_ref().and_then(|p| p.base_assumed.clone()) {
-        app.status = format!("base assumed: {} (PR has conflicts)", sanitize(&b));
-    }
-    let runtime = crate::session::Runtime {
-        adapter,
-        tx,
-        build,
-        tools: crate::approve::Tools {
-            editor,
-            ..Default::default()
-        },
-    };
-    Ok(Begun {
-        app,
-        runtime,
-        events,
-        initial,
-    })
-}
-
-/// What a review with no files says: there is nothing in it, and where.
-pub fn nothing_to_show(review: &Review) -> String {
-    let what = if let Some(pr) = &review.pr {
-        format!("changes in PR #{}", pr.number)
-    } else if review.head == git::WORKTREE {
-        "uncommitted changes".to_string()
-    } else {
-        let base = review.branch.as_ref().map(|b| b.base.clone());
-        let base = base.unwrap_or_else(|| review.base.chars().take(7).collect());
-        format!("changes since {}", sanitize(&base))
-    };
-    let place = match &review.pr {
-        Some(pr) => format!("{}/{}", pr.owner, pr.repo),
-        None => review.repo_root.display().to_string(),
-    };
-    format!("teer: no {what} to review in {place}")
 }

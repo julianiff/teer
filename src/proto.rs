@@ -26,10 +26,8 @@ pub const BUILD: &str = env!("CARGO_PKG_VERSION");
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ClientKind {
-    Tui,
     Lsp,
     Nvim,
-    Mcp,
     Cli,
 }
 
@@ -60,26 +58,9 @@ pub enum Request {
 pub enum Action {
     /// Add the change at `target` to the inbox, or read it again when it
     /// is there. Answered with the item's id.
-    Open {
-        target: Target,
-    },
+    Open { target: Target },
     /// Take the item out of the inbox. Its saved review stays.
-    Close {
-        item: String,
-    },
-    Accept {
-        item: String,
-        unit: String,
-    },
-    Flag {
-        item: String,
-        unit: String,
-    },
-    /// Take a decision back: the unit is pending again.
-    Unflag {
-        item: String,
-        unit: String,
-    },
+    Close { item: String },
     /// Set the note on a unit; without `text`, delete it.
     Note {
         item: String,
@@ -96,44 +77,8 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         useful: Option<bool>,
     },
-    /// Put proposed hunks (indexes into [`ProposalState::hunks`]) into the
-    /// working tree; none named means every open one. On a pull request
-    /// they become suggestions instead.
-    Apply {
-        item: String,
-        unit: String,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        hunks: Vec<usize>,
-    },
     /// Ask the agent for a proposed change on a unit.
-    Propose {
-        item: String,
-        unit: String,
-    },
-    /// Send what is flagged: the turn goes to the agent or the author.
-    Send {
-        item: String,
-    },
-    /// The client gave what is flagged to the agent itself (the terminal
-    /// screen starts or resumes the agent): the turn goes to the agent, and
-    /// the server delivers nothing.
-    Sent {
-        item: String,
-    },
-    /// Take the turn back without waiting for a fix.
-    TakeBack {
-        item: String,
-    },
-    /// An agent says what it did about a flagged unit.
-    Answer {
-        item: String,
-        unit: String,
-        text: String,
-    },
-    /// Take back the last decision step of the item's review.
-    Undo {
-        item: String,
-    },
+    Propose { item: String, unit: String },
     /// Follow one item's review (answered with a [`State`] that holds it);
     /// without `item`, the inbox alone again.
     Subscribe {
@@ -149,27 +94,61 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         address: Option<String>,
     },
-    /// An agent says it is done with the item and gives the turn to the
-    /// user: the change is read again, as when the agent stops. Works for
-    /// a pull request too. `summary` is what the agent says it did
-    /// ([`Item::summary`]).
-    RequestReview {
-        item: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        summary: Option<String>,
-    },
     /// The client put proposed hunks into the files itself (an editor's
-    /// own edit): mark them as put in and read the change again, as
-    /// [`Action::Apply`] does after it wrote them. None named means every
-    /// open one.
+    /// own edit): mark them as put in and read the change again. None
+    /// named means every open one.
     Applied {
         item: String,
         unit: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         hunks: Vec<usize>,
     },
+    /// Write a comment on one line of the new code (`:TeerComment`);
+    /// without `text`, delete the one there. `file` is relative to
+    /// [`ReviewState::root`]; `code` is the text of the line, so the
+    /// reader of the comment knows the line when the numbers moved.
+    Comment {
+        item: String,
+        file: PathBuf,
+        line: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+    },
+    /// End the review (`:TeerFinish`): post it on the pull request with a
+    /// verdict, send the comments to the agent session that runs in the
+    /// repository, or commit the reviewed files. `message` is the commit
+    /// message of [`Finish::Commit`].
+    Finish {
+        item: String,
+        how: Finish,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+    /// Ask for a commit message for the item's change: [`Message::Done`]
+    /// carries it as `text`.
+    Draft { item: String },
     /// Stop the server (`teer kill-server`).
     Shutdown,
+}
+
+/// How [`Action::Finish`] ends a review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Finish {
+    /// A pull request: approve it. The comments go with the review.
+    Approve,
+    /// A pull request: request changes.
+    RequestChanges,
+    /// A pull request: the comments alone, no verdict.
+    Comment,
+    /// A local change: the comments go to the agent session that runs in
+    /// the repository. When none takes them, the answer carries the
+    /// message as `text`.
+    Send,
+    /// A local change: commit the reviewed files.
+    Commit,
 }
 
 /// The change an [`Action::Open`] names.
@@ -193,45 +172,12 @@ pub enum Target {
     },
 }
 
-/// What an adapter reports (`teer notify`, the tree watch, the GitHub poll).
+/// What the tree watch reports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "name", rename_all = "snake_case")]
 pub enum Event {
-    /// An agent (`claude`, `codex`, `pi`) stopped in `cwd`.
-    AgentStopped {
-        agent: String,
-        cwd: PathBuf,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session_id: Option<String>,
-    },
     /// The files of `repo` changed and then stayed the same.
     TreeQuiet { repo: PathBuf },
-    /// A review of the pull request at URL `pr` is requested from the user.
-    ReviewRequested {
-        pr: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        repo: Option<PathBuf>,
-    },
-    /// Someone reviewed the user's pull request at URL `pr`.
-    ReviewReceived {
-        pr: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        repo: Option<PathBuf>,
-    },
-    /// The user ran teer in `cwd`.
-    UserOpened { cwd: PathBuf },
-    /// [`Event::AgentStopped`], from a hook that waits up to `seconds` for
-    /// a finding to give back to its agent (`teer notify --wait`). It is
-    /// answered when the check is done or the time is over; a round in
-    /// [`Item::auto_fix`] that went out by [`Via::Hook`] is the hook's to
-    /// hand over.
-    AgentWaits {
-        agent: String,
-        cwd: PathBuf,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session_id: Option<String>,
-        seconds: u64,
-    },
 }
 
 /// What the server sends.
@@ -251,6 +197,10 @@ pub enum Message {
         item: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
+        /// Text for the user to keep: a message no agent session took,
+        /// a commit message ([`Action::Draft`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
     },
     /// Action or event `for` failed; without `for`, a line the server
     /// could not read.
@@ -371,43 +321,11 @@ pub struct Item {
     /// connected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editor: Option<String>,
-    /// What the agent said it did when it gave the turn back
-    /// ([`Action::RequestReview`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
     /// The description of the pull request, as its author wrote it on
     /// GitHub. Untrusted text, sanitised and capped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
-    /// The rounds teer started by itself (the loop without a human).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auto_fix: Option<AutoFix>,
-}
-
-/// What the loop without a human did on an item: the agent that stopped
-/// got a critical finding back before the user saw the item.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AutoFix {
-    /// How many rounds teer started by itself.
-    pub rounds: u32,
-    /// The last of them, as [`Item::fix_rounds`] counted it: while the
-    /// two are the same, the round that went out last is teer's own.
-    pub round: u32,
-    /// How that round reached the agent.
-    pub via: Via,
-    /// What the agent was told: each finding with its file and lines.
-    pub text: String,
-}
-
-/// How a round of the loop without a human reaches the agent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Via {
-    /// The hook that reported the stop gives it back (`teer notify --wait`).
-    Hook,
-    /// teer sends it to the running session (`crate::send`).
-    Session,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -415,8 +333,6 @@ pub enum Via {
 pub enum ItemKind {
     AgentWork,
     ReviewRequested,
-    ReviewReceived,
-    FixReturned,
 }
 
 impl ItemKind {
@@ -424,8 +340,6 @@ impl ItemKind {
         match self {
             ItemKind::AgentWork => "agent work",
             ItemKind::ReviewRequested => "review requested",
-            ItemKind::ReviewReceived => "review received",
-            ItemKind::FixReturned => "fix returned",
         }
     }
 }
@@ -520,12 +434,28 @@ pub struct ReviewState {
     pub title: String,
     /// Most critical first.
     pub units: Vec<UnitState>,
-    pub can_undo: bool,
     /// Grows with each change of the item's review while the server
     /// runs: of two states of one item, the one with the higher number is
     /// the newer.
     #[serde(default)]
     pub revision: u64,
+    /// The comments the user wrote on lines ([`Action::Comment`]), by
+    /// file and line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comments: Vec<Comment>,
+}
+
+/// A comment of the user on one line of the new code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Comment {
+    /// Relative to [`ReviewState::root`].
+    pub file: PathBuf,
+    /// 1-based, in the new file.
+    pub line: u32,
+    pub text: String,
+    /// The text of the line when the comment was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -563,14 +493,16 @@ pub struct UnitState {
     /// How the unit stands with the agent, when it went out in a fix round.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix: Option<Fix>,
-    /// What the agent said it did about the unit ([`Action::Answer`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub answer: Option<String>,
     /// The lines of the new file the change added or changed inside the
     /// unit, as runs; where the change only removed lines, the line after
     /// the first removal. Empty when the new file has none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed: Vec<Lines>,
+    /// The unit is test code, found from its path or its test module
+    /// ([`crate::units::whole::is_test_unit`]): a client leaves it out of
+    /// the list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub test: bool,
 }
 
 /// Lines of a file, 1-based, both ends included.
@@ -760,6 +692,7 @@ mod tests {
             r#for: 2,
             item: Some("i".into()),
             message: None,
+            text: None,
         };
         assert_eq!(done, plain);
         assert_eq!(

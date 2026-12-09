@@ -32,25 +32,6 @@ pub enum Level {
 }
 
 impl Level {
-    pub fn title(self) -> &'static str {
-        match self {
-            Level::Same => "No behavior change",
-            Level::Routine => "Routine",
-            Level::Look => "Worth a look",
-            Level::Attention => "Needs a close look",
-        }
-    }
-
-    /// The level's mark: a vertical bar. Its colour says the level (red,
-    /// yellow, grey: `tui::slim::level_style`); a thin one is accepted
-    /// for you.
-    pub fn bar(self) -> &'static str {
-        match self {
-            Level::Same => "│",
-            Level::Routine | Level::Look | Level::Attention => "┃",
-        }
-    }
-
     /// The level a unit at this one is shown at. The units to review show
     /// three levels: one with no behavior change that waits for the
     /// reviewer (`auto_accept = "none"`, or taken back) is routine. Only one

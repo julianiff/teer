@@ -204,12 +204,12 @@ pub fn file_names(review: &Review) -> Vec<String> {
         .collect()
 }
 
-/// Summaries of the accepted units with a behavior change, in list order.
-pub fn accepted_summaries(review: &Review, order: &[usize]) -> Vec<String> {
+/// Summaries of the units with a behavior change, in list order.
+pub fn summaries(review: &Review, order: &[usize]) -> Vec<String> {
     order
         .iter()
         .filter_map(|&i| review.units.get(i))
-        .filter(|u| u.status != UnitStatus::NoBehaviorChange && u.decision == Decision::Accepted)
+        .filter(|u| u.status != UnitStatus::NoBehaviorChange)
         .filter_map(|u| u.summary.clone())
         .collect()
 }
@@ -220,7 +220,8 @@ pub struct DraftInput {
     pub repo: PathBuf,
     /// One line per reviewed file, e.g. `modified src/a.rs`.
     pub files: Vec<String>,
-    /// One line per accepted unit: where, what, and the agent's statements.
+    /// One line per unit with a behavior change: where, what, and the
+    /// agent's statements.
     pub units: Vec<String>,
 }
 
@@ -246,7 +247,7 @@ pub fn draft_input(review: &Review, order: &[usize]) -> DraftInput {
     let units = order
         .iter()
         .filter_map(|&i| review.units.get(i))
-        .filter(|u| u.status != UnitStatus::NoBehaviorChange && u.decision == Decision::Accepted)
+        .filter(|u| u.status != UnitStatus::NoBehaviorChange)
         .map(|u| {
             let mut s = format!("{} {} ({})", u.file.display(), u.symbol, u.status_word());
             if let Some(sum) = &u.summary {
@@ -393,7 +394,7 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    /// The status line; `rerun` is the label of the re-run key.
+    /// The status line; `rerun` is what reads the change again (`:Teer`).
     pub fn text(&self, rerun: &str) -> String {
         match self {
             Refusal::NotReviewed => "Not everything is accepted yet; nothing was committed.".into(),
@@ -402,10 +403,10 @@ impl Refusal {
                 "A {what} is in progress; finish or abort it before committing. Nothing was committed."
             ),
             Refusal::HeadMoved { reviewed, now } => format!(
-                "HEAD moved since you reviewed (reviewed {reviewed}, now {now}). Press {rerun} to re-run the review."
+                "HEAD moved since you reviewed (reviewed {reviewed}, now {now}). {rerun} reads the change again."
             ),
             Refusal::Changed(file) => format!(
-                "Files changed since you reviewed them ({file}). Press {rerun} to re-run the review."
+                "Files changed since you reviewed them ({file}). {rerun} reads the change again."
             ),
             Refusal::Nothing => "Nothing to commit: the reviewed files have no changes.".into(),
         }

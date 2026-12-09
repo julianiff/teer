@@ -1,8 +1,10 @@
-//! `teer setup`, without the screen: the agents it offers, what is found
-//! of them on this machine, the models to pick from, and writing the choice
-//! into the config (comments and other settings stay as they are).
+//! `teer setup`: the agents it offers, what is found of them on this
+//! machine, the models to pick from, writing the choice into the config
+//! (comments and other settings stay as they are).
+//! It asks line by line on the terminal ([`run`]).
 
 use std::ffi::OsStr;
+use std::io::{BufRead, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -10,8 +12,7 @@ use anyhow::{Context, Result};
 use toml_edit::{DocumentMut, value};
 
 use crate::config::{Config, Provider};
-use crate::hooks::{Hook, State};
-use crate::keymap::{Action, Keymap};
+use crate::util::sanitize;
 
 /// One of the agents setup offers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,81 +85,28 @@ pub enum Found {
 /// How long `gh auth status` may take: it asks GitHub.
 const GH_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The programs [`tools`] looks for, in its order: the editor by the name
-/// `editor` in `cfg` gives it.
-pub fn tool_names(cfg: &Config) -> Vec<String> {
-    let editor = cfg.editor().map_or("editor".into(), |e| e.name());
-    vec!["git".into(), "gh".into(), editor]
-}
-
-/// What is found of each of [`tool_names`]: git teer needs, gh for pull
-/// requests (installed and logged in), the editor of `cfg` for
-/// `goto.editor` in `keys`.
-pub async fn tools(cfg: &Config, keys: &Keymap) -> Vec<Tool> {
-    let names = tool_names(cfg);
+/// What is found of git, which teer needs, and of gh for pull requests
+/// (installed and logged in).
+pub async fn tools() -> Vec<Tool> {
     let gh_program = crate::approve::Tools::default().gh;
     let git = tokio::task::spawn_blocking(|| crate::agent::claude::is_installed("git"));
     let gh = gh_tool(&gh_program).await;
     let git = git.await.unwrap_or(false);
-    let tool = |name: &String, needed, found: bool, missing: &str, about: &str| Tool {
-        name: name.clone(),
-        needed,
-        found: if found {
+    let git = Tool {
+        name: "git".into(),
+        needed: true,
+        found: if git {
             Found::Ready("found".into())
         } else {
-            Found::Missing(missing.into())
+            Found::Missing("not installed".into())
         },
-        about: about.into(),
-    };
-    // Looked up, not run: `--version` may open an IDE's window.
-    let opens = format!(
-        "`{}` opens a unit in it (`editor` in the config)",
-        keys.label(Action::GotoEditor)
-    );
-    let editor = match cfg.editor() {
-        Ok(e) => tool(
-            &names[2],
-            false,
-            on_path(e.program()),
-            "not installed",
-            &opens,
-        ),
-        Err(e) => Tool {
-            name: names[2].clone(),
-            needed: false,
-            found: Found::Broken("invalid".into()),
-            about: format!("{e:#}"),
+        about: if git {
+            "reads the changes".into()
+        } else {
+            "needed: teer reads every change with it".into()
         },
     };
-    vec![
-        tool(
-            &names[0],
-            true,
-            git,
-            "not installed",
-            if git {
-                "reads the changes"
-            } else {
-                "needed: teer reads every change with it"
-            },
-        ),
-        gh,
-        editor,
-    ]
-}
-
-/// Is `program` an executable file: as given when it has a `/`, else in a
-/// folder on PATH?
-fn on_path(program: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    let runs = |p: &Path| {
-        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    };
-    if program.contains('/') {
-        return runs(Path::new(program));
-    }
-    std::env::var_os("PATH")
-        .is_some_and(|path| std::env::split_paths(&path).any(|dir| runs(&dir.join(program))))
+    vec![git, gh]
 }
 
 /// Is `gh` installed and logged in? `gh auth status` says, with the account.
@@ -251,27 +199,6 @@ pub async fn test_answer(cfg: Config) -> Result<Duration, String> {
     }
 }
 
-/// Do what setup planned for each of `hooks`: add the entry of one that is
-/// not installed, take out the entry of one that is. What was done, one
-/// line per hook; `Err` when it failed.
-pub fn change_hooks(hooks: &[Hook]) -> Vec<Result<String, String>> {
-    hooks
-        .iter()
-        .map(|h| {
-            let one = std::slice::from_ref(h);
-            let (changed, done) = match h.state {
-                State::Installed => (crate::hooks::remove(one), "removed from"),
-                _ => (crate::hooks::install(one), "added to"),
-            };
-            match changed {
-                Ok(files) if files.is_empty() => Ok(format!("{}: nothing to change", h.title())),
-                Ok(_) => Ok(format!("{}: {done} {}", h.title(), h.file.display())),
-                Err(e) => Err(format!("{e:#}")),
-            }
-        })
-        .collect()
-}
-
 /// What setup decided.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice {
@@ -319,6 +246,207 @@ pub fn save(path: &Path, cfg: &Config, choice: &Choice) -> Result<()> {
     Ok(())
 }
 
+/// The questions of `teer setup`, asked line by line: what is read from
+/// `input` answers what is written to `out`.
+struct Lines<'a> {
+    input: &'a mut dyn BufRead,
+    out: &'a mut dyn Write,
+}
+
+impl Lines<'_> {
+    fn say(&mut self, text: &str) -> Result<()> {
+        writeln!(self.out, "{text}").context("can't write")
+    }
+
+    /// The answer to `question`, trimmed; empty takes the default the
+    /// question names. `None` when the input ended.
+    fn ask(&mut self, question: &str) -> Result<Option<String>> {
+        write!(self.out, "{question} ").context("can't write")?;
+        self.out.flush().context("can't write")?;
+        let mut line = String::new();
+        if self.input.read_line(&mut line).context("can't read")? == 0 {
+            writeln!(self.out).context("can't write")?;
+            return Ok(None);
+        }
+        Ok(Some(line.trim().to_string()))
+    }
+
+    /// A yes or no; an empty answer is `default`. `None` when the input
+    /// ended.
+    fn yes(&mut self, question: &str, default: bool) -> Result<Option<bool>> {
+        let hint = if default { "[Y/n]" } else { "[y/N]" };
+        loop {
+            let Some(answer) = self.ask(&format!("{question} {hint}"))? else {
+                return Ok(None);
+            };
+            match answer.to_ascii_lowercase().as_str() {
+                "" => return Ok(Some(default)),
+                "y" | "yes" => return Ok(Some(true)),
+                "n" | "no" => return Ok(Some(false)),
+                _ => self.say("Answer y or n.")?,
+            }
+        }
+    }
+
+    /// One of `n` rows by its number; an empty answer is row `default`.
+    /// With `named`, an answer that is no number is taken as it is.
+    fn pick(
+        &mut self,
+        question: &str,
+        n: usize,
+        default: usize,
+        named: bool,
+    ) -> Result<Option<Picked>> {
+        loop {
+            let Some(answer) = self.ask(&format!("{question} [{}]", default + 1))? else {
+                return Ok(None);
+            };
+            match answer.parse::<usize>() {
+                _ if answer.is_empty() => return Ok(Some(Picked::Row(default))),
+                Ok(i) if (1..=n).contains(&i) => return Ok(Some(Picked::Row(i - 1))),
+                Err(_) if named => return Ok(Some(Picked::Named(answer))),
+                _ => self.say(&format!("Answer a number from 1 to {n}."))?,
+            }
+        }
+    }
+}
+
+/// What [`Lines::pick`] got.
+enum Picked {
+    Row(usize),
+    Named(String),
+}
+
+/// `teer setup`: say what is found of git and gh, ask for the agent and its
+/// fast model, test the model, and save the choice to the config at `path`.
+/// Whether the choice was saved; input that ends leaves the rest as it is.
+pub async fn run(path: &Path, input: &mut dyn BufRead, out: &mut dyn Write) -> Result<bool> {
+    let cfg = Config::load(path)?;
+    let mut io = Lines { input, out };
+    io.say("teer setup\n\nChecks")?;
+    for t in tools().await {
+        let found = match &t.found {
+            Found::Ready(s) => s.clone(),
+            Found::Broken(s) | Found::Missing(s) => format!("{s}!"),
+        };
+        io.say(&format!(
+            "  {:<4} {}: {}",
+            t.name,
+            sanitize(&found),
+            sanitize(&t.about)
+        ))?;
+    }
+
+    io.say("\nWhat prepares your reviews? teer asks an agent to describe every change.")?;
+    let installed = detect();
+    let now = cfg.provider.map(|_| Preset::of(&cfg));
+    for (i, p) in PRESETS.iter().enumerate() {
+        let found = if installed[i] {
+            "installed"
+        } else {
+            "not installed"
+        };
+        let now = if now == Some(i) { ", now" } else { "" };
+        io.say(&format!(
+            "  {}  {:<12} {} ({found}{now})",
+            i + 1,
+            p.name,
+            p.about()
+        ))?;
+    }
+    // The one set now, else the first one that is installed.
+    let default = now.unwrap_or_else(|| installed.iter().position(|f| *f).unwrap_or(0));
+    let Some(Picked::Row(preset)) = io.pick("Agent", PRESETS.len(), default, false)? else {
+        return Ok(false);
+    };
+    let preset = PRESETS[preset];
+
+    io.say("\nThe fast model: it describes every change.")?;
+    let mut names = match models(preset.provider, preset.suggest).await {
+        Ok(names) => names,
+        Err(e) => {
+            io.say(&format!(
+                "  can't list the models: {}",
+                sanitize(&format!("{e:#}"))
+            ))?;
+            Vec::new()
+        }
+    };
+    names.push("default".into());
+    let current = (cfg.provider == Some(preset.provider))
+        .then(|| cfg.prepare_model.clone())
+        .flatten();
+    for (i, n) in names.iter().enumerate() {
+        let note = if n == "default" {
+            format!(" ({}'s own model)", preset.provider.title())
+        } else if current.as_deref() == Some(n.as_str()) {
+            " (now)".into()
+        } else if n == preset.suggest {
+            " (suggested)".into()
+        } else {
+            String::new()
+        };
+        io.say(&format!("  {}  {}{note}", i + 1, sanitize(n)))?;
+    }
+    let default = (current.as_ref())
+        .and_then(|c| names.iter().position(|n| n == c))
+        .unwrap_or(0);
+    let question = "Fast model, a number or a model's name";
+    let fast = loop {
+        let fast = match io.pick(question, names.len(), default, true)? {
+            None => return Ok(false),
+            Some(Picked::Row(i)) => names[i].clone(),
+            Some(Picked::Named(name)) => name,
+        };
+        let choice = Choice {
+            provider: preset.provider,
+            fast: fast.clone(),
+        };
+        match choice.apply(&cfg).prepare_model() {
+            Ok(_) => break fast,
+            Err(e) => io.say(&format!("{e:#}"))?,
+        }
+    };
+    let choice = Choice {
+        provider: preset.provider,
+        fast,
+    };
+
+    match io.yes("\nAsk the model for a test answer now?", true)? {
+        None => return Ok(false),
+        Some(false) => {}
+        Some(true) => {
+            io.say("  asking…")?;
+            match test_answer(choice.apply(&cfg)).await {
+                Ok(took) => io.say(&format!("  it answered in {:.1}s", took.as_secs_f64()))?,
+                Err(why) => {
+                    io.say(&format!("  no answer: {}", sanitize(&why)))?;
+                    if io.yes("Save the choice anyway?", false)? != Some(true) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+    }
+    save(path, &cfg, &choice)?;
+
+    // pi loads an extension to take a message; the other agents need none.
+    let dirs = crate::send::Dirs::from_env();
+    if crate::send::pi::state(&dirs) == crate::send::PiState::NoExtension {
+        io.say(
+            "\npi has no teer extension: with it, teer can send your comments to a pi session.",
+        )?;
+        if io.yes("Add the extension to pi?", true)? == Some(true) {
+            match crate::send::pi::install(&dirs) {
+                Ok(file) => io.say(&format!("  added {}", file.display()))?,
+                Err(why) => io.say(&format!("  failed: {}", sanitize(&why)))?,
+            }
+        }
+    }
+
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,7 +458,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
             &path,
-            "# mine\ntheme = \"light\"\nprepare_effort = \"minimal\"\n\n[keys]\n\"decide.accept\" = \"y\"\n",
+            "# mine\nconcurrency = 2\nprepare_effort = \"minimal\"\n\n[prepare]\nwhen = \"open\"\n",
         )
         .unwrap();
         let cfg = Config::load(&path).unwrap();
@@ -340,7 +468,7 @@ mod tests {
         };
         save(&path, &cfg, &choice).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.starts_with("# mine\ntheme = \"light\"\n"), "{text}");
+        assert!(text.starts_with("# mine\nconcurrency = 2\n"), "{text}");
         // Claude Code has no `minimal`: back to the default.
         assert!(!text.contains("prepare_effort"), "{text}");
         let saved = Config::load(&path).unwrap();
@@ -349,11 +477,8 @@ mod tests {
             saved.prepare_model().unwrap().model.as_deref(),
             Some("vendor/small:free")
         );
-        assert_eq!(
-            saved.keys.get("decide.accept"),
-            Some(&crate::keymap::KeySpec::One("y".into()))
-        );
-        assert_eq!(saved.theme, crate::config::Theme::Light);
+        assert_eq!(saved.concurrency, 2);
+        assert_eq!(saved.prepare.when, crate::config::PrepareWhen::Open);
     }
 
     #[test]

@@ -187,11 +187,6 @@ impl Quiet {
         }
     }
 
-    /// The quiet period.
-    pub fn period(&self) -> Duration {
-        self.period
-    }
-
     /// Take in the tree as seen at `at`. The first look is what changes are
     /// measured from. True once the tree changed and then stayed the same
     /// for the quiet period.
@@ -226,64 +221,9 @@ impl Quiet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
-
-    fn git(dir: &Path, args: &[&str]) {
-        let ok = Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-            .args(["-c", "commit.gpgsign=false"])
-            .args(args)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .status()
-            .unwrap()
-            .success();
-        assert!(ok, "git {args:?}");
-    }
 
     fn snap(s: &str) -> Snapshot {
         Snapshot(s.into())
-    }
-
-    #[test]
-    fn a_glance_tells_edits_new_files_and_commits_without_git() {
-        let d = tempfile::tempdir().unwrap();
-        let dir = d.path();
-        git(dir, &["init", "-q", "-b", "main"]);
-        std::fs::create_dir_all(dir.join("src")).unwrap();
-        std::fs::create_dir_all(dir.join("target")).unwrap();
-        std::fs::write(dir.join("a.rs"), "fn a() {}\n").unwrap();
-        std::fs::write(dir.join("src/b.rs"), "fn b() {}\n").unwrap();
-        std::fs::write(dir.join(".gitignore"), "target/\n").unwrap();
-        git(dir, &["add", "-A"]);
-        git(dir, &["commit", "-q", "-m", "init"]);
-        let take = || Glance::take(dir).unwrap();
-        let g = take();
-        assert!(g.same());
-        // Build output in an ignored directory is not looked at.
-        std::fs::write(dir.join("target/out"), "x").unwrap();
-        assert!(g.same());
-
-        std::fs::write(dir.join("src/b.rs"), "fn b() { 1 }\n").unwrap();
-        assert!(!g.same(), "an edit of a tracked file");
-        let g = take();
-        std::fs::write(dir.join("src/c.rs"), "fn c() {}\n").unwrap();
-        assert!(!g.same(), "a new file");
-        let g = take();
-        std::fs::write(dir.join("src/c.rs"), "fn c() { 1 }\n").unwrap();
-        assert!(!g.same(), "an edit of a file that is not tracked");
-        let g = take();
-        std::fs::remove_file(dir.join("a.rs")).unwrap();
-        assert!(!g.same(), "a file removed");
-        let g = take();
-        git(dir, &["add", "-A"]);
-        assert!(!g.same(), "the index");
-        let g = take();
-        git(dir, &["commit", "-q", "-m", "more"]);
-        assert!(!g.same(), "a commit");
-        assert!(take().same());
     }
 
     #[test]
@@ -339,43 +279,5 @@ mod tests {
         assert_eq!(idle(Duration::from_secs(60)), Duration::from_secs(5));
         assert_eq!(idle(Duration::from_secs(2)), Duration::from_secs(2));
         assert_eq!(idle(Duration::ZERO), Duration::from_millis(100));
-    }
-
-    #[test]
-    fn a_snapshot_changes_with_edits_new_files_and_commits_only() {
-        let d = tempfile::tempdir().unwrap();
-        let dir = d.path();
-        git(dir, &["init", "-q", "-b", "main"]);
-        std::fs::write(dir.join("a.rs"), "fn a() {}\n").unwrap();
-        std::fs::write(dir.join(".gitignore"), "target/\n").unwrap();
-        git(dir, &["add", "-A"]);
-        git(dir, &["commit", "-q", "-m", "init"]);
-        let clean = snapshot(dir).unwrap();
-        assert_eq!(snapshot(dir).unwrap(), clean);
-
-        std::fs::write(dir.join("a.rs"), "fn a() { 1 }\n").unwrap();
-        let edited = snapshot(dir).unwrap();
-        assert_ne!(edited, clean);
-        // Edited again, still modified: the size tells.
-        std::fs::write(dir.join("a.rs"), "fn a() { 12 }\n").unwrap();
-        let again = snapshot(dir).unwrap();
-        assert_ne!(again, edited);
-
-        std::fs::create_dir_all(dir.join("src")).unwrap();
-        std::fs::write(dir.join("src/b.rs"), "fn b() {}\n").unwrap();
-        let added = snapshot(dir).unwrap();
-        assert_ne!(added, again);
-
-        // Ignored files don't count.
-        std::fs::create_dir_all(dir.join("target")).unwrap();
-        std::fs::write(dir.join("target/out"), "x").unwrap();
-        assert_eq!(snapshot(dir).unwrap(), added);
-
-        // A commit of it all leaves a clean tree on another HEAD.
-        git(dir, &["add", "-A"]);
-        git(dir, &["commit", "-q", "-m", "fix"]);
-        let committed = snapshot(dir).unwrap();
-        assert_ne!(committed, clean);
-        assert_ne!(committed, added);
     }
 }

@@ -310,9 +310,6 @@ pub fn hover(u: &UnitState) -> String {
             out.push_str(&format!("- {} {lines} ({state}){why}\n", h.file.display()));
         }
     }
-    if let Some(answer) = &u.answer {
-        out.push_str(&format!("\nThe agent's answer: {}\n", answer.trim()));
-    }
     out
 }
 
@@ -396,7 +393,7 @@ mod tests {
             proposal: None,
             prep: Prep::NotRequested,
             fix: None,
-            answer: None,
+            test: false,
         }
     }
 
@@ -422,7 +419,7 @@ mod tests {
             head: "WORKTREE".into(),
             title: "t".into(),
             units,
-            can_undo: false,
+            comments: Vec::new(),
         }
     }
 
@@ -566,7 +563,6 @@ mod tests {
                 state: HunkState::Proposed,
             }],
         });
-        u.answer = Some("Fixed it.".into());
         assert_eq!(
             hover(&u),
             "**pay** (function, changed)\n\n\
@@ -575,8 +571,7 @@ mod tests {
              Why this level:\n- It is expensive to undo.\n\n\
              Findings:\n1. *high, changed, line 4, marked not useful*: Doubles the amount\n\n\
              Your note: why times two?\n(the code changed since this note)\n\n\
-             Proposed change: Pay the amount once.\n- pay.py line 4 (proposed): no doubling\n\n\
-             The agent's answer: Fixed it.\n"
+             Proposed change: Pay the amount once.\n- pay.py line 4 (proposed): no doubling\n"
         );
         assert_eq!(lens_title(&u), "close look · flagged · check the fix");
         let plain = unit("pay.py::pay", Level::Routine, 3, 9);

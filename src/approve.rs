@@ -727,6 +727,64 @@ fn place<'a>(
     (plan, rest)
 }
 
+/// The user's comments on lines (`:TeerComment`) for a posted review: an
+/// inline comment each, on its line of the new side, while the line is in
+/// the PR diff and there is `room` (what [`INLINE_MAX`] leaves). The
+/// others come back as lines for the summary, as each does when GitHub
+/// takes no inline comment.
+pub fn line_comments(
+    review: &Review,
+    comments: &[crate::proto::Comment],
+    room: usize,
+) -> (Vec<Inline>, Vec<String>) {
+    // With a guessed base the diff is not the PR's: never inline.
+    let guessed = review.pr.as_ref().is_some_and(|p| p.base_assumed.is_some());
+    let mut inline = Vec::new();
+    let mut listed = Vec::new();
+    for c in comments {
+        let body = clamp_text(c.text.trim(), INLINE_MAX_CHARS);
+        if body.is_empty() {
+            continue;
+        }
+        let path = safe_path(&c.file);
+        let shown = (review.files.iter())
+            .find(|f| f.path == c.file)
+            .is_some_and(|f| right_hunks(f).iter().any(|h| h.contains(c.line)));
+        match path {
+            Some(path) if shown && !guessed && inline.len() < room => inline.push(Inline {
+                path,
+                line: c.line,
+                start_line: None,
+                side: Side::New,
+                body,
+                symbol: String::new(),
+                suggestion: false,
+            }),
+            _ => listed.push(comment_line(c)),
+        }
+    }
+    (inline, listed)
+}
+
+/// `- file:12: text`: a comment on a line, as the summary lists it.
+pub fn comment_line(c: &crate::proto::Comment) -> String {
+    let text = clamp_text(&c.text.replace('\n', " "), INLINE_MAX_CHARS);
+    format!(
+        "- {}:{}: {}",
+        sanitize(&c.file.to_string_lossy()),
+        c.line,
+        text.trim()
+    )
+}
+
+/// `body` with `lines` under it, inside [`BODY_MAX_CHARS`].
+pub fn with_lines(body: &str, lines: &[String]) -> String {
+    if lines.is_empty() {
+        return body.to_string();
+    }
+    clamp_text(&format!("{body}\n\n{}", lines.join("\n")), BODY_MAX_CHARS)
+}
+
 /// The JSON for `POST /repos/{owner}/{repo}/pulls/{n}/reviews`. A comment
 /// on several lines gets `start_line`, on the same side.
 pub fn review_json(commit: &str, verdict: Verdict, body: &str, inline: &[Inline]) -> String {

@@ -6,9 +6,8 @@
 //! ([`super::Change::Opened`]). An item a client opens is prepared at
 //! once in both.
 //!
-//! It runs `review::prepare` on the item's review, as the terminal screen
-//! does: the same prompts and batches, the units that need a close look
-//! first, and only the units no answer is kept for (an answer stays with
+//! It runs `review::prepare` on the item's review: the units that need a
+//! close look first, and only the units no answer is kept for (an answer stays with
 //! a unit while its code is the same: `review::store::merge_previous`).
 //! Each answer goes into the review as it comes
 //! ([`ServerHandle::change`]), and [`ServerHandle::set_prepared`] says
@@ -115,7 +114,7 @@ impl Plan {
 
 /// What to ask about `review`: each unit with no answer for its code, by
 /// level. Of a large review (`large_review`) only the units that need a
-/// close look, as the terminal screen asks when it opens one.
+/// close look.
 fn plan(review: &Review, cfg: &Config) -> Plan {
     let levels: HashMap<&str, Level> = (review.units.iter())
         .zip(assess_all(review))
@@ -438,9 +437,7 @@ impl Prepare {
                 Ok(Change::Item(id)) => self.changed(&id).await,
                 Ok(Change::Opened(id)) => self.opened(&id),
                 Ok(Change::Removed(id)) => self.removed(&id),
-                Ok(
-                    Change::Review(_) | Change::Prepared(_) | Change::Turn(_) | Change::Closed(_),
-                ) => {}
+                Ok(Change::Review(_) | Change::Prepared(_) | Change::Closed(_)) => {}
                 Err(broadcast::error::RecvError::Lagged(_)) => self.all_changed().await,
                 Err(broadcast::error::RecvError::Closed) => return,
             }

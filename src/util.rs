@@ -208,32 +208,6 @@ pub fn sanitize_agent_text(s: &str) -> String {
     out.trim().to_string()
 }
 
-/// Keep at most 5 plain-text sources: http(s) URLs or short citations
-/// (no control characters, at most 300 characters).
-pub fn clean_sources<'a>(items: impl IntoIterator<Item = &'a str>) -> Vec<String> {
-    let mut out = Vec::new();
-    for raw in items {
-        let t = sanitize_agent_text(raw);
-        let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
-        if t.is_empty() {
-            continue;
-        }
-        let lower = t.to_ascii_lowercase();
-        let is_url = lower.starts_with("http://") || lower.starts_with("https://");
-        if is_url && t.contains(' ') {
-            continue;
-        }
-        if !is_url && (t.chars().count() > 120 || lower.contains("://")) {
-            continue;
-        }
-        out.push(t.chars().take(300).collect());
-        if out.len() == 5 {
-            break;
-        }
-    }
-    out
-}
-
 /// Truncate to `max` display columns, adding an ellipsis when cut. Control
 /// characters become spaces; `max == 0` gives an empty string.
 pub fn truncate(s: &str, max: usize) -> String {
@@ -257,77 +231,6 @@ pub fn truncate(s: &str, max: usize) -> String {
         out.push(c);
     }
     out.push('…');
-    out
-}
-
-/// Truncate to exactly fit `w` display columns, then pad with spaces to `w`.
-pub fn truncate_pad(s: &str, w: usize) -> String {
-    use unicode_width::UnicodeWidthStr;
-    let mut out = truncate(s, w);
-    let ow = out.width();
-    out.push_str(&" ".repeat(w.saturating_sub(ow)));
-    out
-}
-
-/// Word-wrap `text` to `width` display columns, keeping paragraph breaks.
-/// Words wider than `width` are split. Control characters become spaces.
-pub fn wrap(text: &str, width: usize) -> Vec<String> {
-    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-    if width == 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for para in text.split('\n') {
-        let para = sanitize(para);
-        let mut line = String::new();
-        let mut lw = 0;
-        for word in para.split_whitespace() {
-            let mut word = word.to_string();
-            let mut ww = word.width();
-            if lw > 0 && lw + 1 + ww > width {
-                out.push(std::mem::take(&mut line));
-                lw = 0;
-            }
-            while ww > width {
-                // Hard-split a word that can't fit on a line of its own.
-                if lw > 0 {
-                    out.push(std::mem::take(&mut line));
-                    lw = 0;
-                }
-                let mut head = String::new();
-                let mut hw = 0;
-                let mut cut = word.len();
-                for (i, c) in word.char_indices() {
-                    let cw = c.width().unwrap_or(0);
-                    if hw + cw > width {
-                        cut = i;
-                        break;
-                    }
-                    hw += cw;
-                    head.push(c);
-                }
-                if head.is_empty() {
-                    // A single glyph wider than the line: drop it.
-                    let n = word.chars().next().map_or(0, char::len_utf8);
-                    word.drain(..n);
-                } else {
-                    out.push(head);
-                    word.drain(..cut);
-                }
-                ww = word.width();
-            }
-            if ww == 0 {
-                continue;
-            }
-            if lw > 0 {
-                line.push(' ');
-                lw += 1;
-            }
-            line.push_str(&word);
-            lw += ww;
-        }
-        out.push(line);
-    }
     out
 }
 
@@ -428,31 +331,6 @@ mod tests {
         assert_eq!(f(&long).chars().count(), 4001);
     }
 
-    #[test]
-    fn sources_are_filtered_and_capped() {
-        use super::clean_sources as f;
-        let many: Vec<String> = (0..9).map(|i| format!("https://e.com/{i}")).collect();
-        assert_eq!(f(many.iter().map(|s| s.as_str())).len(), 5);
-        let got = f([
-            "https://ok.dev/x",
-            "javascript:alert(1)\u{1b}[2J",
-            "RFC 9110 section 9.2",
-            "ftp://nope",
-            "https://has space.com",
-            "",
-        ]);
-        assert_eq!(
-            got,
-            [
-                "https://ok.dev/x",
-                "javascript:alert(1)",
-                "RFC 9110 section 9.2"
-            ]
-        );
-        let long = format!("https://e.com/{}", "a".repeat(400));
-        assert_eq!(f([long.as_str()])[0].chars().count(), 300);
-    }
-
     use super::*;
 
     #[test]
@@ -503,22 +381,13 @@ mod tests {
     }
 
     #[test]
-    fn truncate_pad_is_display_width_aware() {
-        use unicode_width::UnicodeWidthStr;
-        assert_eq!(truncate_pad("ab", 4), "ab  ");
-        assert_eq!(truncate_pad("abcdef", 4), "abc…");
-        assert_eq!(truncate_pad("日本語", 5).width(), 5);
-        assert_eq!(truncate("日本語", 5), "日本…");
-    }
-
-    #[test]
     fn hash_is_stable() {
         assert_eq!(hash_hex(&[b"teer"]), hash_hex(&[b"teer"]));
         assert_ne!(hash_hex(&[b"ab", b"c"]), hash_hex(&[b"a", b"bc"]));
     }
 
     #[test]
-    fn truncate_and_pad_never_exceed_width_0_to_20() {
+    fn truncate_never_exceeds_width_0_to_20() {
         use unicode_width::UnicodeWidthStr;
         assert_eq!(truncate("abc", 0), "");
         for w in 0..=20 {
@@ -531,7 +400,6 @@ mod tests {
             ] {
                 let t = truncate(s, w);
                 assert!(t.width() <= w, "{s:?} at {w}: {t:?}");
-                assert_eq!(truncate_pad(s, w).width(), w, "{s:?} at {w}");
             }
         }
     }
@@ -539,21 +407,5 @@ mod tests {
     #[test]
     fn control_characters_become_spaces() {
         assert_eq!(truncate("a\nb\r\tc\0d\u{85}e", 20), "a b  c d e");
-        assert_eq!(wrap("a\0b\u{9b}c", 20), vec!["a b c"]);
-    }
-
-    #[test]
-    fn wrap_uses_display_width_and_respects_the_given_width() {
-        use unicode_width::UnicodeWidthStr;
-        let text = "日本語のテキストを折り返す 🙂🙂🙂🙂🙂🙂 mixed ascii words and 絵文字 here";
-        for w in [1usize, 4, 10, 44, 46] {
-            for l in wrap(text, w) {
-                assert!(l.width() <= w, "{l:?} wider than {w}");
-            }
-        }
-        assert!(wrap("x", 0).is_empty());
-        let lines = wrap("one two three", 7);
-        assert_eq!(lines, vec!["one two", "three"]);
-        assert_eq!(wrap("a\n\nb", 5), vec!["a", "", "b"]);
     }
 }
