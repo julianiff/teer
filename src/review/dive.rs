@@ -1,17 +1,15 @@
 //! Agent questions asked about a unit (the "dive" naming is kept here): the
-//! unit view's recommendation and tools.
+//! ask tile's recommendation and tools.
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::model::{Coverage, DiveKind, DiveResult, Review, SessionRef, TestSearch, Unit};
-use super::{prompts, test_search, validate};
+use super::model::{DiveKind, DiveResult, Review, SessionRef, Unit};
+use super::prompts;
 use crate::agent::AgentAdapter;
 use crate::fix::Proposal;
 use crate::git::ChangedFile;
-use crate::security::{Audit, Proof, SecondCheck};
 
 /// What came back about unit `id`. `fingerprint` is the unit's code as it
 /// was asked about: an answer holds for that code only (see
@@ -24,8 +22,6 @@ pub enum DiveEvent {
         kind: DiveKind,
         text: String,
         sources: Vec<String>,
-        /// Covering tests and gaps, for a Tests answer (`text` is its note).
-        coverage: Option<Box<Coverage>>,
     },
     Failed {
         id: String,
@@ -39,35 +35,10 @@ pub enum DiveEvent {
         kind: DiveKind,
         text: String,
     },
-    /// The Security tile's answer (`DiveKind::Security`): `text` is its
-    /// summary.
-    Audit {
-        id: String,
-        fingerprint: String,
-        text: String,
-        audit: Box<Audit>,
-    },
-    /// The second model's word on findings of the unit's audit, by index
-    /// into `Audit::findings`; `None` when the check failed (it is then
-    /// no longer on its way).
-    AuditChecked {
-        id: String,
-        fingerprint: String,
-        checks: Option<Vec<(usize, SecondCheck)>>,
-    },
-    /// What running findings old against new showed (`<space>p`), by
-    /// index into `Audit::findings`.
-    Proved {
-        id: String,
-        fingerprint: String,
-        proofs: Vec<(usize, Proof)>,
-    },
-    /// A proposed change (`DiveKind::Fix`), or the inserts of improve mode
-    /// (`DiveKind::Improve`): `text` is its summary.
+    /// A proposed change (`DiveKind::Fix`): `text` is its summary.
     Proposed {
         id: String,
         fingerprint: String,
-        kind: DiveKind,
         text: String,
         proposal: Box<Proposal>,
     },
@@ -82,15 +53,6 @@ impl DiveEvent {
                 id, fingerprint, ..
             }
             | DiveEvent::Failed {
-                id, fingerprint, ..
-            }
-            | DiveEvent::Audit {
-                id, fingerprint, ..
-            }
-            | DiveEvent::AuditChecked {
-                id, fingerprint, ..
-            }
-            | DiveEvent::Proved {
                 id, fingerprint, ..
             }
             | DiveEvent::Proposed {
@@ -123,106 +85,6 @@ fn parse_answer(v: &serde_json::Value) -> Result<(String, Vec<String>), String> 
     Ok((text, sources))
 }
 
-/// Search the test files under `root` (the repository with the change) for
-/// the tests that reach `unit`: no agent. See [`test_search::find`].
-pub fn search_tests(root: &Path, unit: &Unit, callers: &[test_search::Caller]) -> DiveEvent {
-    let search = test_search::find(root, unit, callers);
-    DiveEvent::Ready {
-        id: unit.id.clone(),
-        fingerprint: unit.fingerprint.clone(),
-        kind: DiveKind::Tests,
-        text: String::new(),
-        sources: Vec::new(),
-        coverage: Some(Box::new(Coverage::found(search))),
-    }
-}
-
-/// The agent's reading of what a Tests search found.
-pub struct TestsJob {
-    pub unit: Unit,
-    pub file: ChangedFile,
-    /// The code a gap may cite.
-    /// The code the answer may cite.
-    pub regions: Vec<validate::Region>,
-    pub search: TestSearch,
-    /// The repository the search ran in: the found tests' code is read here.
-    pub root: PathBuf,
-}
-
-/// Ask the agent to read the tests the search found: which of them cover the
-/// unit, what each checks, and what dangerous cases none does. Keep covering
-/// tests that were found or whose lines name the unit, and gaps that cite the
-/// target's regions. The agent only reads.
-pub async fn interpret_tests(
-    adapter: Arc<dyn AgentAdapter>,
-    session: SessionRef,
-    job: TestsJob,
-    tx: UnboundedSender<DiveEvent>,
-) {
-    let id = job.unit.id.clone();
-    let fingerprint = job.unit.fingerprint.clone();
-    let _ = tx.send(DiveEvent::Progress {
-        id: id.clone(),
-        kind: DiveKind::Tests,
-        text: match job.search.total {
-            0 => "the agent looks for tests teer can't see…".into(),
-            1 => "the agent reads the test teer found…".into(),
-            n => format!("the agent reads the {n} tests teer found…"),
-        },
-    });
-    let ev = match interpret(adapter, &session, job).await {
-        Ok((text, c)) => DiveEvent::Ready {
-            id,
-            fingerprint,
-            kind: DiveKind::Tests,
-            text,
-            sources: Vec::new(),
-            coverage: Some(Box::new(c)),
-        },
-        Err(error) => DiveEvent::Failed {
-            id,
-            fingerprint,
-            kind: DiveKind::Tests,
-            error,
-        },
-    };
-    let _ = tx.send(ev);
-}
-
-async fn interpret(
-    adapter: Arc<dyn AgentAdapter>,
-    session: &SessionRef,
-    job: TestsJob,
-) -> Result<(String, Coverage), String> {
-    let code = {
-        let (root, tests) = (job.root.clone(), job.search.tests.clone());
-        tokio::task::spawn_blocking(move || {
-            tests
-                .iter()
-                .map(|t| test_search::code(&root, t))
-                .collect::<Vec<_>>()
-        })
-        .await
-        .unwrap_or_default()
-    };
-    let prompt = prompts::tests_prompt(&job.unit, &job.file, &job.regions, &job.search, &code);
-    let raw = adapter
-        .ask_dive(session, &prompt, &prompts::tests_schema(), false)
-        .await
-        .map_err(|e| format!("{e:#}"))?;
-    let (mut coverage, dropped) = validate::validate_coverage(
-        &job.unit,
-        &raw,
-        &job.regions,
-        &session.cwd,
-        &job.search.tests,
-    );
-    coverage.search = Some(job.search);
-    validate::log_dropped("from the tests of", &dropped);
-    let note = validate::one_line(raw["text"].as_str().unwrap_or(""), 300);
-    Ok((note, coverage))
-}
-
 /// Ask the agent one question about `unit` and send the outcome.
 /// Web access is only granted for kinds that need it, and only if `web`.
 #[allow(clippy::too_many_arguments)]
@@ -248,7 +110,6 @@ pub async fn run_dive(
                 kind,
                 text,
                 sources,
-                coverage: None,
             },
             Err(error) => DiveEvent::Failed {
                 id: unit.id.clone(),
@@ -268,24 +129,13 @@ pub async fn run_dive(
 }
 
 impl Review {
-    /// The proposal of `kind` on unit `id`, when it has one: its proposed
-    /// change (`Fix`) or its inserts (`Improve`).
-    pub fn proposal_mut(&mut self, id: &str, kind: DiveKind) -> Option<&mut Proposal> {
+    /// The proposed change of unit `id`, when it has one.
+    pub fn proposal_mut(&mut self, id: &str) -> Option<&mut Proposal> {
         self.unit_mut(id)?
             .dive
             .results
-            .get_mut(&kind)?
+            .get_mut(&DiveKind::Fix)?
             .proposal
-            .as_mut()
-    }
-
-    /// The audit of unit `id`, when it has one.
-    pub fn audit_mut(&mut self, id: &str) -> Option<&mut Audit> {
-        self.unit_mut(id)?
-            .dive
-            .results
-            .get_mut(&DiveKind::Security)?
-            .audit
             .as_mut()
     }
 
@@ -312,7 +162,6 @@ impl Review {
                 kind,
                 text,
                 sources,
-                coverage,
                 ..
             } => {
                 let Some(u) = self.unit_mut(id) else {
@@ -324,73 +173,26 @@ impl Review {
                     DiveResult {
                         text: text.clone(),
                         sources: sources.clone(),
-                        coverage: coverage.as_deref().cloned(),
-                        audit: None,
                         proposal: None,
                     },
                 );
                 true
             }
-            DiveEvent::Audit {
-                id, text, audit, ..
-            } => {
-                let Some(u) = self.unit_mut(id) else {
-                    return false;
-                };
-                u.dive_pending.remove(&DiveKind::Security);
-                u.dive.results.insert(
-                    DiveKind::Security,
-                    DiveResult {
-                        text: text.clone(),
-                        audit: Some((**audit).clone()),
-                        ..Default::default()
-                    },
-                );
-                true
-            }
-            DiveEvent::AuditChecked { id, checks, .. } => {
-                let Some(audit) = self.audit_mut(id) else {
-                    return false;
-                };
-                audit.checking = false;
-                for (i, c) in checks.iter().flatten() {
-                    if let Some(f) = audit.findings.get_mut(*i) {
-                        f.second = Some(c.clone());
-                    }
-                }
-                true
-            }
             DiveEvent::Proposed {
-                id,
-                kind,
-                text,
-                proposal,
-                ..
+                id, text, proposal, ..
             } => {
                 let Some(u) = self.unit_mut(id) else {
                     return false;
                 };
-                u.dive_pending.remove(kind);
+                u.dive_pending.remove(&DiveKind::Fix);
                 u.dive.results.insert(
-                    *kind,
+                    DiveKind::Fix,
                     DiveResult {
                         text: text.clone(),
                         proposal: Some((**proposal).clone()),
                         ..Default::default()
                     },
                 );
-                true
-            }
-            DiveEvent::Proved { id, proofs, .. } => {
-                let Some(audit) = self.audit_mut(id) else {
-                    return false;
-                };
-                audit.proving = false;
-                for (i, p) in proofs {
-                    if let Some(f) = audit.findings.get_mut(*i) {
-                        f.proof = Some(p.clone());
-                    }
-                }
                 true
             }
             DiveEvent::Failed {
@@ -439,7 +241,8 @@ mod tests {
             history: Default::default(),
             branch: None,
             cursor: None,
-            mode: None,
+            severity: None,
+            flow: Default::default(),
         }
     }
 
@@ -453,7 +256,6 @@ mod tests {
             kind: DiveKind::Recommend,
             text: "why".into(),
             sources: vec!["a.rs:1".into()],
-            coverage: None,
         };
         assert!(r.apply_dive(&ev));
         let u = &r.units[0];
@@ -489,7 +291,6 @@ mod tests {
             kind: DiveKind::Recommend,
             text: String::new(),
             sources: vec![],
-            coverage: None,
         };
         assert!(!r.apply_dive(&ev));
     }
@@ -507,7 +308,6 @@ mod tests {
             kind: DiveKind::Recommend,
             text: "about the old code".into(),
             sources: vec![],
-            coverage: None,
         };
         let failed = DiveEvent::Failed {
             id: "a::f".into(),
@@ -571,7 +371,6 @@ mod run_tests {
                 kind,
                 text,
                 sources,
-                coverage: None,
             } => {
                 assert_eq!((id.as_str(), kind), ("a::f", DiveKind::Recommend));
                 assert_eq!(fingerprint, "x", "the code it was asked about");

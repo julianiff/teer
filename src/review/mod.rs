@@ -3,8 +3,8 @@
 
 pub mod ask;
 pub mod attention;
-pub mod behavior;
 pub mod comments;
+pub mod decide;
 pub mod diff;
 pub mod dive;
 pub mod history;
@@ -12,9 +12,7 @@ pub mod intent;
 pub mod model;
 pub mod prepare;
 pub mod prompts;
-pub mod scope;
 pub mod store;
-pub mod test_search;
 pub mod validate;
 
 use std::path::Path;
@@ -32,9 +30,6 @@ use prepare::PrepareEvent;
 pub struct BuildOptions {
     pub base: Option<String>,
     pub languages: Option<Vec<String>>,
-    /// SARIF files of other tools' findings (`--sarif`), absolute: read on
-    /// every build, so a re-run pins them again (`security::sarif`).
-    pub sarif: Vec<std::path::PathBuf>,
 }
 
 /// Build a review from the repository: diff, units, call graph. No agent.
@@ -89,13 +84,10 @@ fn build(cwd: &Path, opts: &BuildOptions, tree: bool) -> Result<Review> {
         history: Default::default(),
         branch: None,
         cursor: None,
-        mode: None,
+        severity: None,
+        flow: Default::default(),
     };
     crate::security::facts::annotate(&mut review, &crate::security::SecurityConfig::load());
-    // Other tools' findings, after teer's own facts (which start afresh).
-    if !opts.sarif.is_empty() {
-        crate::security::sarif::import_files(&mut review, &opts.sarif);
-    }
     Ok(review)
 }
 
@@ -220,14 +212,14 @@ impl Review {
                 fingerprint,
                 changes,
                 summary,
+                explain,
                 cost,
                 unmentioned,
-                suspects,
-                checking,
                 ..
             } => {
                 if let Some(u) = self.unit_as_asked(&id, &fingerprint) {
                     u.summary = summary;
+                    u.explain = explain;
                     u.prep = if changes.is_empty() {
                         Prep::Unavailable
                     } else {
@@ -236,30 +228,7 @@ impl Review {
                     u.changes = changes;
                     u.checks.cost = cost;
                     u.checks.unmentioned = unmentioned;
-                    u.checks.suspects = suspects;
-                    // New statements: an old check was about other ones.
-                    u.checks.second = None;
-                    u.checks.second_failed = None;
-                    u.checks.second_pending = checking;
-                }
-            }
-            PrepareEvent::Second {
-                id,
-                fingerprint,
-                opinion,
-            } => {
-                if let Some(u) = self.unit_as_asked(&id, &fingerprint) {
-                    u.checks.second_pending = false;
-                    match opinion {
-                        Ok(o) => {
-                            u.checks.second = Some(o);
-                            u.checks.second_failed = None;
-                        }
-                        Err(e) => {
-                            crate::log::write(&format!("second opinion on {id} failed: {e}"));
-                            u.checks.second_failed = Some(e);
-                        }
-                    }
+                    u.prune_useful();
                 }
             }
             PrepareEvent::Failed {

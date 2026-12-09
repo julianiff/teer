@@ -18,12 +18,9 @@ use common::run::{
     ANSWER, ConfigFile, DRAFT_BODY, DRAFT_SUBJECT, Fakes, GithubPr, RECOMMEND, Session, launch,
     model, repo, v1_repo,
 };
-use teer::config::Config;
-use teer::keymap::{Keymap, parse_keys};
+use teer::keymap::Keymap;
 use teer::review::model::{Decision, Unit};
-use teer::session::app::{Effect, Overlay, Screen};
-use teer::session::unit::Panel;
-use teer::tui::pr_pick::{Picked, Picker};
+use teer::session::app::{Effect, Overlay};
 
 use Decision::{Accepted as A, Investigate as F, Pending as P};
 
@@ -38,10 +35,6 @@ fn marked_changed(u: &Unit) -> bool {
 fn units_pending(n: usize) -> String {
     format!("{n} units pending")
 }
-
-/// The unit view's sections that need an agent, and the ones that don't.
-const AGENT_SECTIONS: [&str; 2] = ["Advice", "Check  agent"];
-const CODE_SECTIONS: [&str; 2] = ["Why this level", "What changed"];
 
 // ---- Fixtures --------------------------------------------------------------------------
 
@@ -61,12 +54,12 @@ fn calc() -> common::FixtureRepo {
 const SHOP_OLD: &str = "def price(q):\n    return q * 10\n\n\ndef rate(q):\n    return 0.2\n";
 const SHOP_NEW: &str = "def price(q):\n    return q * 12\n\n\ndef rate(q):\n    return 0.3\n";
 
-/// Claude Code is the agent; no second model, no web search (no confirm).
+/// Claude Code is the agent; no web search (no confirm).
 fn config() -> ConfigFile {
-    ConfigFile::new("provider = \"claude\"\nsecond_opinion = false\ndive_web = false\n")
+    ConfigFile::new("provider = \"claude\"\ndive_web = false\n")
 }
 
-/// `teer <args>` in `dir`, the model describing the units in `high` as ┃,
+/// `teer <args>` in `dir`, the model describing the units in `high` as •,
 /// once everything it started has come back.
 async fn teer(
     dir: &Path,
@@ -114,33 +107,12 @@ fn exit_line(s: &Session) -> Option<String> {
     s.quit.then(|| s.app.finish.exit_line.clone()).flatten()
 }
 
-/// Each heading of `want` on `screen` that has something under it before
-/// the next heading.
-fn sections_with_content(screen: &str, want: &[&str]) -> Vec<String> {
-    let rows: Vec<&str> = screen.lines().collect();
-    let mut shown = Vec::new();
-    for h in want {
-        let Some(y) = rows.iter().position(|r| r.contains(h)) else {
-            continue;
-        };
-        let next = rows[y + 1..]
-            .iter()
-            .map(|r| r.trim_matches(|c: char| c.is_whitespace() || "│─┃".contains(c)))
-            .find(|r| !r.is_empty());
-        let filled = next.is_some_and(|r| !want.iter().any(|w| r.starts_with(w)));
-        assert!(filled, "{h} is empty:\n{screen}");
-        shown.push(h.to_string());
-    }
-    shown
-}
-
 /// Effects that ask the model something.
 fn asks_model(e: &Effect) -> bool {
     matches!(
         e,
         Effect::Prepare(_)
             | Effect::Dive { .. }
-            | Effect::InterpretTests { .. }
             | Effect::DraftCommitMessage(_)
             | Effect::Summarize
             | Effect::Ask { .. }
@@ -179,15 +151,24 @@ async fn agent_changes_one_fix() {
     fakes.agent(&format!("cat > calc.py <<'EOF'\n{CALC_FIXED}EOF"));
     let cfg = config();
     let mut s = teer(&r.path(), &[], &cfg, &fakes, &["total"]).await;
-    // The ┃ comes first.
+    // The • comes first.
     assert_eq!(s.selected().as_deref(), Some("total"));
     s.keys("icharges the fee twice<cr>");
     s.on_unit("total", "f");
-    // The queue's `a` accepts what is left pending in the file.
-    s.keys("a");
+    // The file's row, selected: `a` accepts what is left pending in it.
+    s.keys("Va");
     assert_eq!(s.counts(), (2, 1, 0));
-    finish(&mut s).await;
-    s.keys("<cr>");
+    s.keys("<space>M");
+    let handed = |s: &Session| {
+        s.effects
+            .iter()
+            .any(|e| matches!(e, Effect::OpenAgent { .. }))
+    };
+    assert!(
+        s.until(Duration::from_secs(10), handed).await,
+        "{}",
+        s.status()
+    );
     // The agent edited the file, and teer re-ran without a key.
     assert!(
         fakes
@@ -252,7 +233,9 @@ async fn pr_approve() {
     .await;
     assert_eq!(s.app.review.pr.as_ref().map(|p| p.number), Some(pr.n));
     assert_eq!(s.counts(), (0, 0, 2));
-    s.keys("A");
+    // Both units are in one file: `a` on its selected row accepts them.
+    s.keys("gg");
+    s.keys("Va");
     assert_eq!(s.counts(), (2, 0, 0));
     finish(&mut s).await;
     s.keys("<cr>");
@@ -279,37 +262,14 @@ async fn pr_approve() {
 async fn pr_request_changes() {
     let pr = GithubPr::new(&[("shop.py", SHOP_OLD)], &[("shop.py", SHOP_NEW)]);
     let fakes = Fakes::new();
-    fakes.pr_list(&format!(
-        r#"[{{"number":{n},"title":"Raise prices","url":"{url}","author":{{"login":"ana"}},"isDraft":false,"reviewDecision":"REVIEW_REQUIRED","updatedAt":"2026-11-01T10:00:00Z","headRefName":"pr"}}]"#,
-        n = pr.n,
-        url = pr.url()
-    ));
-    // `teer pr`: the picker, its list from gh, `⏎` on the pull request.
-    let target = teer::pr_list::target_repo(&pr.repo.path()).unwrap();
-    let listing = teer::pr_list::fetch(&fakes.tools().gh, &pr.repo.path(), target.clone())
-        .await
-        .unwrap();
-    let mut picker = Picker::new(
-        target,
-        teer::tui::theme::Theme::new(Config::default().theme),
-        Keymap::default(),
-        chrono::Utc::now(),
-    );
-    picker.loaded(listing);
-    let enter = parse_keys("<cr>").unwrap()[0].event();
-    let Some(Picked::Pr(picked)) = picker.on_key(enter) else {
-        panic!("picked a pull request");
-    };
-    assert_eq!(picked.url, pr.url());
-
-    let mut s = teer(&pr.repo.path(), &[&picked.url], &config(), &fakes, &[]).await;
+    let mut s = teer(&pr.repo.path(), &[&pr.url()], &config(), &fakes, &[]).await;
     s.keys("iwhy 12?<cr>");
     let first = s.selected();
     let other = s.listed().into_iter().find(|u| Some(u) != first.as_ref());
     s.go_to(&other.unwrap());
     s.keys("ithe rate is wrong<cr>");
-    // The queue's `f` flags the file: both units.
-    s.keys("f");
+    // The queue's `f` on the file's selected row flags both units.
+    s.keys("Vf");
     assert_eq!(s.counts(), (0, 2, 0));
     finish(&mut s).await;
     s.keys("<cr>");
@@ -341,9 +301,9 @@ async fn look_closer() {
     let mut s = teer(&r.path(), &[], &config(), &fakes, &["total"]).await;
     assert_eq!(s.selected().as_deref(), Some("total"));
     let row = s.app.sel;
-    // `l` on the ┃, then `<space>a`: the advice.
+    // `l` on the •, then `K` and `enter`: the advice.
     s.keys("lK<cr>");
-    assert_eq!(s.app.screen, Screen::Unit);
+    assert!(s.app.in_pane());
     assert!(
         s.until(Duration::from_secs(10), |s| s
             .render(140, 60)
@@ -354,7 +314,7 @@ async fn look_closer() {
     );
     // `K` streams an answer.
     s.keys("K");
-    assert_eq!(s.app.unit.panel, Some(Panel::Ask));
+    assert!(s.app.pane.on_ask);
     s.keys("what does it add?<cr>");
     assert!(
         s.until(Duration::from_secs(10), |s| s.events.contains(&"Answer"))
@@ -368,21 +328,16 @@ async fn look_closer() {
     );
     assert!(s.render(140, 60).contains(ANSWER), "{}", s.render(140, 60));
     s.keys("<esc>");
-    assert_eq!(s.app.screen, Screen::Unit);
-    // `gd`: the definition of what it calls, in the review.
-    s.keys("gd");
-    if matches!(s.app.overlay, Overlay::Jump { .. }) {
-        s.keys("<cr>");
-    }
-    assert_eq!(s.app.unit.id, s.id("fee"));
-    // `h`: back on the row it was opened from.
-    for _ in 0..3 {
-        if s.app.screen == Screen::Unit {
-            s.keys("h");
-        }
-    }
-    assert_eq!(s.app.screen, Screen::Queue);
-    assert_eq!(s.app.sel, row);
+    assert!(s.app.in_pane());
+    // `/`: another unit of the review.
+    s.keys("/fee<cr>");
+    assert_eq!(s.app.selected_id().unwrap(), s.id("fee"));
+    // `h` closes the tile, then puts the focus back on the tree, the
+    // cursor where the jump left it.
+    assert_eq!(s.app.sel, row + 1);
+    s.keys("hh");
+    assert!(!s.app.in_pane());
+    assert_eq!(s.app.selected_id().unwrap(), s.id("fee"));
 }
 
 // ---- A7 --------------------------------------------------------------------------------
@@ -393,22 +348,22 @@ async fn bulk_and_undo() {
     let fakes = Fakes::new();
     let mut s = teer(&r.path(), &["--no-agent"], &config(), &fakes, &[]).await;
     assert_eq!(s.counts(), (0, 0, 5));
-    // The five units are in one file: one key flags them, as one step.
+    // One key is one unit, and one step.
     s.keys("gg");
     let listed = s.listed();
     s.keys("f");
+    assert_eq!(s.counts(), (0, 1, 4));
+    s.keys("u");
+    assert_eq!(s.counts(), (0, 0, 5));
+    // The five units are in one file: its row, selected, flags them as
+    // one step.
+    s.keys("Vf");
     for u in &listed {
         assert_eq!(s.decision(u), F, "{u}");
     }
     assert_eq!(s.counts(), (0, 5, 0));
     s.keys("u");
     assert_eq!(s.counts(), (0, 0, 5), "all five undone");
-    s.keys("<c-r>");
-    assert_eq!(s.counts(), (0, 5, 0));
-    // `.` repeats the decision on the file under the cursor.
-    s.keys("u");
-    s.keys(".");
-    assert_eq!(s.counts(), (0, 5, 0));
 }
 
 // ---- A8 --------------------------------------------------------------------------------
@@ -511,18 +466,23 @@ async fn no_agent() {
     let prompts = m.prompts.clone();
     let mut s = Session::launched(l, m, fakes.tools());
     s.settle().await;
-    // The unit view: no empty sections, none that need the agent.
+    // The pane: the code, and nothing that needs the agent; the ask tile
+    // says why it can't ask.
     s.keys("gg");
     s.keys("l");
-    assert_eq!(s.app.screen, Screen::Unit);
+    assert!(s.app.in_pane());
     let screen = s.render(140, 60);
-    let all = [CODE_SECTIONS, AGENT_SECTIONS].concat();
-    assert_eq!(
-        sections_with_content(&screen, &all),
-        CODE_SECTIONS,
-        "{screen}"
-    );
-    s.keys("h");
+    assert!(screen.contains("2 +     return a + b + fee(a) + fee(b)"));
+    let bar = screen.lines().last().unwrap();
+    assert!(bar.contains("a accept · f flag · i note · h back"), "{bar}");
+    for gone in ["K ask", "Advice", "advice ·", "writing a proposed change"] {
+        assert!(!screen.contains(gone), "{gone}:\n{screen}");
+    }
+    s.keys("K");
+    let screen = s.render(140, 60);
+    assert!(screen.contains("No agent: asking needs one."), "{screen}");
+    s.keys("<esc>hh");
+    assert!(!s.app.in_pane());
     // The agent-changes scenario: `a` presses, `:w`, `⏎`.
     s.keys("3a");
     finish(&mut s).await;

@@ -197,6 +197,7 @@ pub fn merge_previous(new: &mut Review, old: &Review) {
             if matches!(prev.prep, Prep::Ready | Prep::Unavailable) {
                 u.changes = prev.changes.clone();
                 u.summary = prev.summary.clone();
+                u.explain = prev.explain.clone();
                 u.prep = prev.prep;
                 u.checks = prev.checks.clone();
                 u.reasons = prev.reasons.clone();
@@ -209,7 +210,7 @@ pub fn merge_previous(new: &mut Review, old: &Review) {
             u.dive.archived = prev.dive.archived.clone();
         }
     }
-    // Undo and redo go on for units whose decision came along: their code
+    // Undo goes on for units whose decision came along: their code
     // didn't change.
     let same: HashSet<&str> = new
         .units
@@ -225,12 +226,15 @@ pub fn merge_previous(new: &mut Review, old: &Review) {
     history.retain_units(|id| same.contains(id));
     new.history = history;
     // The queue resumes on the unit it was left on, if it is still there
-    // (else on the first pending ▲: see `App::new`).
+    // (else on the first pending unit that needs a close look: see `App::new`).
     if new.cursor.is_none() {
         new.cursor = old.cursor.clone();
     }
-    if new.mode.is_none() {
-        new.mode = old.mode;
+    if new.severity.is_none() {
+        new.severity = old.severity;
+    }
+    if new.flow.is_fresh() {
+        new.flow = old.flow.clone();
     }
     if new.agent_session.is_none() {
         new.agent_session = old.agent_session.clone();
@@ -297,126 +301,6 @@ pub fn restore(review: &mut Review) {
     }
 }
 
-// ---- Who has a review open ---------------------------------------------
-
-/// A review this process has open: a lock file beside the saved reviews of
-/// its repository (or its pull request), so two front ends (teer in a
-/// terminal and Teer.app, or two windows) never save the same review at
-/// the same time. Let go when dropped.
-#[derive(Debug)]
-pub struct Lock {
-    /// Empty when there was nowhere to write it (saving fails then too).
-    path: PathBuf,
-    token: u64,
-}
-
-/// Who has a review open already.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Held {
-    pub pid: u32,
-    /// What has it open: `teer in a terminal`, `Teer.app`.
-    pub by: String,
-}
-
-impl std::fmt::Display for Held {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} (process {})", self.by, self.pid)
-    }
-}
-
-/// The locks this process holds, by token: another of its windows asking
-/// for one of them is turned away like another process.
-static HELD: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
-static NEXT_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-/// Hold `review` open for `by`, unless a live process has it open: then
-/// who. A lock whose process is gone is taken over.
-pub fn lock(review: &Review, by: &str) -> std::result::Result<Lock, Held> {
-    use std::io::Write;
-    let dir = scope_dir(&review.repo_root, review.pr.as_ref());
-    let path = dir.join("lock");
-    let pid = std::process::id();
-    let token =
-        (u64::from(pid) << 32) | NEXT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    if std::fs::create_dir_all(&dir).is_err() {
-        return Ok(Lock {
-            path: PathBuf::new(),
-            token,
-        });
-    }
-    for _ in 0..3 {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(mut f) => {
-                let _ = write!(f, "{pid}\n{token}\n{by}\n");
-                HELD.lock().expect("held locks").push(token);
-                return Ok(Lock { path, token });
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if let Some((holder, their, by)) = read_lock(&path)
-                    && alive(holder, their)
-                {
-                    return Err(Held { pid: holder, by });
-                }
-                // Left behind by a process that is gone.
-                let _ = std::fs::remove_file(&path);
-            }
-            Err(_) => break,
-        }
-    }
-    Ok(Lock {
-        path: PathBuf::new(),
-        token,
-    })
-}
-
-/// The pid, token and holder a lock file names.
-fn read_lock(path: &Path) -> Option<(u32, u64, String)> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let mut lines = text.lines();
-    let pid = lines.next()?.trim().parse().ok()?;
-    let token = lines.next()?.trim().parse().ok()?;
-    Some((pid, token, lines.next().unwrap_or("teer").to_string()))
-}
-
-/// Whether the lock `token` of process `pid` is still held.
-fn alive(pid: u32, token: u64) -> bool {
-    if pid == std::process::id() {
-        return HELD.lock().expect("held locks").contains(&token);
-    }
-    process_alive(pid)
-}
-
-#[cfg(unix)]
-fn process_alive(pid: u32) -> bool {
-    std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-#[cfg(not(unix))]
-fn process_alive(_pid: u32) -> bool {
-    true
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        if let Ok(mut held) = HELD.lock() {
-            held.retain(|t| *t != self.token);
-        }
-        if read_lock(&self.path).is_some_and(|(_, t, _)| t == self.token) {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,7 +337,8 @@ mod tests {
             history: Default::default(),
             branch: None,
             cursor: None,
-            mode: None,
+            severity: None,
+            flow: Default::default(),
         }
     }
 
@@ -466,8 +351,6 @@ mod tests {
             DiveResult {
                 text: "why".into(),
                 sources: Vec::new(),
-                coverage: None,
-                audit: None,
                 proposal: None,
             },
         );
@@ -589,6 +472,90 @@ mod tests {
     }
 
     #[test]
+    fn a_review_an_older_teer_saved_with_its_security_lens_loads_without_it() {
+        use serde_json::json;
+        let r = saved_at("/teer-tests/older-security", vec![flagged_with_dive("x")]);
+        let path = save(&r).unwrap();
+        let mut saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        saved["mode"] = "security".into();
+        let cite = json!({ "file": "src/a.php", "start": 4, "end": 4 });
+        let u = &mut saved["units"][0];
+        u["security"] = json!([{
+            "class": "authorization", "weight": "attention", "text": "isGranted is gone",
+            "side": "old", "lines": { "start": 3, "end": 3 }, "subject": "isGranted",
+            "origin": { "from": "import", "tool": "CodeQL", "rule": "php/missing-check" }
+        }]);
+        u["checks"] = json!({ "suspects": [{
+            "class": "authorization", "severity": "medium", "text": "A caller can pass any id.",
+            "evidence": [{ "side": "new", "line": 4 }], "checks": ["Which callers check it?"]
+        }] });
+        u["dive"]["results"]["Security"] = json!({
+            "text": "One way in.", "sources": [],
+            "audit": {
+                "findings": [{
+                    "class": "injection", "severity": "high", "confidence": "high",
+                    "title": "The id reaches the query", "source": cite, "path": [],
+                    "sink": cite, "missing": "a bound parameter", "exploit": "id=1 OR 1=1",
+                    "path_verified": true,
+                    "proof": { "state": "unproven", "why": "needs a database" }
+                }],
+                "holds": [], "checked": ["injection"], "not_checked": [], "dropped": 0
+            }
+        });
+        u["dive"]["results"]["Fix"] = json!({
+            "text": "Binds the id.", "sources": [],
+            "proposal": {
+                "reason": { "for": "finding", "index": 0, "title": "The id reaches the query",
+                            "severity": "high" },
+                "summary": "Binds the id.", "hunks": [], "dropped": 0
+            }
+        });
+        write_atomic(&path, &serde_json::to_vec(&saved).unwrap()).unwrap();
+
+        let back = load(&r.repo_root, None, &r.base, &r.head, &r.head_commit).expect("it loads");
+        // The mode it names is ignored: the review opens as any other.
+        let u = &back.units[0];
+        // The decision, the note and the answers it still has a place for.
+        assert_eq!(u.decision, Decision::Investigate);
+        assert_eq!(u.dive.note, "check");
+        assert_eq!(
+            u.dive.results.keys().collect::<Vec<_>>(),
+            [&DiveKind::Recommend]
+        );
+        // The fact stays, as a reason like any other.
+        assert_eq!(u.security.len(), 1);
+        assert_eq!(u.security[0].text, "isGranted is gone");
+        assert!(u.checks.is_empty());
+    }
+
+    #[test]
+    fn a_review_saved_in_improve_mode_loads_without_the_mode_and_its_inserts() {
+        let r = saved_at("/teer-tests/improve", vec![flagged_with_dive("x")]);
+        let path = save(&r).unwrap();
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        json["mode"] = "improve".into();
+        json["units"][0]["dive"]["results"]["Improve"] = serde_json::json!({
+            "text": "one check", "sources": [],
+            "proposal": {
+                "reason": { "for": "improve" }, "summary": "one check", "dropped": 0,
+                "hunks": [{
+                    "file": "a.rs", "lines": { "start": 1, "end": 1 }, "old": "a", "new": "b",
+                    "why": "a check", "kind": "gap", "parses": true, "state": "picked"
+                }]
+            }
+        });
+        write_atomic(&path, &serde_json::to_vec(&json).unwrap()).unwrap();
+        let back = load(&r.repo_root, None, &r.base, &r.head, &r.head_commit).unwrap();
+        assert_eq!(back.units[0].dive, r.units[0].dive);
+        // Whatever mode it names is ignored.
+        json["mode"] = "all".into();
+        write_atomic(&path, &serde_json::to_vec(&json).unwrap()).unwrap();
+        assert!(load(&r.repo_root, None, &r.base, &r.head, &r.head_commit).is_some());
+    }
+
+    #[test]
     fn the_history_is_saved_and_loaded() {
         let mut r = saved_at(
             "/teer-tests/history",
@@ -610,6 +577,25 @@ mod tests {
         let back = load(&r.repo_root, None, &r.base, &r.head, &r.head_commit).unwrap();
         assert_eq!(back.history, r.history);
         assert_eq!(back.version, CURRENT);
+    }
+
+    #[test]
+    fn a_review_saved_with_steps_to_redo_loads_without_them() {
+        let mut r = saved_at("/teer-tests/history-redo", vec![named("a", "1")]);
+        r.history.record(Step {
+            changes: vec![change("a", Decision::Pending, Decision::Accepted)],
+            ..Default::default()
+        });
+        let path = save(&r).unwrap();
+        // As an older teer wrote it: a step undone, kept to redo.
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        json["history"]["redo"] = serde_json::json!([{
+            "changes": [{"id": "a", "before": "Accepted", "after": "Investigate"}]
+        }]);
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        let back = load(&r.repo_root, None, &r.base, &r.head, &r.head_commit).unwrap();
+        assert_eq!(back.history, r.history);
     }
 
     #[test]
@@ -636,7 +622,6 @@ mod tests {
                 ..Default::default()
             }]
         );
-        assert!(new.history.redo.is_empty());
     }
 
     #[test]
@@ -654,41 +639,5 @@ mod tests {
         );
         merge_previous(&mut new, &back);
         assert_eq!(new.cursor.as_deref(), Some("b"));
-    }
-
-    #[test]
-    fn a_review_is_open_in_one_place_at_a_time() {
-        let mut review = test_review_for_lock();
-        let first = lock(&review, "Teer.app").expect("free");
-        let held = lock(&review, "teer in a terminal").expect_err("held");
-        assert_eq!(held.by, "Teer.app");
-        assert_eq!(held.pid, std::process::id());
-        // Another repository is free.
-        review.repo_root = PathBuf::from("/work/other-shop");
-        let other = lock(&review, "Teer.app").expect("another repo");
-        drop(other);
-        review.repo_root = PathBuf::from("/work/lock-shop");
-        drop(first);
-        assert!(lock(&review, "teer in a terminal").is_ok());
-    }
-
-    #[test]
-    fn a_lock_left_by_a_process_that_is_gone_is_taken_over() {
-        let mut review = test_review_for_lock();
-        review.repo_root = PathBuf::from("/work/stale-shop");
-        let dir = scope_dir(&review.repo_root, None);
-        std::fs::create_dir_all(&dir).unwrap();
-        // No process has this pid (above the largest pid macOS and Linux give).
-        std::fs::write(dir.join("lock"), "99999999\n7\nteer\n").unwrap();
-        assert!(lock(&review, "Teer.app").is_ok());
-    }
-
-    fn test_review_for_lock() -> Review {
-        serde_json::from_value(serde_json::json!({
-            "id": "r", "repo_root": "/work/lock-shop", "base": "a", "head": "WORKTREE",
-            "head_commit": "b", "agent_session": null, "created_at": "2026-11-04T00:00:00Z",
-            "files": [], "units": []
-        }))
-        .expect("a review")
     }
 }

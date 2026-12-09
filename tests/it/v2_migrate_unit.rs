@@ -7,7 +7,7 @@ use crate::common;
 use std::collections::HashMap;
 
 use teer::keymap::{KeySpec, Keymap};
-use teer::session::app::{Overlay, Screen};
+use teer::session::app::Overlay;
 
 use common::FixtureRepo;
 use common::sandbox::{Sandbox, stderr, stdout};
@@ -37,7 +37,7 @@ fn the_help_groups_the_queues_keys() {
     let mut d = Driver::new(6);
     d.keys("?");
     let s = d.render(160, 50);
-    assert!(s.contains("keys · queue"), "{s}");
+    assert!(s.contains("keys · files"), "{s}");
     assert_eq!(
         groups_in(&s),
         vec!["Move", "Decide", "Look closer", "More", "Finish"],
@@ -46,38 +46,46 @@ fn the_help_groups_the_queues_keys() {
     for (keys, what) in [
         ("j/↓ k/↑", "move down / up"),
         ("/", "find a unit by file or name"),
-        ("a f", "accept / flag the file's pending units"),
-        ("V", "select rows"),
-        ("l/⏎", "look closer or open"),
-        ("␣t", "tests that cover this unit"),
+        ("]] [[", "next / previous unit"),
+        ("a f", "accept / flag the unit"),
+        ("V", "select files"),
+        ("l/⏎", "into the code, or fold"),
+        ("gf", "open in the editor"),
         ("␣s", "settings"),
         (":w", "finish"),
-        ("q/:q", "close; in the list, quit"),
+        ("q/:q", "quit"),
     ] {
         assert!(has_row(&s, keys, what), "{keys}  {what}:\n{s}");
     }
 }
 
 #[test]
-fn the_help_groups_the_unit_views_keys() {
+fn with_the_focus_in_the_pane_the_help_says_what_the_keys_do_there() {
     let mut d = Driver::new(6);
     d.keys("l?");
-    assert_eq!(d.screen(), Screen::Unit);
+    assert!(d.in_pane());
     let s = d.render(160, 50);
-    assert!(s.contains("keys · unit"), "{s}");
+    assert!(s.contains("keys · code"), "{s}");
     assert_eq!(
         groups_in(&s),
         vec!["Move", "Decide", "Look closer", "More", "Finish"],
         "{s}"
     );
     for (keys, what) in [
-        ("h/esc", "back"),
-        ("␣t", "tests that cover this unit"),
+        ("j/↓ k/↑", "scroll down / up"),
+        ("]] [[", "next / previous unit"),
+        ("a f", "accept / flag the unit"),
+        ("h/esc", "back to the files"),
+        ("zz", "zoom what has the focus"),
+        ("gf", "open in the editor"),
         ("␣s", "settings"),
         (":e", "re-run, decisions kept"),
+        ("q/:q", "back to the files"),
     ] {
         assert!(has_row(&s, keys, what), "{keys}  {what}:\n{s}");
     }
+    // One list: no group of its own for the code.
+    assert!(!s.contains("unit view"), "{s}");
 }
 
 #[test]
@@ -96,13 +104,12 @@ fn the_help_of_the_finish_sheet_is_its_own_and_goes_back_to_it() {
     );
     for (keys, what) in [
         ("i", "edit the commit message or summary"),
-        ("y", "copy the notes"),
         ("h/esc", "back"),
     ] {
         assert!(has_row(&s, keys, what), "{keys}  {what}:\n{s}");
     }
     // Not the queue's.
-    assert!(!s.contains("select rows"), "{s}");
+    assert!(!s.contains("select files"), "{s}");
     // Any key closes it, back on the sheet.
     d.keys("x");
     assert!(
@@ -118,22 +125,16 @@ fn the_help_of_the_finish_sheet_is_its_own_and_goes_back_to_it() {
 fn the_help_shows_rebound_keys() {
     let over = HashMap::from([
         ("decide.accept".to_string(), KeySpec::One("e".into())),
-        ("tool.notes".to_string(), KeySpec::One("<space>N".into())),
+        ("toggle.flagged".to_string(), KeySpec::One("zF".into())),
     ]);
     let (keys, _) = Keymap::new(&over, 1000).unwrap();
     let mut d = Driver::with(review(units(6)), keys);
-    // A note, so the notes have something to list.
-    d.keys("ia note<cr>?");
+    // A flag, so the filter has something to list.
+    d.keys("f?");
     let s = d.render(160, 50);
-    assert!(
-        has_row(&s, "e f", "accept / flag the file's pending units"),
-        "{s}"
-    );
-    assert!(has_row(&s, "␣N", "every note"), "{s}");
-    assert!(
-        !has_row(&s, "a f", "accept / flag the file's pending units"),
-        "{s}"
-    );
+    assert!(has_row(&s, "e f", "accept / flag the unit"), "{s}");
+    assert!(has_row(&s, "zF", "list only the flagged units"), "{s}");
+    assert!(!has_row(&s, "a f", "accept / flag the unit"), "{s}");
 }
 
 // ---- The command line (M6) -------------------------------------------------
@@ -148,7 +149,6 @@ fn teer_help_lists_only_the_v2_surface() {
     for usage in [
         "Usage: teer [--base <REF>] [--no-agent] [--json]",
         "       teer <URL>",
-        "       teer pr\n",
         "       teer notes\n",
     ] {
         assert!(help.contains(usage), "{usage:?}:\n{help}");
@@ -166,18 +166,32 @@ fn teer_help_lists_only_the_v2_surface() {
             .filter_map(|l| l.split_whitespace().next().map(String::from))
             .collect()
     };
-    assert_eq!(
-        section("Commands"),
-        vec!["review", "security", "improve", "pr", "notes", "app"],
-        "{help}"
-    );
+    // The review's own command, then the server's.
+    let commands = [
+        "notes",
+        "ls",
+        "status",
+        "kill-server",
+        "server",
+        "lsp",
+        "mcp",
+        "useful",
+    ];
+    assert_eq!(section("Commands"), commands, "{help}");
     assert_eq!(
         section("Options"),
         vec!["--base", "--json", "--no-agent", "-h,"],
         "{help}"
     );
     // `setup` stays hidden as a command (the text above names it).
-    for gone in ["--swipe", "--session", "-C", "--version", "  setup", "list"] {
+    for gone in [
+        "--swipe",
+        "--session",
+        "-C",
+        "--version",
+        "  setup",
+        "  pr ",
+    ] {
         assert!(!help.contains(gone), "{gone}:\n{help}");
     }
 }
@@ -186,7 +200,11 @@ fn teer_help_lists_only_the_v2_surface() {
 fn teer_help_prints_a_commands_help() {
     let sb = Sandbox::new();
     let repo = FixtureRepo::new();
-    let out = sb.run(&repo.path(), &["help", "pr"]);
+    let out = sb.run(&repo.path(), &["help", "notes"]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(stdout(&out).contains("Usage: teer pr"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("Usage: teer notes"),
+        "{}",
+        stdout(&out)
+    );
 }

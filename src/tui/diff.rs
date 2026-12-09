@@ -1,6 +1,5 @@
 //! The code change of a unit, as a compact diff: in the queue's pane
-//! under the unit's name, and in a box of its own in the unit view, its
-//! panels and the flagged list. The rows come from [`crate::review::diff`], so drawing never
+//! under the unit's name. The rows come from [`crate::review::diff`], so drawing never
 //! runs git. Line numbers are those of the new file, where `gf` opens the
 //! unit; removed lines show their number in the old file, styled apart.
 //! Each statement can be written into the code under the rows it cites,
@@ -15,7 +14,7 @@ use super::app::App;
 use crate::fix::ProposedHunk;
 use crate::review::comments::{Comment, comments};
 use crate::review::diff::{DIFF_LEVEL, Kind, Row, anchor, expand_tabs, rows_around};
-use crate::review::model::{LineRef, Marker, Unit};
+use crate::review::model::{LineRef, Unit};
 use crate::syntax::Class;
 use crate::util::sanitize;
 
@@ -169,7 +168,7 @@ pub enum Notes {
     /// like a review comment; only the code they cite is shown.
     Inline,
     /// The statements written in as with `Inline`, and every change shown
-    /// (the unit view, where `]c` and `[c` go from hunk to hunk).
+    /// (the pane, where `]c` and `[c` go from hunk to hunk).
     Full,
 }
 
@@ -188,6 +187,9 @@ pub struct CodeChange {
     /// The block each hunk (a run of added and removed rows) starts at, in
     /// order: where `]c` and `[c` go.
     pub hunks: Vec<usize>,
+    /// The block of each finding's card, by its place in
+    /// [`comments`]: what `+` and `-` mark.
+    pub findings: Vec<(usize, usize)>,
 }
 
 /// The code change of `u`, each line at most `w` cells, with what `notes`
@@ -196,11 +198,11 @@ pub fn code_change_of(app: &App, u: &Unit, w: usize, notes: Notes) -> CodeChange
     if app.assessment(&u.id).is_none_or(|a| a.level < DIFF_LEVEL) {
         return CodeChange::default();
     }
-    // What the mode has to say about the unit, written into the code.
+    // What there is to say about the unit, written into the code.
     let said = if notes == Notes::Off {
         Vec::new()
     } else {
-        comments(u, app.mode)
+        comments(u)
     };
     // Where comments are drawn inline, the code shows only what they
     // cite; in full, the code they cite as well as every change.
@@ -221,6 +223,7 @@ pub fn code_change_of(app: &App, u: &Unit, w: usize, notes: Notes) -> CodeChange
     // Each row as its lines: long code wraps instead of being cut.
     let mut blocks: Vec<Vec<Line<'static>>> =
         rows.iter().map(|r| row_lines(app, r, digits, w)).collect();
+    let mut findings = Vec::new();
     if !said.is_empty() {
         // Each comment under the row it is anchored to, in their order;
         // inserted from the back so the row indices stay right.
@@ -239,6 +242,12 @@ pub fn code_change_of(app: &App, u: &Unit, w: usize, notes: Notes) -> CodeChange
             let row = *h;
             *h = row + at.iter().filter(|&&(k, _)| k <= row).count();
         }
+        // The j-th card (in row order) sits j blocks after its row.
+        findings = at
+            .iter()
+            .enumerate()
+            .map(|(j, &(k, n))| (n, k + j))
+            .collect();
     }
     CodeChange {
         blocks,
@@ -246,6 +255,7 @@ pub fn code_change_of(app: &App, u: &Unit, w: usize, notes: Notes) -> CodeChange
         removed,
         gutter: (digits + 3) as u16,
         hunks,
+        findings,
     }
 }
 
@@ -359,11 +369,23 @@ fn note_lines(app: &App, c: &Comment, at: usize, w: usize) -> Vec<Line<'static>>
         .iter()
         .flat_map(|p| crate::util::wrap(p, room))
         .collect();
+    // The reviewer's mark after the title, when both fit.
+    let mark = match c.useful {
+        Some(true) => " · useful",
+        Some(false) => " · not useful",
+        None => "",
+    };
+    let mark = if c.title.width() + mark.width() <= room {
+        mark
+    } else {
+        ""
+    };
     let title = crate::util::truncate(&c.title, room);
+    let titled = title.width() + mark.width();
     let inner = text
         .iter()
         .map(|l| l.width())
-        .chain([title.width()])
+        .chain([titled])
         .max()
         .unwrap_or(0);
     let mut top = vec![Span::raw(lead.clone())];
@@ -373,12 +395,15 @@ fn note_lines(app: &App, c: &Comment, at: usize, w: usize) -> Vec<Line<'static>>
             t.note_border(),
         ));
     } else {
-        let rest = "─".repeat(inner - title.width());
+        let rest = "─".repeat(inner - titled);
         top.push(Span::styled("╭ ", t.note_border()));
         top.push(Span::styled(
             title,
             c.risk.map_or(t.note_border(), |r| t.risk(r)),
         ));
+        if !mark.is_empty() {
+            top.push(Span::styled(mark, t.muted()));
+        }
         top.push(Span::styled(format!(" {rest}╮"), t.note_border()));
     }
     let mut lines = vec![Line::from(top)];
@@ -395,26 +420,6 @@ fn note_lines(app: &App, c: &Comment, at: usize, w: usize) -> Vec<Line<'static>>
         Span::styled(format!("╰{}╯", "─".repeat(inner + 2)), t.note_border()),
     ]));
     lines
-}
-
-/// The code box's title, on its top border.
-pub const TITLE: &str = " code change ";
-
-/// ` +3 −1 `: the lines the change adds and removes, for the top border.
-pub fn counts(app: &App, added: usize, removed: usize) -> Vec<Span<'static>> {
-    let t = &app.theme;
-    let mut counts = Vec::new();
-    if added > 0 {
-        counts.push(Span::styled(format!(" +{added}"), t.marker(Marker::Added)));
-    }
-    if removed > 0 {
-        counts.push(Span::styled(
-            format!(" −{removed}"),
-            t.marker(Marker::Removed),
-        ));
-    }
-    counts.push(Span::raw(" "));
-    counts
 }
 
 #[cfg(test)]
@@ -481,7 +486,8 @@ mod tests {
             history: Default::default(),
             branch: None,
             cursor: None,
-            mode: None,
+            severity: None,
+            flow: Default::default(),
         }
     }
 
@@ -503,6 +509,7 @@ mod tests {
             callees: Vec::new(),
             decision: Decision::Pending,
             summary: None,
+            explain: None,
             nbc_reason: None,
             dive: Default::default(),
             accepted_by: None,
@@ -597,9 +604,8 @@ mod tests {
             theme,
             ..Config::default()
         };
-        let mut app = App::new(review(Some(old), Some(new), u), cfg, Keymap::default());
+        let app = App::new(review(Some(old), Some(new), u), cfg, Keymap::default());
         // The statements under their risk: what review writes in.
-        app.mode = crate::mode::Mode::Review;
         let u = &app.review.units[0];
         code_change(&app, u, 40, notes)
             .0
@@ -688,12 +694,11 @@ mod tests {
     fn a_comment_has_its_title_on_the_border_in_the_colour_of_its_risk() {
         use crate::config::Config;
         use crate::keymap::Keymap;
-        use crate::mode::Mode;
         let (old, new) = twenty();
         let mut u = unit(UnitStatus::Changed, Some((1, 20)), Some((1, 20)));
         u.prep = Prep::Ready;
         u.changes = vec![change(&[(Side::New, 17)])];
-        let mut app = App::new(
+        let app = App::new(
             review(Some(&old), Some(&new), u),
             Config::default(),
             Keymap::default(),
@@ -717,7 +722,6 @@ mod tests {
         };
         // Review judges: the statement under its risk, the card as wide as
         // the title needs.
-        app.mode = Mode::Review;
         let got = card(&app);
         assert_eq!(
             got.iter().map(text).collect::<Vec<_>>(),
@@ -725,11 +729,6 @@ mod tests {
         );
         let title = got[0].spans.iter().find(|s| s.content == "low").unwrap();
         assert_eq!(title.style, app.theme.risk(crate::review::model::Risk::Low));
-        // Security leaves the statements out: every change shows instead.
-        app.mode = Mode::Security;
-        assert!(card(&app).is_empty());
-        let rows = code_change(&app, &app.review.units[0], 40, Notes::Inline).0;
-        assert!(rows.iter().flatten().any(|l| text(l).contains("L2")));
     }
 
     #[test]
@@ -740,12 +739,11 @@ mod tests {
         let mut u = unit(UnitStatus::Changed, Some((1, 20)), Some((1, 20)));
         u.prep = Prep::Ready;
         u.changes = vec![change(&[(Side::New, 17)])];
-        let mut app = App::new(
+        let app = App::new(
             review(Some(&old), Some(&new), u),
             Config::default(),
             Keymap::default(),
         );
-        app.mode = crate::mode::Mode::Review;
         let lines = |notes| -> Vec<Line<'static>> {
             code_change(&app, &app.review.units[0], 40, notes)
                 .0

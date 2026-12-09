@@ -5,11 +5,11 @@
 //! commit, the setup screen) are the front end's.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use super::app::{App, AppEvent, Effect};
+use super::link::Ask;
 use crate::agent::AgentAdapter;
 use crate::config::Config;
 use crate::review::dive::DiveEvent;
@@ -69,7 +69,7 @@ impl Runtime {
         }
     }
 
-    /// While the app waits for the changes to copied notes, look at the
+    /// While the app waits for the changes to sent notes, look at the
     /// working tree when a look is due ([`App::watch_due`]), off the UI
     /// thread; what it saw comes back as [`AppEvent::Tree`].
     pub fn watch(&self, app: &mut App, now: std::time::Instant) {
@@ -96,12 +96,17 @@ impl Runtime {
         match effect {
             Effect::Quit => return true,
             Effect::Save => {
-                if let Err(e) = store::save(&app.review) {
+                if let Err(e) = save(app) {
                     app.status = format!("Couldn't save the review: {e:#}");
                 }
             }
             Effect::SaveCursor => {
-                if let Err(e) = store::save_cursor(&app.review) {
+                // The review's file is the server's while there is one.
+                let saved = match app.link {
+                    Some(_) => super::own::save_cursor(&app.review),
+                    None => store::save_cursor(&app.review),
+                };
+                if let Err(e) = saved {
                     app.status = format!("Couldn't save the review: {e:#}");
                 }
             }
@@ -112,13 +117,13 @@ impl Runtime {
                 let units = app.review.to_prepare(Some(&ids));
                 let tx = self.tx.clone();
                 let concurrency = app.cfg.concurrency;
-                let second = app.cfg.second_opinion;
                 let brief = Arc::new(app.review.brief());
                 forward(tx, AppEvent::Prep, |ptx| {
-                    prepare::prepare(adapter, session, units, concurrency, second, brief, ptx)
+                    prepare::prepare(adapter, session, units, concurrency, brief, ptx)
                 });
             }
             Effect::Rerun => {
+                app.rerun_begins();
                 let tx = self.tx.clone();
                 let repo = app.review.repo_root.clone();
                 let opts = self.build.clone();
@@ -126,8 +131,7 @@ impl Runtime {
                 tokio::task::spawn_blocking(move || {
                     let r = match pr {
                         // A pull request is fetched again: a pushed fix
-                        // shows up (Q14). Its SARIF files and code-scanning
-                        // alerts are read again too.
+                        // shows up (Q14).
                         Some(pr) if pr.repo_dir.is_some() => crate::pr::refresh(&repo, &pr, &opts),
                         pr => crate::review::build_review(&repo, &opts).map(|mut r| {
                             r.pr = pr;
@@ -136,23 +140,6 @@ impl Runtime {
                     };
                     let r = r.map_err(|e| format!("{e:#}"));
                     let _ = tx.send(AppEvent::Rerun(r.map(Box::new)));
-                });
-            }
-            Effect::Dive {
-                unit_id,
-                kind: DiveKind::Tests,
-                ..
-            } => {
-                // teer's own search of the test files: no agent.
-                let tx = self.tx.clone();
-                let Some(unit) = app.review.unit(&unit_id).cloned() else {
-                    return false;
-                };
-                let root = app.review.repo_root.clone();
-                let callers = crate::review::test_search::callers(&app.review, &unit);
-                tokio::task::spawn_blocking(move || {
-                    let ev = crate::review::dive::search_tests(&root, &unit, &callers);
-                    let _ = tx.send(AppEvent::Dive(ev));
                 });
             }
             Effect::ListSessions { text, what } => {
@@ -189,17 +176,12 @@ impl Runtime {
                     });
                 });
             }
-            Effect::ApplyHunks {
-                unit_id,
-                hunks,
-                kind,
-            } => {
+            Effect::ApplyHunks { unit_id, hunks } => {
                 let tx = self.tx.clone();
                 let refuse = |unit_id: String, hunks: Vec<usize>, why: &str| {
                     let _ = tx.send(AppEvent::FixApplied {
                         unit_id,
                         hunks,
-                        kind,
                         result: Err(why.into()),
                     });
                 };
@@ -211,155 +193,34 @@ impl Runtime {
                 let Some(proposal) = app
                     .review
                     .unit(&unit_id)
-                    .and_then(|u| u.dive.results.get(&kind))
+                    .and_then(|u| u.dive.results.get(&DiveKind::Fix))
                     .and_then(|r| r.proposal.clone())
                 else {
                     refuse(unit_id, hunks, "there is no proposed change");
                     return false;
                 };
+                // The server writes the hunks, and says so to every client.
+                if app.link.is_some() {
+                    let mut files: Vec<_> = (hunks.iter())
+                        .filter_map(|&i| proposal.hunks.get(i).map(|h| h.file.clone()))
+                        .collect();
+                    files.sort();
+                    files.dedup();
+                    app.ask_server(Ask::Apply {
+                        unit: unit_id,
+                        hunks,
+                        files,
+                    });
+                    return false;
+                }
                 let root = app.review.repo_root.clone();
                 tokio::task::spawn_blocking(move || {
                     let result = crate::fix::apply::apply(&root, &proposal, &hunks);
                     let _ = tx.send(AppEvent::FixApplied {
                         unit_id,
                         hunks,
-                        kind,
                         result,
                     });
-                });
-            }
-            Effect::ApplyInserts { picks } => {
-                let tx = self.tx.clone();
-                // A pull request's inserts become suggestions in the review.
-                if app.review.pr.is_some() {
-                    let why = "a pull request's code isn't changed here";
-                    let results = picks
-                        .into_iter()
-                        .map(|(id, hunks)| (id, hunks, Err(why.to_string())))
-                        .collect();
-                    let _ = tx.send(AppEvent::InsertsApplied { results });
-                    return false;
-                }
-                let jobs: Vec<(String, Vec<usize>, Option<crate::fix::Proposal>)> = picks
-                    .into_iter()
-                    .map(|(id, hunks)| {
-                        let p = app
-                            .review
-                            .unit(&id)
-                            .and_then(|u| u.dive.results.get(&DiveKind::Improve))
-                            .and_then(|r| r.proposal.clone());
-                        (id, hunks, p)
-                    })
-                    .collect();
-                let root = app.review.repo_root.clone();
-                // One after the other: two units' inserts may share a file.
-                tokio::task::spawn_blocking(move || {
-                    let results = jobs
-                        .into_iter()
-                        .map(|(id, hunks, p)| {
-                            let r = match p {
-                                Some(p) => crate::fix::apply::apply(&root, &p, &hunks),
-                                None => Err("there are no inserts".into()),
-                            };
-                            (id, hunks, r)
-                        })
-                        .collect();
-                    let _ = tx.send(AppEvent::InsertsApplied { results });
-                });
-            }
-            Effect::ProveFindings { unit_id } => {
-                let tx = self.tx.clone();
-                let Some(unit) = app.review.unit(&unit_id).cloned() else {
-                    return false;
-                };
-                // The findings not run yet, by index into the audit's.
-                let findings: Vec<(usize, crate::security::Finding)> = app
-                    .review
-                    .audit_mut(&unit_id)
-                    .map(|a| {
-                        a.findings
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, f)| f.proof.is_none())
-                            .map(|(i, f)| (i, f.clone()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                // Whatever stops it here, every finding is told why, so
-                // `proving` clears.
-                let fail = |why: &str| {
-                    let _ = tx.send(AppEvent::Dive(DiveEvent::Proved {
-                        id: unit.id.clone(),
-                        fingerprint: unit.fingerprint.clone(),
-                        proofs: crate::security::prove::unproven(&findings, why),
-                    }));
-                };
-                let Some((adapter, session)) = self.agent(app) else {
-                    fail("no agent available");
-                    return false;
-                };
-                let Some(file) = app.review.file_of(&unit).cloned() else {
-                    fail("changed file not found");
-                    return false;
-                };
-                let job = crate::review::behavior::Job {
-                    repo: app
-                        .review
-                        .pr
-                        .as_ref()
-                        .and_then(|p| p.repo_dir.clone())
-                        .unwrap_or_else(|| app.review.repo_root.clone()),
-                    base: app.review.base.clone(),
-                    files: app.review.files.clone(),
-                    review_id: app.review.id.clone(),
-                    unit,
-                    file,
-                    timeout: Duration::from_secs(app.cfg.behavior_timeout.max(1)),
-                };
-                forward(tx, AppEvent::Dive, |dtx| {
-                    crate::security::prove::run(adapter, session, job, findings, dtx)
-                });
-            }
-            Effect::InterpretTests { unit_id } => {
-                let tx = self.tx.clone();
-                let fail = |u: &crate::review::model::Unit, error: &str| {
-                    let _ = tx.send(AppEvent::Dive(DiveEvent::Failed {
-                        id: u.id.clone(),
-                        fingerprint: u.fingerprint.clone(),
-                        kind: DiveKind::Tests,
-                        error: error.into(),
-                    }));
-                };
-                let Some(unit) = app.review.unit(&unit_id).cloned() else {
-                    return false;
-                };
-                let Some((adapter, session)) = self.agent(app) else {
-                    fail(&unit, "no agent available");
-                    return false;
-                };
-                let Some(file) = app.review.file_of(&unit).cloned() else {
-                    fail(&unit, "changed file not found");
-                    return false;
-                };
-                let Some(search) = unit
-                    .dive
-                    .results
-                    .get(&DiveKind::Tests)
-                    .and_then(|r| r.coverage.as_ref())
-                    .and_then(|c| c.search.clone())
-                else {
-                    fail(&unit, "teer hasn't searched the tests yet");
-                    return false;
-                };
-                let job = crate::review::dive::TestsJob {
-                    regions: crate::review::scope::scope(&app.review, &unit),
-                    root: app.review.repo_root.clone(),
-                    unit,
-                    file,
-                    search,
-                };
-                forward(tx, AppEvent::Dive, |dtx| {
-                    crate::review::dive::interpret_tests(adapter, session, job, dtx)
                 });
             }
             Effect::Dive { unit_id, kind, web } => {
@@ -389,32 +250,20 @@ impl Runtime {
                     fail(&unit, "changed file not found");
                     return false;
                 };
-                if kind == DiveKind::Security {
-                    // Cited lines are read where the agent reads them.
-                    let job = crate::security::audit::Job::new(
-                        &app.review,
-                        unit,
-                        file,
-                        session.cwd.clone(),
-                        crate::security::SecurityConfig::load(),
-                        app.cfg.second_opinion,
-                    );
-                    forward(tx, AppEvent::Dive, |dtx| {
-                        crate::security::audit::run(adapter, session, job, dtx)
+                // The server's agent proposes: every client gets the change.
+                if kind == DiveKind::Fix && app.link.is_some() {
+                    app.ask_server(Ask::Propose {
+                        unit: unit.id,
+                        fingerprint: unit.fingerprint,
                     });
                     return false;
                 }
-                if matches!(kind, DiveKind::Fix | DiveKind::Improve) {
+                if kind == DiveKind::Fix {
                     // Hunks are looked up where the agent reads the code.
-                    let job = crate::fix::propose::Job::new(
-                        &app.review,
-                        unit,
-                        file,
-                        session.cwd.clone(),
-                        app.cfg.second_opinion,
-                    );
+                    let job =
+                        crate::fix::propose::Job::new(&app.review, unit, file, session.cwd.clone());
                     forward(tx, AppEvent::Dive, |dtx| {
-                        crate::fix::propose::run_kind(adapter, session, job, dtx, kind)
+                        crate::fix::propose::run(adapter, session, job, dtx)
                     });
                     return false;
                 }
@@ -462,7 +311,7 @@ impl Runtime {
             Effect::Copy { text, what } => {
                 let via = crate::clipboard::copy(&text);
                 app.status = if app.waiting.is_some() {
-                    // Copied to be fixed elsewhere: short, so the line
+                    // Not sent, so copied to be fixed elsewhere. Short: the line
                     // that teer waits, and how to stop, stays in view.
                     let copied = match via {
                         crate::clipboard::Via::Program(_) => "Copied to the clipboard.",
@@ -519,10 +368,18 @@ impl Runtime {
             | Effect::EditComment { .. }
             | Effect::Commit { .. }
             | Effect::OpenAgent { .. }
-            | Effect::Settings
-            | Effect::OpenApp => {}
+            | Effect::Settings => {}
         }
         false
+    }
+}
+
+/// Save the review: its file, or with a teer server (which owns that file)
+/// the screen's own copy beside it ([`super::own`]).
+pub fn save(app: &App) -> anyhow::Result<()> {
+    match app.link {
+        Some(_) => super::own::save(&app.review),
+        None => store::save(&app.review).map(|_| ()),
     }
 }
 
@@ -577,11 +434,8 @@ fn agent_failed(
 fn agent_settings(c: &Config) -> impl PartialEq + use<> {
     (
         c.provider,
-        c.api.clone(),
         c.prepare_model.clone(),
         c.prepare_effort.clone(),
-        c.second_model.clone(),
-        c.second_effort.clone(),
     )
 }
 
@@ -595,11 +449,8 @@ pub fn settings_saved(app: &mut App, saved: Config) -> String {
     if agent_settings(&cfg) != agent_settings(&app.cfg) {
         let old = &app.cfg;
         cfg.provider = old.provider;
-        cfg.api = old.api.clone();
         cfg.prepare_model = old.prepare_model.clone();
         cfg.prepare_effort = old.prepare_effort.clone();
-        cfg.second_model = old.second_model.clone();
-        cfg.second_effort = old.second_effort.clone();
         status.push_str(" The new agent and models take over when teer starts again.");
     }
     match cfg.keymap() {
@@ -632,7 +483,8 @@ mod tests {
             history: Default::default(),
             branch: None,
             cursor: None,
-            mode: None,
+            severity: None,
+            flow: Default::default(),
         };
         super::App::new(review, cfg, Default::default())
     }
@@ -660,12 +512,12 @@ mod tests {
         assert_eq!(app.keys.label(Action::DecideAccept), "y");
 
         saved.prepare_model = Some("sonnet".into());
-        saved.second_opinion = false;
+        saved.concurrency = 7;
         let status = super::settings_saved(&mut app, saved.clone());
         assert!(status.contains("when teer starts again"), "{status}");
         assert_eq!(app.cfg.prepare_model.as_deref(), Some("haiku"));
         // What doesn't make the agent applies now.
-        assert!(!app.cfg.second_opinion);
+        assert_eq!(app.cfg.concurrency, 7);
 
         // Keys that don't load leave the ones there are.
         saved.prepare_model = Some("haiku".into());

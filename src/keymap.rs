@@ -9,11 +9,9 @@
 //! modes of their own with fixed keys.
 //!
 //! The default table follows four rules, checked by [`Keymap::check_rules`]:
-//! a key has one action on every screen; lowercase decides on the unit and
-//! uppercase on the whole file (in the queue a row is a file, so both
-//! decide on it; other uppercase keys follow Neovim); `g`
-//! sequences move, `<space>` sequences open something and `:` commands
-//! finish or restart; `i` only ever starts typing.
+//! a key has one action on every screen; an uppercase key does what
+//! Neovim's does; `g` sequences move, `<space>` sequences open something
+//! and `:` commands finish or restart; `i` only ever starts typing.
 //!
 //! `config.toml` rebinds by action id, in Neovim's key notation:
 //!
@@ -45,11 +43,11 @@ pub enum Action {
     MovePrevHunk,
     MoveNextFile,
     MovePrevFile,
-    /// The unit view: the next (previous) unit of the file on show.
+    /// The next (previous) unit, on into the neighbouring file.
     MoveNextUnit,
     MovePrevUnit,
-    /// The unit view's tiles: the next (previous) one gets the focus, the
-    /// unit's own text among them.
+    /// With the ask tile open, the focus goes from the code to the tile
+    /// and back.
     MoveNextTile,
     MovePrevTile,
     ScrollHalfDown,
@@ -60,59 +58,49 @@ pub enum Action {
     DecideAccept,
     DecideFlag,
     NoteEdit,
-    DecideAcceptFile,
-    DecideFlagFile,
     VisualStart,
     HistoryUndo,
-    HistoryRedo,
-    HistoryRepeat,
     ViewOpen,
     ViewBack,
     AskOpen,
-    GotoDefinition,
-    GotoCallers,
     GotoEditor,
     ToggleAutoAccepted,
-    /// The unit view's tile in focus fills it, or no longer does.
+    /// The severity listed: the next setting, or the one a count names
+    /// (`1` high, `2` medium and up, `3` all; see [`crate::severity`]).
+    ToggleSeverity,
+    /// The queue lists only the flagged units, or every unit again.
+    ToggleFlagged,
+    ToggleProposed,
+    /// What has the focus in the pane (the code or the ask tile) fills the
+    /// screen, or no longer does.
     ToggleZoom,
-    /// The attack-surface card over the queue, shown or hidden.
-    ToggleSurface,
-    ToolTests,
-    /// The Security tile: how the change can be abused.
-    ToolSecurity,
-    /// The unit's security findings, each attacker's case run old against
-    /// new in the sandbox.
-    ToolProve,
-    /// The agent proposes a change to the unit, shown as hunks in its text.
+    /// The agent proposes a change to the unit, shown as hunks under its code.
     ToolFix,
-    /// Put the proposed hunk at the top of the unit's text into the code
-    /// (`p`, as Neovim puts).
+    /// Put the unit's first open proposed hunk into the code (`p`, as
+    /// Neovim puts).
     FixApply,
     /// Put every proposed hunk of the unit into the code (`P`).
     FixApplyAll,
-    /// Leave the insert under the cursor out (improve mode, `x`); on one
-    /// left out, take it back.
-    InsertLeave,
-    /// Send the result of the tile in focus to an agent session running
-    /// in this repository.
+    /// Send the ask tile's result to an agent session running in this
+    /// repository.
     SendSession,
-    ToolHistory,
-    ToolNotes,
-    /// The flagged units one after another, each with its note and diff.
-    ToolFlagged,
+    /// What is flagged goes to your agent to fix; teer then waits and
+    /// checks the change again (a fix round, see [`crate::flow`]).
+    SendFlagged,
     ToolSettings,
-    /// The mode picker: what the review is for (see [`crate::mode`]).
-    ToolMode,
     FinishOpen,
-    FinishYank,
-    /// The review in Teer.app: the terminal lets go of it first.
-    FinishApp,
     ReviewRerun,
     ReviewReset,
     ViewClose,
     HelpOpen,
-    /// Delete the selected note (notes panel only).
+    /// Delete the note on the unit, after asking.
     NoteDelete,
+    /// Mark the finding in the code as useful; again takes the mark off.
+    /// The first finding from the top of the pane, or the one a count
+    /// names (`2+`: the unit's second box).
+    MarkUseful,
+    /// Mark the finding in the code as not useful; again takes the mark off.
+    MarkNotUseful,
 }
 
 /// The default table: each action, its id and its default keys in Neovim
@@ -153,17 +141,12 @@ const TABLE: &[(Action, &str, &[&str], &str)] = &[
         &["[f"],
         "previous file",
     ),
-    (
-        Action::MoveNextUnit,
-        "move.next_unit",
-        &["]]"],
-        "next unit of the file",
-    ),
+    (Action::MoveNextUnit, "move.next_unit", &["]]"], "next unit"),
     (
         Action::MovePrevUnit,
         "move.prev_unit",
         &["[["],
-        "previous unit of the file",
+        "previous unit",
     ),
     (
         Action::MoveNextTile,
@@ -215,47 +198,21 @@ const TABLE: &[(Action, &str, &[&str], &str)] = &[
     ),
     (Action::DecideFlag, "decide.flag", &["f"], "flag the unit"),
     (Action::NoteEdit, "note.edit", &["i"], "edit the note"),
-    (
-        Action::DecideAcceptFile,
-        "decide.accept_file",
-        &["A"],
-        "accept the file's pending units",
-    ),
-    (
-        Action::DecideFlagFile,
-        "decide.flag_file",
-        &["F"],
-        "flag the file's pending units",
-    ),
-    (Action::VisualStart, "visual.start", &["V"], "select lines"),
+    (Action::VisualStart, "visual.start", &["V"], "select files"),
     (
         Action::HistoryUndo,
         "history.undo",
         &["u"],
         "undo the last decision",
     ),
-    (Action::HistoryRedo, "history.redo", &["<c-r>"], "redo"),
     (
-        Action::HistoryRepeat,
-        "history.repeat",
-        &["."],
-        "repeat the last decision",
+        Action::ViewOpen,
+        "view.open",
+        &["l", "<cr>"],
+        "into the code",
     ),
-    (Action::ViewOpen, "view.open", &["l", "<cr>"], "open"),
     (Action::ViewBack, "view.back", &["h", "<esc>"], "back"),
     (Action::AskOpen, "ask.open", &["K"], "ask about the unit"),
-    (
-        Action::GotoDefinition,
-        "goto.definition",
-        &["gd"],
-        "what this unit calls",
-    ),
-    (
-        Action::GotoCallers,
-        "goto.callers",
-        &["gr"],
-        "what calls this unit",
-    ),
     (
         Action::GotoEditor,
         "goto.editor",
@@ -269,34 +226,28 @@ const TABLE: &[(Action, &str, &[&str], &str)] = &[
         "show units accepted for you",
     ),
     (
+        Action::ToggleSeverity,
+        "toggle.severity",
+        &["zp"],
+        "severity listed: all, medium+, high",
+    ),
+    (
+        Action::ToggleFlagged,
+        "toggle.flagged",
+        &["zf"],
+        "list only the flagged units",
+    ),
+    (
+        Action::ToggleProposed,
+        "toggle.proposed",
+        &["zc"],
+        "list only the units with a proposed change",
+    ),
+    (
         Action::ToggleZoom,
         "toggle.zoom",
         &["zz"],
-        "zoom the tile in focus",
-    ),
-    (
-        Action::ToggleSurface,
-        "toggle.security",
-        &["zs"],
-        "show the attack surface",
-    ),
-    (
-        Action::ToolTests,
-        "tool.tests",
-        &["<space>t"],
-        "tests that cover this unit",
-    ),
-    (
-        Action::ToolSecurity,
-        "tool.security",
-        &["<space>x"],
-        "security: how the change can be abused",
-    ),
-    (
-        Action::ToolProve,
-        "tool.prove",
-        &["<space>p"],
-        "prove the security findings, old against new",
+        "zoom what has the focus",
     ),
     (
         Action::ToolFix,
@@ -317,29 +268,10 @@ const TABLE: &[(Action, &str, &[&str], &str)] = &[
         "put every proposed hunk into the code",
     ),
     (
-        Action::InsertLeave,
-        "insert.leave",
-        &["x"],
-        "leave the insert out",
-    ),
-    (
         Action::SendSession,
         "send.session",
         &["s"],
         "send the tile's result to an agent session",
-    ),
-    (
-        Action::ToolHistory,
-        "tool.history",
-        &["<space>c"],
-        "commits and PR description",
-    ),
-    (Action::ToolNotes, "tool.notes", &["<space>n"], "every note"),
-    (
-        Action::ToolFlagged,
-        "tool.flagged",
-        &["<space>f"],
-        "flagged units, one after another",
     ),
     (
         Action::ToolSettings,
@@ -348,19 +280,12 @@ const TABLE: &[(Action, &str, &[&str], &str)] = &[
         "settings",
     ),
     (
-        Action::ToolMode,
-        "tool.mode",
-        &["<space>m"],
-        "mode: review or security",
-    ),
-    (
-        Action::FinishApp,
-        "finish.app",
-        &[":app"],
-        "open the review in Teer.app",
+        Action::SendFlagged,
+        "send.flagged",
+        &["<space>M"],
+        "send what is flagged to your agent to fix",
     ),
     (Action::FinishOpen, "finish.open", &[":w"], "finish"),
-    (Action::FinishYank, "finish.yank", &["y"], "copy the notes"),
     (
         Action::ReviewRerun,
         "review.rerun",
@@ -377,10 +302,22 @@ const TABLE: &[(Action, &str, &[&str], &str)] = &[
         Action::ViewClose,
         "view.close",
         &["q", ":q"],
-        "close; in the list, quit",
+        "back to the files; there, quit",
     ),
     (Action::HelpOpen, "help.open", &["?"], "keys"),
     (Action::NoteDelete, "note.delete", &["d"], "delete the note"),
+    (
+        Action::MarkUseful,
+        "mark.useful",
+        &["+"],
+        "mark the finding useful",
+    ),
+    (
+        Action::MarkNotUseful,
+        "mark.not_useful",
+        &["-"],
+        "mark the finding not useful",
+    ),
 ];
 
 impl Action {
@@ -407,17 +344,6 @@ impl Action {
     /// What the action does, for the help and the prefix hint.
     pub fn describe(self) -> &'static str {
         self.row().3
-    }
-
-    /// Decisions `.` repeats.
-    pub fn is_decision(self) -> bool {
-        matches!(
-            self,
-            Action::DecideAccept
-                | Action::DecideFlag
-                | Action::DecideAcceptFile
-                | Action::DecideFlagFile
-        )
     }
 
     /// Takes you somewhere: what `g` sequences may do.
@@ -630,7 +556,7 @@ impl Key {
     }
 }
 
-/// Parse keys in Neovim notation: `gg`, `]c`, `<space>t`, `<c-r>`, `<cr>`,
+/// Parse keys in Neovim notation: `gg`, `]c`, `<space>e`, `<c-d>`, `<cr>`,
 /// `<s-tab>`, `<lt>` for `<`.
 pub fn parse_keys(s: &str) -> Result<Vec<Key>> {
     let mut keys = Vec::new();
@@ -657,7 +583,7 @@ pub fn parse_keys(s: &str) -> Result<Vec<Key>> {
 }
 
 /// The keys a label on screen names ([`Key::label`], [`Trigger::label`]):
-/// `gg`, `␣t`, `^d`, `⏎`. `None` for what isn't a key.
+/// `gg`, `␣x`, `^d`, `⏎`. `None` for what isn't a key.
 pub fn parse_label(label: &str) -> Option<Vec<Key>> {
     const NAMED: &[(&str, KeyCode)] = &[
         ("⏎", KeyCode::Enter),
@@ -753,7 +679,7 @@ impl Trigger {
         }
     }
 
-    /// How the trigger is shown on screen: `gg`, `␣t`, `^d`, `:w`.
+    /// How the trigger is shown on screen: `gg`, `␣x`, `^d`, `:w`.
     pub fn label(&self) -> String {
         match self {
             Trigger::Keys(keys) => keys.iter().map(|k| k.label()).collect(),
@@ -831,7 +757,6 @@ pub enum Sheet {
     Cancel,
     /// Edit the message (rule 4: `i`).
     Edit,
-    Yank,
     /// Cycle the review verdict.
     Verdict,
     /// Post the notes as inline comments, or not.
@@ -1145,7 +1070,6 @@ impl Keymap {
             KeyCode::Enter => Sheet::Confirm,
             KeyCode::Esc => Sheet::Cancel,
             KeyCode::Char('i') => Sheet::Edit,
-            KeyCode::Char('y') => Sheet::Yank,
             KeyCode::Char('v') => Sheet::Verdict,
             KeyCode::Char('t') => Sheet::Inline,
             KeyCode::Char('j') | KeyCode::Down => Sheet::Down,
@@ -1164,28 +1088,6 @@ impl Keymap {
         let mut broken = Vec::new();
         if let Err(e) = validate(&self.bindings) {
             broken.push(format!("rule 1: {e}"));
-        }
-        let key_of = |a: Action| -> Vec<&Trigger> { self.triggers(a).collect() };
-        for (lower, upper) in [
-            (Action::DecideAccept, Action::DecideAcceptFile),
-            (Action::DecideFlag, Action::DecideFlagFile),
-        ] {
-            for (l, u) in key_of(lower).iter().zip(key_of(upper)) {
-                let (Trigger::Keys(l), Trigger::Keys(u)) = (l, u) else {
-                    continue;
-                };
-                let upper_of = |k: &Key| match k.code {
-                    KeyCode::Char(c) => Key::plain(KeyCode::Char(c.to_ascii_uppercase())),
-                    _ => *k,
-                };
-                if l.iter().map(upper_of).collect::<Vec<_>>() != *u {
-                    broken.push(format!(
-                        "rule 2: {} and {} are not lower and upper case",
-                        lower.id(),
-                        upper.id()
-                    ));
-                }
-            }
         }
         // `P` puts, as Neovim's does: every proposed hunk.
         const NEOVIM_UPPER: &[char] = &['G', 'N', 'K', 'V', 'P'];
@@ -1208,7 +1110,6 @@ impl Keymap {
             ] = keys.as_slice()
                 && mods.is_empty()
                 && c.is_ascii_uppercase()
-                && !action.is_decision()
                 && !NEOVIM_UPPER.contains(c)
             {
                 broken.push(format!("rule 2: '{c}' runs {}", action.id()));
@@ -1221,7 +1122,13 @@ impl Keymap {
                     action.id()
                 ));
             }
-            if keys.len() > 1 && first == Key::plain(KeyCode::Char(' ')) && !action.opens() {
+            // `<space>M` sends what is flagged: no single key, so a slip
+            // of the finger sends nothing.
+            if keys.len() > 1
+                && first == Key::plain(KeyCode::Char(' '))
+                && !action.opens()
+                && *action != Action::SendFlagged
+            {
                 broken.push(format!(
                     "rule 3: {} runs {}, which doesn't open anything",
                     trigger.notation(),
@@ -1440,15 +1347,26 @@ mod tests {
     #[test]
     fn the_rules_catch_a_bad_rebinding() {
         let over = HashMap::from([
-            ("finish.yank".to_string(), KeySpec::One("gy".into())),
+            ("finish.open".to_string(), KeySpec::One("gy".into())),
             ("view.back".to_string(), KeySpec::One("i".into())),
-            ("tool.notes".to_string(), KeySpec::One("Z".into())),
+            ("tool.settings".to_string(), KeySpec::One("Z".into())),
+            (
+                "toggle.flagged".to_string(),
+                KeySpec::One("<space>f".into()),
+            ),
         ]);
         let (km, _) = Keymap::new(&over, 1000).unwrap();
         let broken = km.check_rules().join("\n");
-        assert!(broken.contains("rule 3: gy runs finish.yank"), "{broken}");
+        assert!(broken.contains("rule 3: gy runs finish.open"), "{broken}");
         assert!(broken.contains("rule 4: i runs view.back"), "{broken}");
-        assert!(broken.contains("rule 2: 'Z' runs tool.notes"), "{broken}");
+        assert!(
+            broken.contains("rule 2: 'Z' runs tool.settings"),
+            "{broken}"
+        );
+        assert!(
+            broken.contains("rule 3: <space>f runs toggle.flagged"),
+            "{broken}"
+        );
     }
 
     #[test]
@@ -1456,7 +1374,7 @@ mod tests {
         for s in [
             "gg",
             "]c",
-            "<space>t",
+            "<space>e",
             "<c-r>",
             "<cr>",
             "<esc>",
@@ -1497,11 +1415,11 @@ mod tests {
         assert_eq!(km.pending().as_deref(), Some("g"));
         let hint = km.hint();
         assert!(hint.contains(&("g".to_string(), Action::MoveFirst)));
-        assert!(hint.contains(&("d".to_string(), Action::GotoDefinition)));
+        assert!(hint.contains(&("f".to_string(), Action::GotoEditor)));
         assert!(hint.iter().all(|(_, a)| a.moves()));
         assert_eq!(
-            feed_all(&mut km, "d", now),
-            vec![ran(Action::GotoDefinition, None)]
+            feed_all(&mut km, "f", now),
+            vec![ran(Action::GotoEditor, None)]
         );
         assert_eq!(km.pending(), None);
         assert!(km.hint().is_empty());
@@ -1516,9 +1434,9 @@ mod tests {
         assert!(km.pending().is_some());
         assert!(km.tick(now + Duration::from_millis(1100)));
         assert_eq!(km.pending(), None);
-        // `t` alone, after the timeout, is not `<space>t`.
+        // `e` alone, after the timeout, is not `<space>e`.
         let late = now + Duration::from_millis(1200);
-        assert_eq!(feed_all(&mut km, "t", late), vec![Outcome::None]);
+        assert_eq!(feed_all(&mut km, "e", late), vec![Outcome::None]);
     }
 
     #[test]
@@ -1685,7 +1603,7 @@ mod tests {
     fn labels_show_sequences_and_commands() {
         let km = Keymap::default();
         assert_eq!(km.label(Action::MoveFirst), "gg");
-        assert_eq!(km.label(Action::ToolTests), "␣t");
+        assert_eq!(km.label(Action::ToolFix), "␣e");
         assert_eq!(km.label(Action::ScrollHalfDown), "^d");
         assert_eq!(km.label(Action::FinishOpen), ":w");
         assert_eq!(km.labels(Action::ViewOpen), "l/⏎");

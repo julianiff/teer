@@ -13,7 +13,7 @@ use common::v2::Driver;
 use teer::config::Config;
 use teer::keymap::{Action, KeySpec, Keymap};
 use teer::review::{BuildOptions, build_review};
-use teer::session::app::{Overlay, Screen};
+use teer::session::app::Overlay;
 
 // ---- Names the tests match -------------------------------------------------------------
 
@@ -22,9 +22,9 @@ const HELP_GROUPS: [&str; 5] = ["Move", "Decide", "Look closer", "More", "Finish
 
 /// The row of the help that describes accepting: "accept the unit", or
 /// "accept / flag the unit" when the help pairs it with flagging; in the
-/// queue, where a row is a file, "accept / flag the file's pending units".
+/// queue, where a row is a file, "accept / flag the unit".
 fn is_accept_row(what: &str) -> bool {
-    what.starts_with("accept") && (what.contains("the unit") || what.contains("the file's"))
+    what.starts_with("accept") && what.contains("the unit")
 }
 
 /// What `teer --help` may show besides the v2 surface: clap's own help.
@@ -122,7 +122,7 @@ fn v1_forms_removed() {
         let out = sb.run(&r.path(), form);
         assert!(!out.status.success(), "{form:?}: {}", stdout(&out));
         assert!(
-            stderr(&out).contains("Usage: teer pr"),
+            stderr(&out).contains("Usage: teer"),
             "{form:?}: {}",
             stderr(&out)
         );
@@ -136,11 +136,11 @@ fn help_is_generated_from_keymap() {
     let over = HashMap::from([("decide.accept".to_string(), KeySpec::One("e".into()))]);
     let (keys, _) = Keymap::new(&over, 1000).unwrap();
     let mut d = Driver::with(common::v2::review(common::v2::units(6)), keys);
-    for screen in [Screen::Queue, Screen::Unit] {
-        if screen == Screen::Unit {
+    for screen in ["files", "code"] {
+        if screen == "code" {
             d.keys("l");
         }
-        assert_eq!(d.screen(), screen);
+        assert_eq!(d.in_pane(), screen == "code");
         d.keys("?");
         assert!(matches!(d.overlay(), Overlay::Help), "{screen:?}");
         let help = d.render(160, 60);
@@ -191,7 +191,7 @@ fn help_lists_v2_surface() {
             }
             out
         };
-        // The forms: `teer`, `teer <url>` (the argument), `teer pr`, `teer notes`.
+        // The forms: `teer`, `teer <url>` (the argument), `teer <command>`.
         let usage = help.lines().find(|l| l.starts_with("Usage:")).unwrap();
         assert!(usage.starts_with("Usage: teer"), "{usage}");
         let commands: Vec<String> = section("Commands:")
@@ -199,11 +199,19 @@ fn help_lists_v2_surface() {
             .filter_map(|l| l.split_whitespace().next().map(String::from))
             .filter(|c| !CLAP_OWN_COMMANDS.contains(&c.as_str()))
             .collect();
-        assert_eq!(
-            commands,
-            ["review", "security", "improve", "pr", "notes", "app"],
-            "{flag}:\n{help}"
-        );
+        // The review's own command, then the server's: the inbox, the
+        // server, what an editor and an agent run.
+        let shown = [
+            "notes",
+            "ls",
+            "status",
+            "kill-server",
+            "server",
+            "lsp",
+            "mcp",
+            "useful",
+        ];
+        assert_eq!(commands, shown, "{flag}:\n{help}");
         let args = section("Arguments:");
         assert_eq!(
             args.iter()

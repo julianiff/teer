@@ -1,24 +1,20 @@
 //! The review on the terminal. [`App`] is the review's state
 //! ([`session::App`], which it derefs to) and what only the terminal keeps:
-//! the colours, where each clickable thing was
-//! drawn, the screen as drawn and the text marked with the mouse. Terminal
-//! keys and mouse events come in here.
+//! the colours and where each clickable thing was
+//! drawn. Terminal keys and mouse events come in here.
 
 use std::cell::{Cell, RefCell};
 use std::ops::{Deref, DerefMut};
-use std::time::Instant;
 
 use crossterm::event::{Event, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
-use super::select;
 use super::theme::Theme;
 use crate::config::Config;
 use crate::keymap::{Action, Key, Keymap};
 use crate::review::model::Review;
 use crate::session::app::SCROLL_STEP;
-use crate::session::unit::Panel;
-use crate::session::{self, AppEvent, Effect, Overlay, Screen};
+use crate::session::{self, AppEvent, Effect, Overlay};
 
 /// Clickable regions registered while drawing.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -30,28 +26,17 @@ pub enum Target {
     /// A row of the queue's tree, by its index: a click puts the cursor
     /// on it, and folds or opens a directory.
     Row(usize),
-    /// An insert's row on improve mode's list, by its place there: a
-    /// click puts the cursor on it.
-    Insert(usize),
-    /// The detail area (the queue's preview, the unit view's text): the
-    /// wheel scrolls it, a click does nothing.
+    /// The pane's code: the wheel scrolls it, a click moves the focus
+    /// there.
     Detail,
-    /// A tile beside the unit view's text: the wheel scrolls it, a click
-    /// gives it the focus (on the ask tile, typing).
-    Panel(Panel),
+    /// The ask tile beside the code: the wheel scrolls it, a click gives
+    /// it the focus, typing.
+    Ask,
     /// A link in the ask panel, by index into
     /// [`session::App::ask_links`].
     AskLink(usize),
     /// A key named on screen (`esc close`): a click presses it.
     Key(KeyEvent),
-    /// A note in the notes view, by its place there: a click selects it.
-    Note(usize),
-    /// A unit's box in the flagged list, by its place there: a click gives
-    /// it the focus.
-    Flagged(usize),
-    /// The question on the unit view's Tests tile: a click has the agent
-    /// read the tests teer found.
-    ReadTests,
     /// A question the ask tile offers, by its place in
     /// [`session::App::suggestions`]: a click asks it.
     Suggest(usize),
@@ -64,18 +49,10 @@ pub struct App {
 
     // Written while drawing.
     pub targets: RefCell<Vec<(Rect, Target)>>,
-    /// Where a mouse selection may run (see [`super::select`]).
-    pub text_areas: RefCell<Vec<select::Area>>,
-    /// The screen as last drawn, to copy from.
-    pub shown: RefCell<ratatui::buffer::Buffer>,
-    /// Text marked with the mouse, being selected or just copied.
-    pub selection: Option<select::Selection>,
-    /// When and where the last click was, to tell a double click.
-    pub last_click: Option<(Instant, u16, u16)>,
     /// The queue's first row shown, as last drawn.
     pub slim_scroll: Cell<usize>,
-    /// The selected unit the queue's pane was last drawn for, by id: a
-    /// jump to another one scrolls the pane to it.
+    /// The selected unit the pane was last drawn for, by id: a jump to
+    /// another one scrolls the pane to it.
     pub pane_unit: RefCell<String>,
     /// Syntax colours of the files drawn so far (see [`crate::syntax`]).
     pub syntax: crate::syntax::Cache,
@@ -108,10 +85,6 @@ impl App {
             theme: Theme::new(core.cfg.theme),
             core,
             targets: RefCell::new(Vec::new()),
-            text_areas: RefCell::new(Vec::new()),
-            shown: RefCell::default(),
-            selection: None,
-            last_click: None,
             slim_scroll: Cell::new(0),
             pane_unit: RefCell::default(),
             syntax: Default::default(),
@@ -126,10 +99,8 @@ impl App {
         }
     }
 
-    /// A key typed: the text marked with the mouse is let go, and the
-    /// review takes the key ([`session::App::on_key`]).
+    /// A key typed: the review takes it ([`session::App::on_key`]).
     pub fn on_key(&mut self, k: KeyEvent) -> Vec<Effect> {
-        self.selection = None;
         self.core.on_key(Key::from_event(&k))
     }
 
@@ -151,57 +122,6 @@ impl App {
             .map(|(_, t)| *t)
     }
 
-    /// The text area under (`col`, `row`) as last drawn.
-    fn text_area_at(&self, col: u16, row: u16) -> select::Area {
-        select::area_at(
-            &self.text_areas.borrow(),
-            self.shown.borrow().area,
-            col,
-            row,
-        )
-    }
-
-    /// A second click on the same cell soon after the first.
-    fn double_click(&mut self, col: u16, row: u16) -> bool {
-        let now = std::time::Instant::now();
-        let double = self.last_click.is_some_and(|(at, c, r)| {
-            (c, r) == (col, row) && now.duration_since(at) <= select::DOUBLE_CLICK
-        });
-        self.last_click = (!double).then_some((now, col, row));
-        double
-    }
-
-    /// Copy what the selection marks; it stays marked.
-    fn copy_selection(&mut self, mut s: select::Selection) -> Vec<Effect> {
-        let text = select::text(&self.shown.borrow(), &s);
-        if text.trim().is_empty() {
-            self.selection = None;
-            return Vec::new();
-        }
-        s.copied = true;
-        self.selection = Some(s);
-        vec![Effect::Copy {
-            what: select::name(&text),
-            text,
-        }]
-    }
-
-    /// Copy the word under (`col`, `row`), marked like a selection.
-    fn copy_word(&mut self, col: u16, row: u16) -> Vec<Effect> {
-        let area = self.text_area_at(col, row);
-        let Some((word, x0, x1)) = select::word_at(&self.shown.borrow(), area, col, row) else {
-            return Vec::new();
-        };
-        let mut s = select::Selection::start(area, x0, row);
-        s.extend(x1, row);
-        s.copied = true;
-        self.selection = Some(s);
-        vec![Effect::Copy {
-            what: select::name(&word),
-            text: word,
-        }]
-    }
-
     pub fn on_mouse(&mut self, m: MouseEvent) -> Vec<Effect> {
         let effects = self.mouse(m);
         self.save_cursor(effects)
@@ -209,109 +129,61 @@ impl App {
 
     /// [`App::on_mouse`], before the cursor is saved.
     fn mouse(&mut self, m: MouseEvent) -> Vec<Effect> {
-        // The button going down starts a selection, a drag extends it, and
-        // the release copies it; a release where it went down is a click.
         match m.kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                let area = self.text_area_at(m.column, m.row);
-                self.selection = Some(select::Selection::start(area, m.column, m.row));
-            }
-            MouseEventKind::Drag(MouseButton::Left) => {
-                if let Some(s) = self.selection.as_mut() {
-                    s.extend(m.column, m.row);
-                }
-            }
-            // The text moves away under it.
-            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => self.selection = None,
-            _ => {}
-        }
-        if m.kind == MouseEventKind::Up(MouseButton::Left) {
-            match self.selection.take() {
-                Some(s) if s.moved() && !s.copied => return self.copy_selection(s),
-                _ => {}
-            }
-            // A double click copies the word, except on what a click does something with.
-            let button = matches!(
-                self.hit(m.column, m.row),
-                Some(
-                    Target::Action(_)
-                        | Target::Key(_)
-                        | Target::AskLink(_)
-                        | Target::Note(_)
-                        | Target::ReadTests
-                        | Target::Suggest(_)
-                )
-            );
-            if self.double_click(m.column, m.row) && !button {
-                return self.copy_word(m.column, m.row);
-            }
-        }
-        match m.kind {
-            // Over the detail area the wheel scrolls it; elsewhere it moves
-            // the selection.
+            // Over the code and over the ask tile the wheel scrolls them;
+            // elsewhere it moves the selection.
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
                 let down = m.kind == MouseEventKind::ScrollDown;
                 let by = if down { SCROLL_STEP } else { -SCROLL_STEP };
-                let hit = self.hit(m.column, m.row);
-                if self.screen == Screen::Unit {
+                match self.hit(m.column, m.row) {
                     // A link is in the ask tile.
-                    let over = match hit {
-                        Some(Target::Panel(p)) => Some(p),
-                        Some(Target::AskLink(_) | Target::Suggest(_)) => Some(Panel::Ask),
-                        _ => None,
-                    };
-                    return self.unit_wheel(over, by);
+                    Some(Target::Ask | Target::AskLink(_) | Target::Suggest(_)) => {
+                        self.chat_scroll(by)
+                    }
+                    Some(Target::Detail) => self.scroll_text(by),
+                    hit => {
+                        // Over the tree, its cursor moves.
+                        if matches!(hit, Some(Target::Row(_))) {
+                            self.leave_pane();
+                        }
+                        let a = if down {
+                            Action::MoveDown
+                        } else {
+                            Action::MoveUp
+                        };
+                        self.run_action(a, None)
+                    }
                 }
-                if self.screen == Screen::Flagged {
-                    return self.flagged_scroll(by);
-                }
-                if hit == Some(Target::Detail) {
-                    return self.scroll_detail(by);
-                }
-                let a = if down {
-                    Action::MoveDown
-                } else {
-                    Action::MoveUp
-                };
-                self.run_action(a, None)
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 if self.overlay != Overlay::None {
-                    match (self.hit(m.column, m.row), &self.overlay) {
-                        (Some(Target::Key(k)), _) => return self.on_key(k),
-                        (Some(Target::Note(i)), Overlay::Notes { .. }) => {
-                            self.overlay = Overlay::Notes { sel: i };
-                        }
-                        _ => {}
-                    }
-                    return Vec::new();
+                    return match self.hit(m.column, m.row) {
+                        Some(Target::Key(k)) => self.on_key(k),
+                        _ => Vec::new(),
+                    };
                 }
                 match self.hit(m.column, m.row) {
                     Some(Target::Key(k)) => self.on_key(k),
-                    Some(Target::Note(_)) => Vec::new(),
                     Some(Target::Action(a)) => self.run_action(a, None),
                     Some(Target::Unit(pos)) => self.move_sel(pos),
                     Some(Target::Row(i)) => match self.rows().get(i).map(|r| r.id()) {
-                        Some(id) => self.click_row(&id),
+                        Some(id) => {
+                            self.leave_pane();
+                            self.click_row(&id)
+                        }
                         None => Vec::new(),
                     },
-                    Some(Target::Insert(pos)) => self.select_insert(pos),
                     Some(Target::AskLink(i)) => self.follow_ask_link(i),
-                    Some(Target::Flagged(i)) => {
-                        self.flagged_click(i);
-                        Vec::new()
-                    }
-                    Some(Target::ReadTests) => self.read_tests(),
                     Some(Target::Suggest(i)) => self.take_suggestion(i),
-                    Some(Target::Panel(p)) => {
-                        self.unit_click_tile(Some(p));
+                    Some(Target::Ask) => {
+                        self.click_pane(true);
                         Vec::new()
                     }
-                    Some(Target::Detail) if self.screen == Screen::Unit => {
-                        self.unit_click_tile(None);
+                    Some(Target::Detail) => {
+                        self.click_pane(false);
                         Vec::new()
                     }
-                    Some(Target::Detail) | None => Vec::new(),
+                    None => Vec::new(),
                 }
             }
             _ => Vec::new(),
@@ -351,7 +223,7 @@ mod tests {
         let mut a = app(5);
         click(&mut a, 2, KeyModifiers::NONE);
         assert_eq!(a.sel, 2);
-        assert_eq!(a.screen, Screen::Queue);
+        assert!(!a.in_pane());
         // Modifiers change nothing: there is no multi-select.
         click(&mut a, 4, KeyModifiers::CONTROL);
         assert_eq!(a.sel, 4);

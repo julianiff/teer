@@ -1,4 +1,4 @@
-//! `teer pr`: fetching a pull request from a (local, fake) remote, reviewing
+//! `teer <number>`: fetching a pull request from a (local, fake) remote, reviewing
 //! it in the worktree teer keeps per repository (or a throwaway one while that
 //! is busy), and keeping its decisions apart from the repository's own. No network and no real GitHub: the "GitHub" is a local
 //! bare repository reached through `url.<path>.insteadOf`.
@@ -982,10 +982,9 @@ fn cli_json_has_the_commits_and_the_title_gh_gives() {
 #[test]
 fn cli_errors_and_help() {
     let fx = Fx::new(true);
-    // `teer pr` alone opens the picker (tests/it/v2_start.rs).
     let out = Command::new(teer_bin()).arg("--help").output().unwrap();
     let help = String::from_utf8_lossy(&out.stdout);
-    assert!(help.contains("pr "), "{help}");
+    assert!(help.contains("teer <url>"), "{help}");
 
     let out = Command::new(teer_bin())
         .args(["pr", "--upload-pack=x"])
@@ -1097,7 +1096,7 @@ fn fake_claude_dir() -> tempfile::TempDir {
     d
 }
 
-/// Starts `teer pr --json` with a "claude" that never answers, waits until it
+/// Starts `teer <number> --json` with a "claude" that never answers, waits until it
 /// sits in the agent phase (claude was started, so the signal handlers are
 /// in place) with `worktrees` worktrees listed, sends `sig` and returns its
 /// exit code.
@@ -1208,4 +1207,51 @@ fn a_stalled_fetch_times_out_and_leaves_nothing_behind() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("timed out after 2s"), "{err}");
     assert_eq!(fx.worktrees(), 1);
+}
+
+fn repo_with(remotes: &[(&str, &str)]) -> FixtureRepo {
+    isolate_env();
+    let repo = FixtureRepo::new();
+    repo.write("a.py", "x = 1\n").commit("init");
+    for (name, url) in remotes {
+        repo.git(&["remote", "add", name, url]);
+    }
+    repo
+}
+
+#[test]
+fn the_remote_gh_chose_wins_then_upstream_then_origin() {
+    let repo = repo_with(&[
+        ("origin", "git@github.com:me/shop.git"),
+        ("upstream", "https://github.com/Acme/Shop.git"),
+        ("mirror", "https://git.corp.example/team/shop"),
+    ]);
+    let t = pr::target_repo(&repo.path()).unwrap();
+    assert_eq!(
+        (t.remote.as_str(), t.owner.as_str(), t.repo.as_str()),
+        ("upstream", "Acme", "Shop")
+    );
+
+    repo.git(&["config", "remote.mirror.gh-resolved", "base"]);
+    let t = pr::target_repo(&repo.path()).unwrap();
+    assert_eq!(t.remote, "mirror");
+    assert_eq!(
+        (t.host.as_str(), t.owner.as_str(), t.repo.as_str()),
+        ("git.corp.example", "team", "shop")
+    );
+
+    let only_origin = repo_with(&[("origin", "git@github.com:me/shop.git")]);
+    let t = pr::target_repo(&only_origin.path()).unwrap();
+    assert_eq!((t.owner.as_str(), t.repo.as_str()), ("me", "shop"));
+}
+
+#[test]
+fn no_github_remote_is_explained() {
+    let none = repo_with(&[]);
+    let err = format!("{:#}", pr::target_repo(&none.path()).unwrap_err());
+    assert!(err.contains("has no remotes"), "{err}");
+
+    let local = repo_with(&[("origin", "/srv/git/shop.git")]);
+    let err = format!("{:#}", pr::target_repo(&local.path()).unwrap_err());
+    assert!(err.contains("origin  /srv/git/shop.git"), "{err}");
 }

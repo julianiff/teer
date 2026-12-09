@@ -1,15 +1,22 @@
 //! The pane beside the queue's tree (below it on a narrow terminal): the
 //! changes of the file under the cursor. Each of its listed units in line
-//! order, in one text that scrolls: a head line (the level's icon, the
-//! unit's name, and `✓` or `⚑` once it is decided), what the agent says it
+//! order, in one text that scrolls: a head line (the level's bar, the
+//! unit's name, and `accepted` or `flagged` once it is decided), what the agent says it
 //! does, then its code change with the agent's statements written into it
-//! (see [`super::diff`]), the reviewer's note and the answers to what the
+//! (see [`super::diff`]), the change the agent proposes for it with the
+//! keys that answer it, the reviewer's note and the answers to what the
 //! reviewer asked about it. A file that is one whole
 //! unit has no head line: the tree names it. On a directory the pane is
 //! empty.
 //!
-//! Also what other screens say about a unit (its head, its review, why it
-//! has its level), and the scrolling of a text cut to its rows.
+//! `l` moves the focus into the pane (see [`crate::session::pane`]): its
+//! edge is thick and in the accent, and nothing in its text is cut short
+//! (why each unit has its level, every line of the summary, of the code
+//! change and of a proposed hunk). On a narrow terminal it then takes the
+//! tree's room too, under the file's name. `K` opens the ask tile
+//! ([`super::tile`]) beside the code, or below it where that is narrow.
+//!
+//! Also the scrolling of a text cut to its rows.
 
 use std::ops::Range;
 use std::path::Path;
@@ -19,12 +26,11 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
-use unicode_width::UnicodeWidthStr;
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
 use super::app::{App, Target};
-use super::slim;
-use crate::review::model::{Decision, Prep, Risk, Unit, UnitKind, UnitStatus};
+use super::{slim, tile};
+use crate::review::model::{Decision, Prep, Unit, UnitKind, UnitStatus};
 use crate::util::{truncate, wrap};
 
 /// Width at which the pane sits beside the list.
@@ -38,10 +44,16 @@ const MAX_PANE_ROWS: u16 = 24;
 const MIN_SIDE_LIST: u16 = 24;
 /// Widest list beside the pane, in percent: the code change gets the rest.
 const SIDE_LIST_MOST: u32 = 45;
+/// From this width the ask tile sits beside the code, else below it.
+const TILE_BESIDE: u16 = 110;
 /// Most lines of what the agent says a unit does, over its code.
 const SUMMARY_LINES: usize = 2;
+/// Most lines of a proposed hunk the pane shows; the rest is counted.
+const HUNK_LINES: usize = 12;
+/// Narrowest room for a proposed hunk's rows.
+const MIN_HUNK_WIDTH: usize = 8;
 /// Cells a unit's text is indented by: under its name, past the bar and
-/// the icon.
+/// the level's bar.
 const UNDER_NAME: usize = 3;
 
 /// Which edge of the list the pane sits on.
@@ -116,74 +128,34 @@ pub fn layout_fit(area: Rect, list: ListSize) -> (Rect, Option<(Rect, Pane)>) {
     (list, Some((pane, Pane::Bottom)))
 }
 
-/// The queue and the pane for `app` in `area`.
+/// The queue and the pane for `app` in `area`. With the focus in the
+/// pane, the pane has all of a narrow `area`, and of any while it is
+/// zoomed: the list has no room then.
 pub fn layout_of(app: &App, area: Rect) -> (Rect, Option<(Rect, Pane)>) {
+    let alone = app.in_pane() && (app.pane.zoom || area.width < SIDE_WIDTH);
+    if alone && area.height >= 2 {
+        let none = Rect::new(area.x, area.y, area.width, 0);
+        return (none, Some((area, Pane::Bottom)));
+    }
     layout_fit(area, ListSize::of(app, area))
 }
 
-/// The first line, in `w` cells after one blank: the name, a spinner while
-/// it is described, and the path in what is left, cut at the front so the
-/// file name stays.
-pub fn unit_head(app: &App, u: &Unit, w: usize) -> Line<'static> {
-    let t = &app.theme;
-    let name = truncate(&names::row_name(u), w);
-    let mut tail = Vec::new();
-    if u.prep == Prep::Pending {
-        tail.push(Span::styled(format!(" {}", app.spinner()), t.muted()));
-    }
-    let tail_w: usize = tail.iter().map(|s| s.content.width()).sum();
-    let room = w.saturating_sub(name.width() + tail_w + 2);
-    let place = names::place(u);
-    let place = if room >= 8 {
-        slim::fit_path(&place, room)
-    } else {
-        String::new()
-    };
-    let mut head = vec![Span::styled(format!(" {name}"), t.bold())];
-    if !place.is_empty() {
-        head.push(Span::styled(format!("  {place}"), t.muted()));
-    }
-    head.extend(tail);
-    Line::from(head)
-}
-
-/// `text` and then `keep` wrapped to `w` after a two-column `icon`,
-/// `indent` cells in, the rest under the text. The icon and the text are
-/// styled apart. At most `most` lines; when cut, the last ends in `…` and
-/// still ends with `keep`.
+/// `text` wrapped to `w` after a two-column `mark`, `indent` cells in, the
+/// rest under the text. The mark and the text are styled apart.
 fn marked(
-    icon: &str,
+    mark: &str,
     text: &str,
     w: usize,
-    (icon_style, text_style): (Style, Style),
+    (mark_style, text_style): (Style, Style),
     indent: usize,
-    (most, keep): (usize, &str),
 ) -> Vec<Line<'static>> {
-    use unicode_width::UnicodeWidthChar;
     let pad = " ".repeat(indent);
-    let text_w = w.saturating_sub(indent + 2);
-    let mut lines = wrap(&format!("{text}{keep}"), text_w);
-    if lines.len() > most && most > 0 {
-        lines = wrap(text, text_w);
-        lines.truncate(most);
-        let last = lines.pop().unwrap_or_default();
-        let room = text_w.saturating_sub(keep.width() + 1);
-        let mut used = 0;
-        let kept: String = last
-            .chars()
-            .take_while(|c| {
-                used += c.width().unwrap_or(0);
-                used <= room
-            })
-            .collect();
-        lines.push(format!("{}…{keep}", kept.trim_end()));
-    }
-    lines
+    wrap(text, w.saturating_sub(indent + 2))
         .into_iter()
         .enumerate()
         .map(|(k, l)| {
             let lead = if k == 0 {
-                Span::styled(format!("{pad}{icon} "), icon_style)
+                Span::styled(format!("{pad}{mark} "), mark_style)
             } else {
                 Span::raw(format!("{pad}  "))
             };
@@ -192,12 +164,30 @@ fn marked(
         .collect()
 }
 
-/// The heading of what says why a unit has its level.
-pub const WHY_HEADING: &str = "Why this level";
+/// `text` wrapped to `w` in at most [`SUMMARY_LINES`] lines; when cut, the
+/// last ends in `…`.
+fn summary_lines(text: &str, w: usize) -> Vec<String> {
+    let mut lines = wrap(text, w);
+    if lines.len() > SUMMARY_LINES {
+        lines.truncate(SUMMARY_LINES);
+        if let Some(last) = lines.last_mut() {
+            *last = format!("{}…", truncate(last, w.saturating_sub(1)));
+        }
+    }
+    lines
+}
 
-/// Why `u` has its level, `indent` cells in: the rules that set the level
-/// behind the level's icon, then its written reasons (`Unit::reasons`:
-/// expensive to undo, what the check disputes, what the commits or PR
+/// Does `u` say in its summary what `above`, the unit shown directly
+/// above it in the same file, says already? The units of one file often
+/// share a summary: it is shown once.
+pub fn repeats(above: Option<&Unit>, u: &Unit) -> bool {
+    let said = |u: &Unit| u.summary.as_deref().map(str::trim).map(str::to_owned);
+    said(u).is_some() && above.and_then(said) == said(u)
+}
+
+/// Why `u` has its level, `indent` cells in: the rules that set the level,
+/// in the level's colour, then its written reasons (`Unit::reasons`:
+/// expensive to undo, what the commits or PR
 /// description don't mention), each wrapped behind a muted `·`.
 pub fn check_lines(app: &App, u: &Unit, w: usize, indent: usize) -> Vec<Line<'static>> {
     let t = &app.theme;
@@ -206,24 +196,15 @@ pub fn check_lines(app: &App, u: &Unit, w: usize, indent: usize) -> Vec<Line<'st
         && !a.reasons.is_empty()
     {
         let level = a.level.shown(u.auto_accepted());
-        lines.extend(marked(
-            level.icon(),
-            &a.reasons.join(" · "),
-            w,
-            (slim::level_style(app, level), t.muted()),
-            indent,
-            (usize::MAX, ""),
-        ));
+        // No bar of its own: the head line above has the level's.
+        let pad = " ".repeat(indent);
+        let style = slim::level_style(app, level);
+        for l in wrap(&a.reasons.join(" · "), w.saturating_sub(indent)) {
+            lines.push(Line::styled(format!("{pad}{l}"), style));
+        }
     }
     for r in &u.reasons {
-        lines.extend(marked(
-            "·",
-            r,
-            w,
-            (t.muted(), t.text()),
-            indent,
-            (usize::MAX, ""),
-        ));
+        lines.extend(marked("·", r, w, (t.muted(), t.text()), indent));
     }
     lines
 }
@@ -238,152 +219,113 @@ pub fn barred(app: &App, line: Line<'static>, indent: usize) -> Line<'static> {
     Line::from(spans).style(line.style)
 }
 
-/// What the agent wrote about `u`, behind the bar: a label naming the
-/// model, the summary and, with `statements`, the numbered statements.
-/// Each line takes at most `w` cells after the bar, which sits `indent`
-/// cells in. Empty when it said nothing (yet).
-pub fn agent_lines(
+/// What the pane says while the agent writes a proposed change.
+pub const WRITING: &str = "writing a proposed change…";
+
+/// The change the agent proposes for `u` as the pane shows it under the
+/// unit's code, `indent` cells in and at most `w` wide, as blocks. While
+/// it is written, one muted line with a spinner (in `full`, also what the
+/// agent is doing). With hunks not put in
+/// yet (and the unit not accepted), behind one accent bar: `proposed ·`
+/// and its summary, then each open hunk as the code change draws its rows
+/// (its `file:lines` first when it is in another file, a warning when its
+/// file doesn't parse with it), at most [`HUNK_LINES`] lines of each
+/// unless `full` (the bottom bar names the keys that answer it). With every hunk
+/// done, `put in` (`suggested` on a pull request). Nothing for a
+/// proposal without hunks: the agent found nothing to change.
+pub fn proposal_blocks(
     app: &App,
     u: &Unit,
     w: usize,
-    statements: bool,
     indent: usize,
-) -> Vec<Line<'static>> {
-    agent_text(app, u, w, statements)
-        .into_iter()
-        .map(|l| barred(app, l, indent))
-        .collect()
-}
-
-/// What the agent wrote about `u`, `w` cells wide: a label naming the
-/// model, the summary and, with `statements`, the numbered statements.
-/// Empty when it said nothing (yet).
-fn agent_text(app: &App, u: &Unit, w: usize, statements: bool) -> Vec<Line<'static>> {
+    full: bool,
+) -> Vec<Vec<Line<'static>>> {
+    use crate::fix::HunkState;
+    use crate::review::model::{DiveKind, Risk};
+    use crate::session::{fix, tools};
     let t = &app.theme;
-    let listed = statements && u.prep == Prep::Ready && !u.changes.is_empty();
-    if u.summary.is_none() && !listed {
+    let pad = " ".repeat(indent);
+    let room = w.saturating_sub(indent);
+    let plain = |text: &str, style: Style| Line::styled(truncate(text, room), style);
+    let one = |l: Line<'static>| vec![vec![indented(l, indent)]];
+    if tools::pending(u, DiveKind::Fix) {
+        let mut text = format!("{WRITING} {}", app.spinner());
+        if let Some(doing) = app
+            .progress
+            .get(&(u.id.clone(), DiveKind::Fix))
+            .filter(|_| full)
+        {
+            text.push_str(&format!(" · {doing}"));
+        }
+        return one(plain(&text, t.muted()));
+    }
+    let Some(p) = fix::proposal(u).filter(|p| !p.hunks.is_empty()) else {
+        return Vec::new();
+    };
+    let open = p.open();
+    if open.is_empty() {
+        let suggested = p.hunks.iter().any(|h| h.state == HunkState::Suggested);
+        let word = fix::state_word(if suggested {
+            HunkState::Suggested
+        } else {
+            HunkState::Applied
+        });
+        return one(plain(word, t.ok()));
+    }
+    if u.decision == Decision::Accepted {
         return Vec::new();
     }
-    let mut lines = vec![Line::styled(
-        truncate(&names::agent_label(app, u), w),
-        t.muted(),
-    )];
-    if let Some(s) = u.summary.as_deref() {
-        lines.extend(wrap(s, w).into_iter().map(Line::raw));
-    }
-    if listed {
-        lines.extend(slim::statement_lines(app, u, w, 0));
-    }
-    lines
-}
-
-/// The review of `u`, `w` cells wide: who wrote it, when the agent did,
-/// and its text: what the agent wrote (the summary and, with `statements`,
-/// the numbered statements; or a note while it hasn't), then the level
-/// and why (see [`check_lines`]).
-fn review_text(
-    app: &App,
-    u: &Unit,
-    w: usize,
-    statements: bool,
-) -> (Option<String>, Vec<Line<'static>>) {
-    let mut text = agent_text(app, u, w, statements).into_iter();
-    let by = text.next().map(|l| l.to_string());
-    let mut text: Vec<_> = text.collect();
-    // Not described (yet): the spinner or why not. Why a unit has no
-    // behavior change is said with its reasons.
-    if u.prep != Prep::Ready && u.summary.is_none() && u.nbc_reason.is_none() {
-        text.extend(slim::statement_lines(app, u, w, 0));
-    }
-    text.extend(check_lines(app, u, w, 0));
-    (by, text)
-}
-
-/// What `u` is, in groups: its review behind the bar (see
-/// [`review_text`]); the reviewer's note; the answers to questions asked
-/// about it. Some may be empty.
-pub fn unit_groups(app: &App, u: &Unit, w: usize, statements: bool) -> Vec<Vec<Line<'static>>> {
-    let (by, text) = review_text(app, u, w.saturating_sub(2), statements);
-    let by = by.map(|by| Line::styled(by, app.theme.muted()));
-    let said = by
-        .into_iter()
-        .chain(text)
-        .map(|l| barred(app, l, 1))
-        .collect();
-    let indented = |lines: Vec<Line<'static>>| -> Vec<Line<'static>> {
-        lines
-            .into_iter()
-            .map(|l| {
-                let mut spans = vec![Span::raw(" ")];
-                spans.extend(l.spans);
-                Line::from(spans)
-            })
-            .collect()
+    let inner = room.saturating_sub(2);
+    let bar = |l: Line<'static>| {
+        let mut spans = vec![Span::raw(pad.clone()), Span::styled("▎ ", t.accent())];
+        spans.extend(l.spans);
+        Line::from(spans).style(l.style)
     };
-    // The reviewer's note. Under the code box when there is one.
-    let card = if statements {
-        super::notes::card(app, u, w.saturating_sub(1))
-    } else {
-        Vec::new()
-    };
-    // Answers to questions asked about it, so they are seen.
-    let asked = super::ask::note_lines(app, &u.id, w.saturating_sub(1));
-    vec![said, indented(card), indented(asked)]
-}
-
-/// `✎ a change is proposed: 2 hunks · ␣e shows it`, `indent` cells in, cut
-/// to `w`: when the agent proposed a change to `u` with hunks not put in
-/// yet.
-pub fn proposed_line(app: &App, u: &Unit, w: usize, indent: usize) -> Option<Line<'static>> {
-    use crate::keymap::Action;
-    let open = app.shown_proposal(u)?.open().len();
-    if open == 0 {
-        return None;
+    let quiet = |text: &str| Line::styled(truncate(text, inner), t.muted());
+    let mut blocks: Vec<Vec<Line<'static>>> = Vec::new();
+    for l in summary_lines(&format!("proposed · {}", p.summary), inner) {
+        blocks.push(vec![bar(Line::styled(l, t.text()))]);
     }
-    let s = if open == 1 { "" } else { "s" };
-    let text = if app.mode.improves() {
-        format!(
-            "{open} insert{s} proposed · {} shows them",
-            app.keys.label(Action::ViewOpen)
-        )
-    } else {
-        format!(
-            "a change is proposed: {open} hunk{s} · {} shows it",
-            app.keys.label(Action::ToolFix)
-        )
-    };
-    Some(Line::from(vec![
-        Span::styled(format!("{}✎ ", " ".repeat(indent)), app.theme.accent()),
-        Span::styled(
-            truncate(&text, w.saturating_sub(indent + 2)),
-            app.theme.text(),
-        ),
-    ]))
+    for (k, &i) in open.iter().enumerate() {
+        let h = &p.hunks[i];
+        if k > 0 {
+            blocks.push(vec![bar(Line::default())]);
+        }
+        if h.file != u.file {
+            blocks.push(vec![bar(quiet(&fix::place(h)))]);
+        }
+        if !h.parses {
+            let warn = truncate(fix::NO_PARSE, inner);
+            blocks.push(vec![bar(Line::styled(warn, t.risk(Risk::Medium)))]);
+        }
+        // Too narrow for a row of code: the head says it.
+        if inner < MIN_HUNK_WIDTH {
+            continue;
+        }
+        let rows = super::diff::proposed_rows(app, h, inner);
+        let most = if full { usize::MAX } else { HUNK_LINES };
+        let (total, mut shown, mut lines) = (rows.len(), 0, 0usize);
+        for row in rows {
+            if shown > 0 && lines.saturating_add(row.len()) > most {
+                break;
+            }
+            lines += row.len();
+            shown += 1;
+            blocks.push(row.into_iter().take(most).map(&bar).collect());
+        }
+        if shown < total {
+            let left = total - shown;
+            let s = if left == 1 { "" } else { "s" };
+            blocks.push(vec![bar(quiet(&format!("… {left} more line{s}")))]);
+        }
+    }
+    blocks
 }
 
-/// `blocks` in `h` rows, from the detail area's scroll offset on. A block
-/// shows whole or not at all (a wrapped code row is one block), unless it
-/// alone is taller than the rows. While something is cut, the first row
-/// says how much is above and the last how much is left and which key
-/// scrolls, with `editor` also the editor's key. Hints sit after `indent`
-/// cells and take at most `w`. Notes how far the area can scroll.
-pub fn scrolled(
-    app: &App,
-    blocks: Vec<Vec<Line<'static>>>,
-    w: usize,
-    h: usize,
-    indent: usize,
-    editor: bool,
-) -> Vec<Line<'static>> {
-    let s = scroll_rows(app, blocks, w, h, indent, editor, app.detail_offset());
-    keep_scroll(app, &s, h);
-    s.lines
-}
-
-/// Notes how far the detail area, `h` rows, scrolled and can scroll.
-pub fn keep_scroll(app: &App, s: &Scroll, h: usize) {
-    app.detail_scroll.borrow_mut().1 = s.offset;
-    app.detail_max_scroll.set(s.max);
+/// Notes how far what has the focus, `h` rows, can scroll: the scroll
+/// keys go by it.
+pub fn keep_scroll(app: &App, max: usize, h: usize) {
+    app.detail_max_scroll.set(max);
     app.detail_rows.set(h);
 }
 
@@ -400,7 +342,12 @@ pub struct Scroll {
     pub shown: Range<usize>,
 }
 
-/// [`scrolled`] from `offset`, for an area that keeps its own scroll.
+/// `blocks` in `h` rows, from line `offset` on. A block shows whole or not
+/// at all (a wrapped code row is one block), unless it alone is taller
+/// than the rows. While something is cut, the first row says how much is
+/// above and the last how much is left and which key scrolls, with
+/// `editor` also the editor's key. Hints sit after `indent` cells and take
+/// at most `w`.
 pub fn scroll_rows(
     app: &App,
     blocks: Vec<Vec<Line<'static>>>,
@@ -500,13 +447,18 @@ pub fn scroll_rows(
 /// The changes of a file as the pane draws them.
 #[derive(Default)]
 pub struct FileText {
-    /// Its rows, each the lines it wraps into (see [`scrolled`]).
+    /// Its rows, each the lines it wraps into (see [`scroll_rows`]).
     pub blocks: Vec<Vec<Line<'static>>>,
     /// The line each unit starts at, by its position in the queue's order.
     pub starts: Vec<(usize, usize)>,
-    /// The lines that are code, and the columns its line numbers and signs
-    /// take there.
-    pub code: Vec<(Range<usize>, u16)>,
+    /// The line each hunk of the code changes starts at.
+    pub hunks: Vec<usize>,
+    /// The line the change proposed for a unit starts at, by the unit's
+    /// position in the queue's order.
+    pub proposed: Vec<(usize, usize)>,
+    /// Each finding's box: the unit's position in the queue's order, which
+    /// of its findings, and the box's last line.
+    pub findings: Vec<(usize, usize, usize)>,
     /// How many lines the blocks hold.
     lines: usize,
 }
@@ -518,16 +470,32 @@ impl FileText {
     }
 }
 
-/// A unit's head line in the pane, `w` cells: the bar when it is the
-/// `selected` one of several, the level's icon, its name (struck through
-/// when the change removes it), then `✓` once it is accepted, `⚑` flagged,
-/// `⚠` when a second model disputes it, a spinner while it is described.
+/// `advice · K shows it`, muted, once the agent gave its advice on `u`:
+/// the ask tile has it.
+fn advice_line(app: &App, u: &Unit) -> Option<Line<'static>> {
+    use crate::keymap::Action;
+    use crate::review::model::DiveKind;
+    let key = app.keys.label(Action::AskOpen);
+    let given = u.dive.results.contains_key(&DiveKind::Recommend);
+    (given && !key.is_empty())
+        .then(|| Line::styled(format!("advice · {key} shows it"), app.theme.muted()))
+}
+
+/// A unit's head line in the pane, `w` cells: the level's bar, its name
+/// (struck through when the change removes it), then `accepted` once it
+/// is, `flagged`, a spinner while it is described.
 /// An accepted unit's line is muted.
+///
+/// The `selected` unit has the selection's background over the whole
+/// line while the pane has the focus (`lit`): the background is on the
+/// side the keys go to, the tree's row or this line. Without the focus
+/// (and without colour) a `▌` before the bar marks it instead.
 pub(super) fn head_line(
     app: &App,
     pos: usize,
     u: &Unit,
     selected: bool,
+    lit: bool,
     w: usize,
 ) -> Line<'static> {
     let t = &app.theme;
@@ -535,12 +503,9 @@ pub(super) fn head_line(
     let done = u.decision == Decision::Accepted;
     let mut tail = Vec::new();
     match u.decision {
-        Decision::Accepted => tail.push(Span::styled(" ✓", t.muted())),
-        Decision::Investigate => tail.push(Span::styled(" ⚑", t.badge_investigate())),
+        Decision::Accepted => tail.push(Span::styled(" accepted", t.muted())),
+        Decision::Investigate => tail.push(Span::styled(" flagged", t.badge_investigate())),
         Decision::Pending => {}
-    }
-    if !app.levels[app.order[pos]].doubts.is_empty() {
-        tail.push(Span::styled(" ⚠", t.risk(Risk::Medium)));
     }
     if u.prep == Prep::Pending {
         tail.push(Span::styled(format!(" {}", app.spinner()), t.muted()));
@@ -551,22 +516,31 @@ pub(super) fn head_line(
     if u.status == UnitStatus::Removed {
         name_style = name_style.add_modifier(Modifier::CROSSED_OUT);
     }
-    let icon_style = if done {
+    let bar_style = if done {
         t.muted()
     } else {
-        slim::icon_style(app, level)
+        slim::bar_style(app, level)
     };
+    let behind = (selected && lit && !t.mono()).then(|| t.selected_entry());
     let mut spans = vec![
-        if selected {
-            Span::styled("▌", t.accent())
-        } else {
-            Span::raw(" ")
+        match (selected, behind.is_some(), lit) {
+            (true, false, true) => Span::styled("▌", t.accent()),
+            (true, false, false) => Span::styled("▌", t.muted()),
+            _ => Span::raw(" "),
         },
-        Span::styled(format!("{} ", level.icon()), icon_style),
+        Span::styled(format!("{} ", level.bar()), bar_style),
         Span::styled(name, name_style),
     ];
     spans.extend(tail);
-    Line::from(spans)
+    let mut line = Line::from(spans);
+    if let Some(bg) = behind {
+        let pad = w.saturating_sub(line.width());
+        line.spans.push(Span::raw(" ".repeat(pad)));
+        for s in &mut line.spans {
+            s.style = s.style.patch(bg);
+        }
+    }
+    line
 }
 
 /// `line` after `by` blank cells.
@@ -578,62 +552,93 @@ fn indented(line: Line<'static>, by: usize) -> Line<'static> {
 
 /// The changes of `file`, `w` cells wide: its listed units in line order,
 /// a blank line between them. Of each: its head line (none for a file that
-/// is one whole unit, which the tree names), that a change is proposed,
-/// what the agent says it does in at most [`SUMMARY_LINES`] lines (or why
-/// it has no behavior change), its code change with the statements written
-/// into it (listed when its code can't be shown), the reviewer's note and
-/// the answers to what the reviewer asked about it. The reasons, the
-/// callers and the commits are in the unit view.
-pub fn file_text(app: &App, file: &Path, w: usize) -> FileText {
+/// is one whole unit, which the tree names), what the agent says it does
+/// in at most [`SUMMARY_LINES`] lines (or why it has no behavior change;
+/// not when the unit above it says the same, see [`repeats`]),
+/// its code change with the statements written into it (listed when its
+/// code can't be shown), the change proposed for it ([`proposal_blocks`]),
+/// the reviewer's note, the answers to what the reviewer asked about it,
+/// and that the agent gave its advice ([`advice_line`]).
+///
+/// In `full` (the focus is in the pane) nothing is cut short: why each
+/// unit has its level ([`check_lines`]) is under its head line, the
+/// summary has all its lines, and the code change every changed line, not
+/// only the ones a statement cites.
+pub fn file_text(app: &App, file: &Path, w: usize, full: bool) -> FileText {
     let t = &app.theme;
     let at = app.file_units(file);
     let several = at.len() > 1;
     let mut text = FileText::default();
     let body_w = w.saturating_sub(UNDER_NAME);
+    let mut above: Option<&Unit> = None;
     for pos in at {
         let u = &app.review.units[app.order[pos]];
+        let repeated = repeats(above, u);
+        above = Some(u);
         if !text.blocks.is_empty() {
             text.push(vec![Line::default()]);
         }
         text.starts.push((pos, text.lines));
         if several || u.kind != UnitKind::File {
-            let selected = several && pos == app.sel;
-            text.push(vec![head_line(app, pos, u, selected, w)]);
+            // With the focus in the pane the cursor is always shown.
+            let selected = (several || full) && pos == app.sel;
+            text.push(vec![head_line(app, pos, u, selected, full, w)]);
         }
-        if let Some(l) = proposed_line(app, u, w, UNDER_NAME) {
-            text.push(vec![l]);
+        if full {
+            for l in check_lines(app, u, w, UNDER_NAME) {
+                text.push(vec![l]);
+            }
         }
         let said = u.summary.as_deref().map(|s| (s, t.text()));
         let said = said.or(u.nbc_reason.as_deref().map(|s| (s, t.muted())));
-        if let Some((s, style)) = said {
-            let mut lines = wrap(s, body_w);
-            if lines.len() > SUMMARY_LINES {
-                lines.truncate(SUMMARY_LINES);
-                if let Some(last) = lines.last_mut() {
-                    *last = format!("{}…", truncate(last, body_w.saturating_sub(1)));
-                }
-            }
+        if let Some((s, style)) = said.filter(|_| !repeated) {
+            let lines = if full {
+                wrap(s, body_w)
+            } else {
+                summary_lines(s, body_w)
+            };
             for l in lines {
                 text.push(vec![indented(Line::styled(l, style), UNDER_NAME)]);
             }
         }
-        let code = super::diff::code_change_of(app, u, body_w, super::diff::Notes::Inline);
+        let notes = if full {
+            super::diff::Notes::Full
+        } else {
+            super::diff::Notes::Inline
+        };
+        let code = super::diff::code_change_of(app, u, body_w, notes);
         let first = text.lines;
-        for block in code.blocks {
+        let mut at = Vec::with_capacity(code.blocks.len());
+        for (k, block) in code.blocks.into_iter().enumerate() {
+            at.push(text.lines);
             text.push(block.into_iter().map(|l| indented(l, UNDER_NAME)).collect());
+            if let Some(&(n, _)) = code.findings.iter().find(|(_, b)| *b == k) {
+                text.findings.push((pos, n, text.lines - 1));
+            }
         }
-        if text.lines > first {
-            text.code.push((first..text.lines, code.gutter));
-        } else if u.prep == Prep::Ready {
+        (text.hunks).extend(code.hunks.iter().filter_map(|&h| at.get(h).copied()));
+        if text.lines == first && u.prep == Prep::Ready {
             // No code to write them into: the statements, listed.
             for l in slim::statement_lines(app, u, body_w, 0) {
                 text.push(vec![indented(l, UNDER_NAME)]);
             }
         }
-        // What the reviewer wrote and asked: seen where the code is.
-        let own = super::notes::card(app, u, body_w)
-            .into_iter()
-            .chain(super::ask::note_lines(app, &u.id, body_w));
+        // The change proposed for what was found, with the finding.
+        text.proposed.push((pos, text.lines));
+        for block in proposal_blocks(app, u, w, UNDER_NAME, full) {
+            text.push(block);
+        }
+        // What the reviewer wrote and asked: seen where the code is. Not
+        // what the open ask tile shows beside it.
+        let in_tile = app.ask_open() && pos == app.sel;
+        let asked = if in_tile {
+            Vec::new()
+        } else {
+            let mut asked = super::ask::note_lines(app, &u.id, body_w);
+            asked.extend(advice_line(app, u));
+            asked
+        };
+        let own = super::notes::card(app, u, body_w).into_iter().chain(asked);
         for l in own {
             text.push(vec![indented(l, UNDER_NAME)]);
         }
@@ -642,24 +647,39 @@ pub fn file_text(app: &App, file: &Path, w: usize) -> FileText {
 }
 
 /// Draw the pane into `area`: the changes of the file under the cursor
-/// (see [`file_text`]), scrolled with the detail keys and the wheel. When
-/// a jump put the cursor on a unit that isn't its file's lead, that unit
-/// is scrolled into view. Nothing on a directory.
-pub fn draw_preview(f: &mut Frame, app: &App, area: Rect, pane: Pane) {
+/// (see [`file_text`]), and with the focus in it the ask tile when that is
+/// open. A rule shows where the list ends; with the focus on the code it
+/// is thick and in the accent, and one on top names the file while the
+/// pane has the list's room too. Zoomed (`zz`), only what has the focus
+/// shows. Nothing on a directory.
+pub fn draw_pane(f: &mut Frame, app: &App, area: Rect, pane: Pane) {
     if area.width < 4 || area.height < 2 {
         return;
     }
-    // The wheel over the pane scrolls it.
+    // The wheel over the pane scrolls its code; a click moves the focus
+    // there. The ask tile is a target of its own on top.
     app.targets.borrow_mut().push((area, Target::Detail));
-    super::ui::text_area(app, area, 0);
-    // A plain rule shows where the list ends: two columns of text side
-    // by side read as one without it.
+    let t = &app.theme;
+    let focus = app.in_pane();
+    let on_ask = focus && app.pane.ask && app.pane.on_ask;
+    let lit = focus && !on_ask;
     let edge = match pane {
         Pane::Side => Borders::LEFT,
         Pane::Bottom => Borders::TOP,
     };
-    let block = Block::new().borders(edge).border_style(app.theme.muted());
+    let mut block = Block::new().borders(edge).border_style(t.muted());
+    if lit {
+        block = block
+            .border_type(BorderType::Thick)
+            .border_style(t.accent());
+    }
     let inner = block.inner(area);
+    // With no tree beside it the pane says which file it shows.
+    if let (true, Pane::Bottom, Some(u)) = (focus, pane, app.selected()) {
+        let room = (area.width as usize).saturating_sub(4);
+        let name = slim::fit_path(&u.file.display().to_string(), room);
+        block = block.title(Line::styled(format!(" {name} "), t.bold()));
+    }
     f.render_widget(block, area);
     let Some(u) = app.selected() else {
         app.pane_unit.take();
@@ -668,29 +688,85 @@ pub fn draw_preview(f: &mut Frame, app: &App, area: Rect, pane: Pane) {
     if inner.width < 2 || inner.height == 0 {
         return;
     }
-    let w = (inner.width - 1) as usize;
-    let h = inner.height as usize;
-    let text = file_text(app, &u.file, w);
-    // A unit just jumped to starts the pane, unless the file starts with it.
-    let mut offset = app.detail_offset();
-    if app.pane_unit.replace(u.id.clone()) != u.id && !app.on_lead() {
-        let start = text.starts.iter().find(|(pos, _)| *pos == app.sel);
-        offset = start.map_or(offset, |&(_, line)| line);
-    }
-    let s = scroll_rows(app, text.blocks, w, h, 1, false, offset);
-    keep_scroll(app, &s, h);
-    // Where the code is drawn, a drag leaves its line numbers out.
-    let x = (UNDER_NAME as u16).min(inner.width);
-    for (lines, gutter) in &text.code {
-        let from = lines.start.max(s.above);
-        let to = lines.end.min(s.above + s.shown.len());
-        if from < to {
-            let y = inner.y + (s.shown.start + from - s.above) as u16;
-            let code = Rect::new(inner.x + x, y, inner.width - x, (to - from) as u16);
-            super::ui::text_area(app, code, *gutter);
+    let (code, ask) = match (focus && app.pane.ask, app.pane.zoom) {
+        (false, _) => (Some(inner), None),
+        (true, true) if on_ask => (None, Some(inner)),
+        (true, true) => (Some(inner), None),
+        (true, false) => {
+            let (code, ask) = with_tile(inner, |w| tile::small_height(app, u, w));
+            (Some(code), Some(ask))
         }
+    };
+    if let Some(r) = code {
+        draw_code(f, app, u, r, lit || !focus, focus);
     }
-    f.render_widget(Paragraph::new(s.lines), inner);
+    if let Some(r) = ask {
+        tile::draw(f, app, u, r, on_ask);
+    }
+}
+
+/// `area` cut for the code and the ask tile: the tile beside the code
+/// from [`TILE_BESIDE`] columns, each half of them; else below it, with
+/// about half of the rows. A tile that is `small` (at its width) takes
+/// only the rows it needs: beside the code the rest is blank, below it
+/// the code has them.
+fn with_tile(area: Rect, small: impl Fn(u16) -> Option<u16>) -> (Rect, Rect) {
+    if area.width >= TILE_BESIDE {
+        let [code, ask] =
+            Layout::horizontal([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)]).areas(area);
+        let h = small(ask.width).map_or(ask.height, |h| h.min(ask.height));
+        return (code, Rect::new(ask.x, ask.y, ask.width, h));
+    }
+    let h = small(area.width)
+        .unwrap_or(area.height / 2)
+        .min(area.height);
+    let [code, ask] = Layout::vertical([Constraint::Min(0), Constraint::Length(h)]).areas(area);
+    (code, ask)
+}
+
+/// The changes of the file of `u`, the selected unit, in `area`, scrolled
+/// where they were left; in `full` with the focus in the pane. When a jump
+/// put the cursor on a unit that isn't its file's lead, or a move over the
+/// units put it on one, that unit is scrolled into view; `<space>e`
+/// scrolls to the change proposed for it. With `keys` the scroll keys go
+/// by this text.
+fn draw_code(f: &mut Frame, app: &App, u: &Unit, area: Rect, keys: bool, full: bool) {
+    if area.width < 2 || area.height == 0 {
+        return;
+    }
+    let w = (area.width - 1) as usize;
+    let h = area.height as usize;
+    let text = file_text(app, &u.file, w, full);
+    // A unit just jumped to starts the pane, unless the file starts with
+    // it; one the cursor moved to over the units always does. Not one a
+    // scroll came to: the text stays where it is.
+    let mut offset = app.detail_offset();
+    let moved = app.pane_unit.replace(u.id.clone()) != u.id;
+    let followed = app.pane.followed.take();
+    let at = |rows: &[(usize, usize)]| rows.iter().find(|(pos, _)| *pos == app.sel).map(|r| r.1);
+    // The focus came or went: the text has more (fewer) lines now. The
+    // selected unit stays where it was on screen.
+    if app.pane.full.replace(full) != full
+        && let (Some(old), Some(new)) = (at(&app.pane.starts.borrow()), at(&text.starts))
+    {
+        offset = (new + offset).saturating_sub(old);
+    }
+    if app.pane_reveal.take() || (moved && !followed && !app.on_lead()) {
+        offset = at(&text.starts).unwrap_or(offset);
+    }
+    if app.pane.reveal_fix.take() {
+        offset = at(&text.proposed).unwrap_or(offset);
+    }
+    *app.pane.starts.borrow_mut() = text.starts;
+    *app.pane.hunks.borrow_mut() = text.hunks;
+    *app.pane.findings.borrow_mut() = text.findings;
+    let s = scroll_rows(app, text.blocks, w, h, 1, full, offset);
+    app.detail_scroll.borrow_mut().1 = s.offset;
+    app.pane.text_max.set(s.max);
+    if keys {
+        keep_scroll(app, s.max, h);
+    }
+    f.render_widget(Paragraph::new(s.lines), area);
 }
 
 /// The first `h` of `lines`; when some are left out, the last row says so.
@@ -857,6 +933,7 @@ mod tests {
                 callees: Vec::new(),
                 decision: Decision::Accepted,
                 summary: Some("Does a thing".into()),
+                explain: None,
                 nbc_reason: None,
                 dive: Default::default(),
                 accepted_by: None,
@@ -888,7 +965,8 @@ mod tests {
             history: Default::default(),
             branch: None,
             cursor: None,
-            mode: None,
+            severity: None,
+            flow: Default::default(),
         };
         App::new(review, Config::default(), Keymap::default())
     }
@@ -896,7 +974,7 @@ mod tests {
     fn render(app: &App, w: u16, h: u16, pane: Pane) -> String {
         use ratatui::{Terminal, backend::TestBackend};
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-        term.draw(|f| draw_preview(f, app, f.area(), pane)).unwrap();
+        term.draw(|f| draw_pane(f, app, f.area(), pane)).unwrap();
         let buf = term.backend().buffer().clone();
         (0..h)
             .map(|y| {
@@ -913,10 +991,10 @@ mod tests {
         let app = app(true);
         for (pane, w, h) in [(Pane::Side, 50, 20), (Pane::Bottom, 100, 8)] {
             let out = render(&app, w, h, pane);
-            // The level's icon, the name, and that it is accepted.
-            assert!(out.contains("┃ my_symbol ✓"), "{pane:?}:\n{out}");
+            // The level's bar, the name, and that it is accepted.
+            assert!(out.contains("┃ my_symbol accepted"), "{pane:?}:\n{out}");
             assert!(out.contains("   Does a thing"), "{pane:?}:\n{out}");
-            // What the unit view is for stays there.
+            // The tree names the file, and nothing lists the callers.
             for word in ["caller_fn", "agent", "src/f.rs"] {
                 assert!(!out.contains(word), "{pane:?} {word}:\n{out}");
             }

@@ -23,8 +23,6 @@ pub struct MockAdapter {
     pub web_calls: Arc<Mutex<Vec<bool>>>,
     /// How many questions came through `ask_prepare`.
     pub prepare_calls: Arc<Mutex<usize>>,
-    /// How many came through `ask_second`.
-    pub second_calls: Arc<Mutex<usize>>,
     /// What `ask_live` tells before it answers.
     pub live: Vec<Live>,
 }
@@ -37,7 +35,6 @@ impl MockAdapter {
             prompts: Arc::default(),
             web_calls: Arc::default(),
             prepare_calls: Arc::default(),
-            second_calls: Arc::default(),
             live: Vec::new(),
         }
     }
@@ -81,11 +78,6 @@ impl AgentAdapter for MockAdapter {
 
     async fn ask_prepare(&self, s: &SessionRef, prompt: &str, schema: &Value) -> Result<Value> {
         *self.prepare_calls.lock().unwrap() += 1;
-        self.ask_structured(s, prompt, schema).await
-    }
-
-    async fn ask_second(&self, s: &SessionRef, prompt: &str, schema: &Value) -> Result<Value> {
-        *self.second_calls.lock().unwrap() += 1;
         self.ask_structured(s, prompt, schema).await
     }
 }

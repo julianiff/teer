@@ -7,7 +7,7 @@ use crate::common;
 
 use common::v2::Driver;
 use teer::review::model::{Decision, UnitStatus};
-use teer::session::app::{Overlay, Screen};
+use teer::session::app::Overlay;
 
 /// `n` pending units, three per file (f0.rs, f1.rs, ...), listed in order.
 fn app(n: usize) -> Driver {
@@ -172,13 +172,13 @@ fn esc_is_back_from_the_list() {
     // Small review: Back from the list has nowhere to go and doesn't quit.
     let mut a = app(5);
     assert!(a.keys("<esc>").is_empty());
-    assert_eq!(a.screen(), Screen::Queue);
+    assert!(!a.in_pane());
 
     // Large review: there is no file overview to go back to either.
     let mut a = app(5);
     a.app.large = true;
     a.keys("<esc>");
-    assert_eq!(a.screen(), Screen::Queue);
+    assert!(!a.in_pane());
 }
 
 #[test]
@@ -223,7 +223,7 @@ fn undo_history_is_shared_between_the_queue_and_the_unit_view() {
     assert_eq!(a.undo_steps(), 1);
 
     a.keys("l");
-    assert_eq!(a.screen(), Screen::Unit);
+    assert!(a.in_pane());
     a.keys("a");
     assert_eq!(count(&a, Decision::Accepted), 2);
     assert_eq!(a.undo_steps(), 2, "the review's history holds both");
@@ -232,7 +232,7 @@ fn undo_history_is_shared_between_the_queue_and_the_unit_view() {
 
     // Back in the queue, decisions made there are undoable too.
     a.keys("h");
-    assert_eq!(a.screen(), Screen::Queue);
+    assert!(!a.in_pane());
     a.keys("f<esc>");
     assert_eq!(count(&a, Decision::Investigate), 1);
     a.keys("u");
@@ -248,7 +248,7 @@ fn queue_decisions_are_undone_one_step_at_a_time_from_the_unit_view_too() {
     a.keys("aaa");
     assert_eq!(a.undo_steps(), 3);
     a.keys("l");
-    assert_eq!(a.screen(), Screen::Unit);
+    assert!(a.in_pane());
     a.keys("u");
     assert_eq!(a.undo_steps(), 2);
     assert_eq!(count(&a, Decision::Accepted), 2);

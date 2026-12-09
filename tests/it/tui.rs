@@ -17,7 +17,7 @@ use teer::config::Config;
 use teer::keymap::Keymap;
 use teer::review::model::{Decision, Review, SessionRef};
 use teer::review::{BuildOptions, build_review};
-use teer::session::app::{AppEvent, Effect, Overlay, Screen};
+use teer::session::app::{AppEvent, Effect, Overlay};
 use teer::tui::app::App;
 use teer::tui::ui;
 
@@ -103,7 +103,10 @@ pub(crate) async fn fixture_review() -> (Review, FixtureRepo) {
     (review, repo)
 }
 
-pub(crate) fn app_for(review: Review, cfg: Config) -> App {
+pub(crate) fn app_for(review: Review, mut cfg: Config) -> App {
+    // The queue as prepared: nothing is on its way. Proposed changes that
+    // teer asks for by itself have their own tests (`propose_auto`).
+    cfg.propose.auto = false;
     let mut app = App::new(review, cfg, Keymap::default());
     let effects = app.start(true, None, Vec::new(), Some(session()));
     assert!(
@@ -152,7 +155,7 @@ fn ctrl(app: &mut App, c: char) -> Vec<Effect> {
 async fn queue_snapshot() {
     let (review, _repo) = fixture_review().await;
     let app = app_for(review, Config::default());
-    assert_eq!(app.screen, Screen::Queue);
+    assert!(!app.in_pane());
     insta::assert_snapshot!("queue", render(&app, 90, 30).backend());
 }
 
@@ -214,10 +217,9 @@ async fn rerun_keeps_decisions_for_unchanged_units() {
 }
 
 /// `charge_order` with statements citing what they say: the added check
-/// (new 9-10), the saved payment (new 12), the dropped receipt (old 10),
-/// and a second opinion that agrees.
+/// (new 9-10), the saved payment (new 12), the dropped receipt (old 10).
 pub(crate) fn cited(review: &mut Review) {
-    use teer::review::model::{LineRef, Risk, SecondOpinion, Side};
+    use teer::review::model::{LineRef, Side};
     let u = review
         .units
         .iter_mut()
@@ -234,11 +236,6 @@ pub(crate) fn cited(review: &mut Review) {
             .map(|(side, line)| LineRef { side, line })
             .collect();
     }
-    u.checks.second = Some(SecondOpinion {
-        risk: Risk::High,
-        verdicts: Vec::new(),
-        missed: Vec::new(),
-    });
 }
 
 #[tokio::test]
@@ -247,35 +244,33 @@ async fn statements_sit_in_the_code_under_the_rows_they_cite() {
     cited(&mut review);
     let mut app = app_for(review, Config::default());
     select(&mut app, "charge_order");
-    // In the unit view, the whole change with every statement in it.
+    // With the focus in the pane, which has the whole of a narrow
+    // screen: the whole change with every statement in it, under the file's
+    // name.
     key(&mut app, 'l');
-    assert_eq!(app.screen, Screen::Unit);
-    // The text alone.
-    app.on_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
-    app.on_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
-    assert!(app.unit.zoom);
-    // A row more than the rest: the file's text starts with the unit's
-    // head line.
+    assert!(app.in_pane());
+    // The code alone: no tile is open.
+    assert!(!app.pane.ask);
     let card = format!("{}", render(&app, 80, 25).backend());
-    insta::assert_snapshot!("unit_view_cites", card);
-    // What the agent wrote sits behind a bar, under a label naming who.
-    assert!(card.contains("\" ┃ agent (haiku, sonnet) "), "{card}");
+    insta::assert_snapshot!("pane_cites", card);
+    // What the agent says the unit does, under why it has its level.
+    assert!(card.contains("\"   high risk "), "{card}");
     assert!(
-        card.contains("\" ┃ Changes how orders are charged."),
+        card.contains("\"   Changes how orders are charged."),
         "{card}"
     );
-    // Each statement sits in a card under the last row it cites, inside
-    // the code's box, and nothing else marks those rows; the removed row
-    // has its old line number, the one the statement cites.
+    // Each statement sits in a card under the last row it cites, and
+    // nothing else marks those rows; the removed row has its old line
+    // number, the one the statement cites.
     for row in [
-        "\" │   9 +     if order.currency not in SUPPORTED:",
-        "\" │  10 +         raise ValueError(\"unsupported currency\")",
-        // Every tool is on here, so the card says the statement's risk.
-        "\" │     ╭ high ──────",
-        "\" │     │ Rejects unsupported currencies. 2 callers don't handle it. │",
-        "\" │  11       result = pay(order)",
-        "\" │  10 -     send_receipt(order)",
-        "\" │     │ No longer sends the receipt email. │",
+        "\"     9 +     if order.currency not in SUPPORTED:",
+        "\"    10 +         raise ValueError(\"unsupported currency\")",
+        // The card says the statement's risk.
+        "\"       ╭ high ──────",
+        "\"       │ Rejects unsupported currencies. 2 callers don't handle it. │",
+        "\"    11       result = pay(order)",
+        "\"    10 -     send_receipt(order)",
+        "\"       │ No longer sends the receipt email. │",
     ] {
         assert!(card.contains(row), "{row}:\n{card}");
     }
@@ -286,7 +281,7 @@ async fn statements_sit_in_the_code_under_the_rows_they_cite() {
         seen.push_str(&format!("{}", render(&app, 80, 24).backend()));
     }
     assert!(
-        seen.contains("\" │     │ Saves the payment on the order"),
+        seen.contains("\"       │ Saves the payment on the order"),
         "{seen}"
     );
 }
@@ -312,7 +307,7 @@ async fn large_reviews_prepare_close_looks_first_and_the_rest_per_file() {
     let mut app = App::new(review, cfg, Keymap::default());
     let effects = app.start(true, None, Vec::new(), Some(session()));
     // Straight into the queue: there is no file overview any more.
-    assert_eq!(app.screen, Screen::Queue);
+    assert!(!app.in_pane());
     let asked = |effects: &[Effect]| -> Vec<String> {
         effects
             .iter()
@@ -326,7 +321,7 @@ async fn large_reviews_prepare_close_looks_first_and_the_rest_per_file() {
     let close: Vec<String> = app
         .order
         .iter()
-        .filter(|&&i| app.level_of(i).level == teer::review::attention::Level::Attention)
+        .filter(|&&i| app.levels[i].level == teer::review::attention::Level::Attention)
         .map(|&i| app.review.units[i].id.clone())
         .collect();
     let first_file = app.selected().unwrap().file.clone();
@@ -375,7 +370,7 @@ async fn starts_on_the_review_without_asking_for_a_session() {
     let mut app = App::new(fresh, Config::default(), Keymap::default());
     let s = SessionRef::fresh("claude", "/work/shop".into());
     let effects = app.start(true, None, Vec::new(), Some(s.clone()));
-    assert_eq!(app.screen, Screen::Queue);
+    assert!(!app.in_pane());
     assert_eq!(app.review.agent_session, Some(s));
     assert!(
         effects
@@ -394,7 +389,7 @@ async fn starts_on_the_review_without_asking_for_a_session() {
         None,
     );
     assert!(effects.is_empty());
-    assert_eq!(app.screen, Screen::Queue);
+    assert!(!app.in_pane());
     assert!(app.review.agent_session.is_none());
     let screen = format!("{}", render(&app, 90, 12).backend());
     assert!(screen.contains("isn't on your PATH"), "{screen}");
@@ -544,7 +539,7 @@ async fn the_flagged_screens_old_keys_do_nothing_in_the_queue() {
         "o", "x", "r", "s", "zz", "gt", "gT", "<tab>", "<s-tab>", "<right>", "<left>", "<space>w",
     ] {
         assert!(v2::press(&mut app, keys).is_empty(), "{keys}");
-        assert_eq!(app.screen, Screen::Queue, "{keys}");
+        assert!(!app.in_pane(), "{keys}");
         assert_eq!(app.overlay, Overlay::None, "{keys}");
         assert_eq!(app.selected().unwrap().symbol, "charge_order", "{keys}");
         assert!(
@@ -574,8 +569,7 @@ async fn gf_opens_the_unit_in_the_editor_at_its_line() {
 async fn reset_clears_every_decision_after_confirming() {
     let (review, _repo) = fixture_review().await;
     let mut app = app_for(review, Config::default());
-    key(&mut app, 'a');
-    v2::press(&mut app, "f<esc>");
+    v2::press(&mut app, "Va");
     assert!(
         app.review
             .units
@@ -628,7 +622,7 @@ async fn the_file_has_the_mark_of_its_most_critical_unit_and_lists_its_units_by_
         text.find(needle)
             .unwrap_or_else(|| panic!("{needle}\n{text}"))
     };
-    // One file, behind the icon of its close look; no box, no title.
+    // One file, behind the bar of its close look; no box, no title.
     assert!(text.contains("\"▌┃ checkout.py "), "{text}");
     for gone in ["Needs a close look", "Worth a look", "Routine", "╭─"] {
         assert!(!text.contains(gone), "{gone}:\n{text}");
@@ -647,10 +641,10 @@ async fn the_file_has_the_mark_of_its_most_critical_unit_and_lists_its_units_by_
     );
     // Start on the file's close look.
     assert_eq!(app.selected().unwrap().symbol, "charge_order");
-    // `za` lists them with the others, behind their icon.
+    // `za` lists them with the others, behind their bar.
     v2::press(&mut app, "za");
     let text = format!("{}", render(&app, 90, 120).backend());
-    assert!(text.contains("○ compute_total ✓"), "{text}");
+    assert!(text.contains("│ compute_total accepted"), "{text}");
     assert!(text.contains("za hides 3 accepted for you"), "{text}");
     assert_eq!(app.selected().unwrap().symbol, "charge_order");
 }
@@ -661,7 +655,8 @@ async fn accepting_a_file_takes_its_pending_units_and_moves_no_row() {
     let (review, _repo) = fixture_review().await;
     let mut app = app_for(review, Config::default());
     let before = symbols(&app);
-    key(&mut app, 'a');
+    // One `a` is one unit: the file's row, selected, is all of them.
+    v2::press(&mut app, "Va");
     assert_eq!(symbols(&app), before);
     for &i in &app.order {
         assert_eq!(app.review.units[i].decision, Decision::Accepted);
@@ -671,7 +666,7 @@ async fn accepting_a_file_takes_its_pending_units_and_moves_no_row() {
     assert_eq!(symbols(&app), before, "rebuilding keeps the order too");
     // Nothing left to decide in it.
     key(&mut app, 'a');
-    assert_eq!(app.status, "Nothing pending in this file.");
+    assert_eq!(app.status, "This unit is accepted already.");
 
     // The row is still there, and still a click target.
     assert_eq!(app.cursor_row(), Some(0));
@@ -707,8 +702,10 @@ async fn all_accepted_says_nothing_is_pending_and_counts_units_accepted_for_you(
     // A flagged unit left over is counted too.
     app.review.units[0].decision = Decision::Investigate;
     let text = screen_text(&app);
-    assert!(text.contains("Nothing pending. :w to finish"), "{text}");
-    assert!(text.contains("1 flagged"), "{text}");
+    assert!(
+        text.contains("Nothing pending · 1 flagged: ␣M sends them"),
+        "{text}"
+    );
 }
 
 #[tokio::test]
@@ -718,20 +715,26 @@ async fn re_deciding_a_unit_overrides_it() {
     assert_eq!(app.selected().unwrap().symbol, "charge_order");
     let charge = app.selected().unwrap().id.clone();
     key(&mut app, 'a');
-    // In the queue `a` and `f` take what is pending; a decided unit is
-    // decided again in its view.
+    // In the queue `a` and `f` are on the unit under the cursor, which
+    // moved on: the next `f` is on the next unit.
+    assert_eq!(app.selected().unwrap().symbol, "old_helper");
     key(&mut app, 'f');
     assert_eq!(decision_of(&app, "charge_order"), Decision::Accepted);
-    v2::in_unit_view(&mut app, &charge, "f");
+    assert_eq!(decision_of(&app, "old_helper"), Decision::Investigate);
+    // Back on the decided unit, a key decides it again.
+    v2::press(&mut app, "2[[");
+    assert_eq!(app.selected().unwrap().symbol, "charge_order");
+    key(&mut app, 'f');
     assert_eq!(decision_of(&app, "charge_order"), Decision::Investigate);
     assert_eq!(
         app.decision_counts(),
-        (6, 1, 0),
+        (3, 2, 2),
         "the 3 accepted for you count"
     );
+    // In its view too.
     v2::in_unit_view(&mut app, &charge, "a");
     assert_eq!(decision_of(&app, "charge_order"), Decision::Accepted);
-    assert_eq!(app.decision_counts(), (7, 0, 0));
+    assert_eq!(app.decision_counts(), (4, 1, 2));
 }
 
 #[tokio::test]
@@ -739,7 +742,7 @@ async fn undo_restores_the_previous_decision_and_the_cursor() {
     let (review, _repo) = fixture_review().await;
     let mut app = app_for(review, Config::default());
     let charge = app.selected().unwrap().id.clone();
-    key(&mut app, 'a'); // the file's four units accepted
+    v2::press(&mut app, "Va"); // the file's four units accepted
     v2::in_unit_view(&mut app, &charge, "f"); // charge_order accepted -> flagged
     assert_eq!(decision_of(&app, "charge_order"), Decision::Investigate);
     key(&mut app, 'u');

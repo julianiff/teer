@@ -1,5 +1,5 @@
 //! The queue's tree on screen: the directory and its files by name, each
-//! file behind its level's icon and followed only by what there is to act
+//! file behind its level's bar and followed only by what there is to act
 //! on; no boxes, no titles, no counts; an always-present pane with the
 //! file's changes, and scrolling and clicks that line up with the rows.
 
@@ -41,6 +41,7 @@ fn unit(i: usize) -> Unit {
         callees: Vec::new(),
         decision: Decision::Pending,
         summary: Some("A summary that must stay out of the list rows".into()),
+        explain: None,
         nbc_reason: None,
         dive: Default::default(),
         accepted_by: None,
@@ -86,14 +87,12 @@ fn app(n: usize) -> App {
         history: Default::default(),
         branch: None,
         cursor: None,
-        mode: None,
+        severity: None,
+        flow: Default::default(),
     };
     let mut app = App::new(review, Config::default(), Keymap::default());
 
     app.rebuild_order();
-    // The tree's geometry alone: the attack-surface card over it is
-    // security_queue.rs's.
-    app.security.enabled = false;
     app
 }
 
@@ -112,7 +111,19 @@ fn row(buf: &Buffer, y: u16) -> String {
 /// The tree's rect on a `buf`-sized screen (header and footer excluded).
 fn list_rect(app: &App, buf: &Buffer) -> Rect {
     let (w, h) = (buf.area.width, buf.area.height);
-    preview::layout_of(app, Rect::new(0, 1, w, h.saturating_sub(2))).0
+    preview::layout_of(app, queue_area(w, h)).0
+}
+
+/// What the tree and the pane share of a `w` x `h` terminal: under the
+/// header and the severity bar (which a terminal with fewer than six rows
+/// for the queue has none of), over the footer.
+fn queue_area(w: u16, h: u16) -> Rect {
+    let rows = h.saturating_sub(2);
+    if rows >= 6 {
+        Rect::new(0, 2, w, rows - 1)
+    } else {
+        Rect::new(0, 1, w, rows)
+    }
 }
 
 /// The screen lines of the tree, cut to its width (the pane may sit beside
@@ -127,7 +138,7 @@ fn list_lines(app: &App, buf: &Buffer) -> Vec<(u16, String)> {
         .collect()
 }
 
-/// The level icon of a file's row under `src` is at this cell: after the
+/// The level bar of a file's row under `src` is at this cell: after the
 /// cursor's bar and the indent.
 const ICON_X: u16 = 3;
 /// Its name starts at this cell.
@@ -165,7 +176,6 @@ fn key(app: &mut App, c: char) {
 }
 
 fn click(app: &mut App, x: u16, y: u16) {
-    app.last_click = None;
     app.on_event(Event::Mouse(MouseEvent {
         kind: MouseEventKind::Up(MouseButton::Left),
         column: x,
@@ -174,13 +184,14 @@ fn click(app: &mut App, x: u16, y: u16) {
     }));
 }
 
-/// The pane rect for a terminal of `w` x `h` (header and footer excluded).
+/// The pane rect for a terminal of `w` x `h` (header, severity bar and
+/// footer excluded).
 fn pane(app: &App, w: u16, h: u16) -> Option<(Rect, preview::Pane)> {
-    preview::layout_of(app, Rect::new(0, 1, w, h.saturating_sub(2))).1
+    preview::layout_of(app, queue_area(w, h)).1
 }
 
 #[test]
-fn the_tree_is_the_directory_and_its_files_by_name_each_behind_its_levels_icon() {
+fn the_tree_is_the_directory_and_its_files_by_name_each_behind_its_levels_bar() {
     for w in [60u16, 80, 120] {
         let mut a = app(12);
         let buf = draw(&a, w, 70);
@@ -191,7 +202,7 @@ fn the_tree_is_the_directory_and_its_files_by_name_each_behind_its_levels_icon()
         assert_eq!(
             lines[..12],
             [
-                " ▾ src",
+                "   src/",
                 "   ┃ file000.rs",
                 "   ┃ file001.rs",
                 // The cursor starts on the first close look.
@@ -212,12 +223,12 @@ fn the_tree_is_the_directory_and_its_files_by_name_each_behind_its_levels_icon()
         for gone in ["╭", "│", "Needs a close look", "Routine", "0/1", "sym0"] {
             assert!(!all.contains(gone), "{w}: {gone}\n{all}");
         }
-        // `za` lists them where the tree has them, behind their own icon.
+        // `za` lists them where the tree has them, behind their own bar.
         common::v2::press(&mut a, "za");
         let buf = draw(&a, w, 70);
         let lines: Vec<String> = list_lines(&a, &buf).into_iter().map(|(_, l)| l).collect();
-        assert_eq!(lines[4], "   ○ file003.rs", "{w}");
-        assert_eq!(lines[12], "   ○ file011.rs", "{w}");
+        assert_eq!(lines[4], "   │ file003.rs", "{w}");
+        assert_eq!(lines[12], "   │ file011.rs", "{w}");
         assert_eq!(lines[14], "   za hides 3 accepted for you", "{w}");
     }
 }
@@ -235,10 +246,7 @@ fn rows_are_exactly_the_trees_width_with_no_edge() {
             let c: Vec<char> = row(&buf, r.y).chars().collect();
             assert!([' ', '▌'].contains(&c[r.x as usize]), "{w}x{h}");
             if i > 0 {
-                assert!(
-                    ['┃', '┃', '┃'].contains(&c[(r.x + ICON_X) as usize]),
-                    "{w}x{h}"
-                );
+                assert!(['┃', '│'].contains(&c[(r.x + ICON_X) as usize]), "{w}x{h}");
             }
             // Beside the pane, the rule that ends the tree comes right
             // after the row.
@@ -251,7 +259,7 @@ fn rows_are_exactly_the_trees_width_with_no_edge() {
 }
 
 #[test]
-fn a_row_is_the_icon_the_name_and_only_what_there_is_to_act_on() {
+fn a_row_is_the_bar_the_name_and_only_what_there_is_to_act_on() {
     for (w, h) in [(60u16, 30u16), (80, 24), (120, 40)] {
         let mut a = app(12);
         a.review.units[0].decision = Decision::Accepted;
@@ -272,19 +280,20 @@ fn a_row_is_the_icon_the_name_and_only_what_there_is_to_act_on() {
                 .iter()
                 .find(|u| u.file == tree[i].path)
                 .unwrap();
-            // The file's name directly after the icon; where it is, the
+            // The file's name directly after the bar; where it is, the
             // tree says, and what is in it, the pane.
             let after: String = line.chars().skip(NAME_X as usize).collect();
             let name = &tree[i].name;
             let want = match u.decision {
-                Decision::Investigate => format!("{name} ⚑"),
+                Decision::Investigate => format!("{name} flagged"),
                 _ => name.clone(),
             };
             assert_eq!(after.trim_end(), want, "{w}x{h}: {line:?}");
-            for gone in ["sym", "src/", "summary", "caller", "agent", "✓", ":1"] {
+            for gone in ["sym", "src/", "summary", "caller", "agent", ":1"] {
                 assert!(!line.contains(gone), "{w}x{h}: {gone} in {line:?}");
             }
-            for state in ["pending", "accepted", "flagged"] {
+            // Only a flag has its word (checked with the name above).
+            for state in ["pending", "accepted"] {
                 assert!(!line.contains(state), "{w}x{h}: {state} in {line:?}");
             }
         }
@@ -311,7 +320,7 @@ fn a_flagged_file_has_its_flag_and_one_with_nothing_left_to_do_is_grey() {
     assert_eq!(flagged.fg, pending.fg);
     let flag = NAME_X + "file004.rs ".len() as u16;
     assert_eq!(cell(4, flag).fg, a.theme.badge_investigate().fg);
-    // Accepted: its icon steps back with its name.
+    // Accepted: its bar steps back with its name.
     assert_eq!(accepted.fg, muted);
     assert_eq!(cell(0, ICON_X).fg, muted);
     // A close look that waits keeps its colour, a routine file has none.
@@ -360,7 +369,9 @@ fn the_cursor_stays_visible_on_every_row_it_moves_to() {
             let at = a.cursor_row().unwrap();
             assert_eq!(marked.len(), 1, "{dir} {at} at {w}x{h}\n{lines:?}");
             let name = a.rows()[at].name.clone();
-            assert!(marked[0].ends_with(&name), "{dir} {name} at {w}x{h}");
+            // A directory's row ends its name with `/`.
+            let row = marked[0].strip_suffix('/').unwrap_or(marked[0]);
+            assert!(row.ends_with(&name), "{dir} {name} at {w}x{h}");
         };
         check(&mut a, "start");
         for _ in 0..n {

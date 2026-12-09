@@ -13,7 +13,7 @@ use teer::keymap::{Action, Keymap, Trigger};
 use teer::review::model::{
     Change, Decision, Marker, Prep, Range, Review, Risk, Unit, UnitKind, UnitStatus,
 };
-use teer::session::app::{Overlay, Screen};
+use teer::session::app::Overlay;
 use teer::tui::app::App;
 use teer::tui::{slim, ui};
 
@@ -35,6 +35,7 @@ fn unit(i: usize) -> Unit {
         callees: Vec::new(),
         decision: Decision::Pending,
         summary: Some("Does a thing".into()),
+        explain: None,
         nbc_reason: None,
         dive: Default::default(),
         accepted_by: None,
@@ -78,7 +79,8 @@ fn app_of(units: Vec<Unit>) -> App {
         history: Default::default(),
         branch: None,
         cursor: None,
-        mode: None,
+        severity: None,
+        flow: Default::default(),
     };
     let mut app = App::new(review, Config::default(), Keymap::default());
 
@@ -180,7 +182,7 @@ fn empty_review_renders_and_handles_every_key() {
         common::v2::press(&mut a, &keys);
         render(&a, 80, 24);
         a.overlay = Overlay::None;
-        a.screen = Screen::Queue;
+        a.leave_pane();
     }
     for code in [
         KeyCode::Down,
@@ -394,12 +396,11 @@ fn scrolling_keeps_the_selected_row_visible() {
         let check = |a: &App, dir: &str| {
             let t = render(a, w, h);
             let s = text(&t);
-            // A file's row, or at the top the directory's.
-            let name = format!(" {} ", a.rows()[a.cursor_row().unwrap()].name);
-            let rows = s
-                .lines()
-                .filter(|l| l.contains('▌') && l.contains(&name))
-                .count();
+            // A file's row, or at the top the directory's (`src/`).
+            let name = format!(" {}", a.rows()[a.cursor_row().unwrap()].name);
+            let ends =
+                |l: &str| l.contains(&format!("{name} ")) || l.contains(&format!("{name}/ "));
+            let rows = s.lines().filter(|l| l.contains('▌') && ends(l)).count();
             assert_eq!(rows, 1, "{dir} {name} at {w}x{h}: row missing\n{s}");
         };
         check(&a, "initial");

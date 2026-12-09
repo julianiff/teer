@@ -73,7 +73,7 @@ It must contain:
 
 4. **Unit state.** How pending, accepted, flagged, needs-fix and notes are stored, persisted and restored between runs.
 
-5. **Prepare pipeline.** Where split, level, explain and check run, and where the level and the `$ ⚠ ≠` marks are decided.
+5. **Prepare pipeline.** Where split, level, explain and check run, and where the level and the `$ ≠` marks are decided.
 
 6. **Agent integration.** How notes are handed to Claude Code or Codex, how `--session` is used, and how re-runs and "only changed units come back" work.
 
@@ -137,7 +137,6 @@ All input goes through one keymap module that turns key sequences into named act
 | `gf` | `goto.editor` | queue, unit | open `$EDITOR` at the unit's first changed line |
 | `za` | `toggle.auto_accepted` | queue | show or hide units accepted for you |
 | `<space>t` | `tool.tests` | queue, unit | tests that cover this unit |
-| `<space>r` | `tool.run_old_new` | queue, unit | run old and new side by side in the sandbox |
 | `<space>v` | `tool.diagram` | queue, unit | diagram of the change |
 | `<space>c` | `tool.history` | queue, unit | commits and PR description |
 | `<space>n` | `tool.notes` | queue, unit | every note in one list |
@@ -183,27 +182,26 @@ The pipeline keeps its four steps. Two things change: units with no behavior cha
 
 **Levels.** Keep the four internal levels, but the UI shows three: ▲ look closely, ◆ worth a look, ● routine. ○ units (formatting, comments, renames) are set to `accepted` with `by: auto` and hidden from the queue by default.
 
-- Auto-accept only when the level is ○ **and** the second model did not dispute it. A disputed ○ goes up to ● like today.
+- Auto-accept only when the level is ○.
 
 - Add a config key `auto_accept = "none" | "no_behavior_change"`, default `no_behavior_change`.
 
 - Auto-accepted units count as accepted for finishing. `u` on one reverts it to pending.
 
-**Reasons instead of marks.** Replace the `$ ⚠ ≠` glyphs with a `reasons` list on each unit, each a short sentence shown in the unit view under "Why this level":
+**Reasons instead of marks.** Replace the `$ ≠` glyphs with a `reasons` list on each unit, each a short sentence shown in the unit view under "Why this level":
 
 | v1 mark | Reason text (example) |
 | --- | --- |
 | `$` | Expensive to undo: changes the `orders` table schema. |
-| `⚠` | The second model disputes this: "the retry wasn't removed, it moved to `client.ts`". |
 | `≠` | Not mentioned in the commits or PR description. |
 
-Keep the ⚠ glyph in the queue row only, since a dispute is worth seeing before opening a unit. Remove `$` and `≠` from the queue.
+Remove `$` and `≠` from the queue.
 
 **Queue order.** Sort by level (▲, ◆, ●), then callers before callees inside a file, then by file path. The first unit shown is the first pending ▲.
 
 `--json` output gains `reasons` and `accepted_by`; keep the old fields for one release.
 
-Tests: auto-accept on and off, a disputed ○, reason generation for each mark, and sort order.
+Tests: auto-accept on and off, reason generation for each mark, and sort order.
 
 ## Phase 4: the queue
 
@@ -213,7 +211,7 @@ The queue replaces the list, swipe and history screens as the screen teer opens 
 
 - Header: what is being reviewed ("your changes", "feature/refunds since main, 6 commits", "PR #482 by ana"), plus one line of the change summary. `<space>c` opens the full history.
 
-- Rows grouped by level, then file. Each row: level glyph, file path, unit name, state (pending, accepted, flagged + the first 40 characters of the note), and ⚠ when disputed.
+- Rows grouped by level, then file. Each row: level glyph, file path, unit name, state (pending, accepted, flagged + the first 40 characters of the note).
 
 - One line at the bottom of the list when units were auto-accepted: "14 units accepted for you, za shows them".
 
@@ -253,7 +251,6 @@ The unit view replaces the flagged screen and works on any unit, not just flagge
 
 4. **What to do about it:** today's recommendation (`n` on the flagged screen), generated when the unit opens.
 
-5. **Second model:** today's disagreement tile (`x`), shown only when the unit is disputed.
 
 **Prefetching.** Start generating the recommendation for the first three pending ▲ and ◆ units as soon as the queue opens, and for the next pending unit whenever one is opened. Cache results per unit and content hash. With `--no-agent`, sections 4 and 5 are hidden.
 
@@ -261,7 +258,7 @@ The unit view replaces the flagged screen and works on any unit, not just flagge
 
 **Go-to.** `gd` jumps to the unit that defines the symbol under the cursor if it's in the review; otherwise it shows the definition read-only. `gr` lists callers that are in the review. `gf` opens `$EDITOR` at the first changed line.
 
-**Leader tools.** `<space>t` tests, `<space>r` run old vs new in the sandbox, `<space>v` diagram, and `gx` inside the diagram opens it in the browser (add it to the keymap as `goto.browser`, like Neovim's open-URL key). These are today's `c`, `t` and `v` tiles, moved behind the leader and shown as panels under the diff, one at a time. `<space>` alone shows a hint listing them.
+**Leader tools.** `<space>t` tests, `<space>v` diagram, and `gx` inside the diagram opens it in the browser (add it to the keymap as `goto.browser`, like Neovim's open-URL key). These are today's `c`, `t` and `v` tiles, moved behind the leader and shown as panels under the diff, one at a time. `<space>` alone shows a hint listing them.
 
 **Deciding here.** `a`, `f`, `A`, `F`, `u` and `.` work as in the queue. After `a` or `f`, the view moves to the next pending unit and stays in the unit view. `n`/`N` do the same without deciding.
 

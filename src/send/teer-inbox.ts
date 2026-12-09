@@ -1,7 +1,7 @@
 /**
  * teer-inbox: lets teer, the terminal code-review tool, send this pi
  * session a message (a review tile's result, for the agent to apply).
- * teer installed this file (`s` in teer's unit view); delete it to stop.
+ * teer installed this file (`s` on teer's ask tile); delete it to stop.
  *
  * On session start it listens on a Unix socket only you can reach
  * (<tmpdir>/teer-pi-<uid>/<pid>.sock, in a 0700 folder) and registers it,

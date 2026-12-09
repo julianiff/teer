@@ -15,7 +15,7 @@ use ratatui::buffer::Buffer;
 use teer::config::Config;
 use teer::keymap::Keymap;
 use teer::review::model::{Decision, Prep, Range, Review, Unit, UnitKind, UnitStatus};
-use teer::session::app::{Effect, Overlay, Screen};
+use teer::session::app::{Effect, Overlay};
 use teer::tui::app::App;
 use teer::tui::ui;
 
@@ -40,6 +40,7 @@ fn unit(i: usize) -> Unit {
         callees: Vec::new(),
         decision: Decision::Pending,
         summary: Some("summary".into()),
+        explain: None,
         nbc_reason: None,
         dive: Default::default(),
         accepted_by: None,
@@ -85,7 +86,8 @@ fn app_with(n: usize, cfg: Config, keys: Keymap) -> App {
         history: Default::default(),
         branch: None,
         cursor: None,
-        mode: None,
+        severity: None,
+        flow: Default::default(),
     };
     App::new(review, cfg, keys)
 }
@@ -125,10 +127,6 @@ fn key(app: &mut App, c: char) -> Vec<Effect> {
 /// Type `k` in Neovim notation (`:e!<cr>`).
 fn keys(app: &mut App, k: &str) -> Vec<Effect> {
     common::v2::press(app, k)
-}
-
-fn shift_a(app: &mut App) -> Vec<Effect> {
-    press(app, KeyCode::Char('A'), KeyModifiers::SHIFT)
 }
 
 fn decisions(a: &App) -> Vec<Decision> {
@@ -227,7 +225,7 @@ fn not_while_a_unit_is_flagged_and_never_a_sheet_at_launch() {
         u.decision = Decision::Accepted;
     }
     b.start(false, None, Vec::new(), None);
-    assert_eq!(b.screen, Screen::Queue);
+    assert!(!b.in_pane());
     assert_eq!(b.overlay, Overlay::None);
 }
 
@@ -318,7 +316,7 @@ fn keys_in_the_sheet_never_decide_or_move_the_list() {
         assert_eq!(a.sel, sel, "{c}");
         assert_eq!(decisions(&a), before, "{c}");
         assert_eq!(a.review.history.undo.len(), n, "{c} must not undo");
-        assert_eq!(a.screen, Screen::Queue, "{c}");
+        assert!(!a.in_pane(), "{c}");
     }
     // A click outside its keys does nothing either.
     let mut a = all_but_last();
@@ -327,15 +325,6 @@ fn keys_in_the_sheet_never_decide_or_move_the_list() {
     draw(&a, 80, 24);
     assert!(mouse_up(&mut a).is_empty());
     assert!(a.all_reviewed());
-    // `A` on what is left accepts it at once and finishes.
-    let mut b = all_but_last();
-    b.sel = b
-        .order
-        .iter()
-        .position(|&i| b.review.units[i].decision == Decision::Pending)
-        .unwrap();
-    shift_a(&mut b);
-    assert!(says_done(&b), "{}", bar(&b));
 }
 
 #[test]

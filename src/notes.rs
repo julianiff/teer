@@ -1,15 +1,11 @@
 //! The reviewer's notes, one per unit (`i`), taken out of teer: as Markdown
-//! for the clipboard and `teer notes`, and as the first message of a Claude
-//! Code or Codex session that works through them (the `:w` sheet). Under a
-//! flagged unit's note, what the security lens found in it: its standing
-//! findings with their paths, and its facts that need a close look. Under
+//! for `teer notes`, and with the flagged units that go to the reviewer's
+//! agent (`<space>M`). Under
 //! a unit with a proposed change not put in yet, its hunks as diffs.
 
 use crate::fix::{HunkState, Proposal, ProposedHunk, Reason};
 use crate::review::diff::{self, Kind};
 use crate::review::model::{Decision, DiveKind, Review, Unit};
-use crate::security::Weight;
-use crate::security::order::{class_name, fact_place, facts_from, one_line, path_text, standing};
 use crate::util::sanitize;
 
 /// Most diff rows quoted per note.
@@ -48,33 +44,13 @@ pub fn proposal(u: &Unit) -> Option<&Proposal> {
     u.dive.results.get(&DiveKind::Fix)?.proposal.as_ref()
 }
 
-/// The proposals on `u`: its proposed change, then its inserts (improve
-/// mode), each with its kind.
-pub fn proposals(u: &Unit) -> Vec<(DiveKind, &Proposal)> {
-    [DiveKind::Fix, DiveKind::Improve]
-        .into_iter()
-        .filter_map(|k| Some((k, u.dive.results.get(&k)?.proposal.as_ref()?)))
-        .collect()
-}
-
-/// The hunks of `u`'s proposals that go out with the notes
-/// ([`goes_out`]).
+/// The hunks of `u`'s proposed change that go out with the notes: those
+/// not put in.
 pub fn unapplied(u: &Unit) -> Vec<&ProposedHunk> {
-    proposals(u)
+    proposal(u)
         .into_iter()
-        .flat_map(|(k, p)| p.hunks.iter().filter(move |h| goes_out(k, h.state)))
+        .flat_map(|p| p.hunks.iter().filter(|h| h.state != HunkState::Applied))
         .collect()
-}
-
-/// Does a hunk in state `s` of a proposal of `kind` go out with the notes
-/// (and as a suggestion on a pull request)? Of a proposed change, the
-/// hunks not put in; of the inserts, only those marked to add. Suggested
-/// ones go either way.
-pub fn goes_out(kind: DiveKind, s: HunkState) -> bool {
-    match kind {
-        DiveKind::Improve => matches!(s, HunkState::Picked | HunkState::Suggested),
-        _ => matches!(s, HunkState::Proposed | HunkState::Suggested),
-    }
 }
 
 /// "1 note", "2 notes and 1 flagged unit without one", "1 note and 1
@@ -192,60 +168,36 @@ pub fn fence<S: AsRef<str>>(lines: &[S]) -> String {
     "`".repeat(longest.max(2) + 1)
 }
 
-/// What a proposed change answers, in a few words: `the finding "…"
-/// (high)`, `the note`, `the advice`.
+/// What a proposed change answers, in a few words: `the note`, `the
+/// advice`.
 pub fn answers(reason: &Reason) -> String {
     match reason {
-        Reason::Finding {
-            title, severity, ..
-        } => format!("the finding \"{}\" ({})", one_line(title), severity.word()),
         Reason::Note => "the note".into(),
+        Reason::Statements => "what teer found".into(),
         Reason::Advice => "the advice".into(),
-        Reason::Improve => "what would make it better".into(),
+        Reason::Flagged => "the flag".into(),
     }
 }
 
 /// What a unit's notes say about its proposed change, as a Markdown list
-/// under a "Proposed change" line: what it answers, what it does, the
-/// second model's word when it has one, then each hunk not put in yet
+/// under a "Proposed change" line: what it answers, what it does, then
+/// each hunk not put in yet
 /// ([`unapplied`]) with its state and why, its diff under it. Empty
 /// without such hunks.
 pub fn proposed(u: &Unit) -> String {
-    proposals(u)
-        .into_iter()
-        .map(|(kind, p)| proposed_section(kind, p))
-        .collect()
-}
-
-/// One proposal's part of [`proposed`]: under "Proposed change", or
-/// "Inserts" for improve mode's. Empty without hunks not put in.
-fn proposed_section(kind: DiveKind, p: &Proposal) -> String {
-    let hunks: Vec<&ProposedHunk> = p.hunks.iter().filter(|h| goes_out(kind, h.state)).collect();
-    if hunks.is_empty() {
+    let hunks = unapplied(u);
+    let Some(p) = proposal(u).filter(|_| !hunks.is_empty()) else {
         return String::new();
-    }
-    let title = if kind == DiveKind::Improve {
-        "Inserts"
-    } else {
-        "Proposed change"
     };
-    let mut out = format!("\n**{title}**\n\n");
+    let mut out = String::from("\n**Proposed change**\n\n");
     out.push_str(&format!("- answers: {}\n", answers(&p.reason)));
     let summary = one_line(&p.summary);
     if !summary.is_empty() {
         out.push_str(&format!("- what it does: {summary}\n"));
     }
-    if let Some(s) = &p.second {
-        let word = if s.agree { "agrees" } else { "disagrees" };
-        match one_line(&s.why) {
-            why if why.is_empty() => out.push_str(&format!("- check: {word}\n")),
-            why => out.push_str(&format!("- check: {word}: {why}\n")),
-        }
-    }
     for h in hunks {
         let state = match h.state {
             HunkState::Suggested => "suggested",
-            HunkState::Picked => "to add",
             _ => "proposed",
         };
         match one_line(&h.why) {
@@ -263,50 +215,19 @@ fn proposed_section(kind: DiveKind, p: &Proposal) -> String {
     out
 }
 
-/// What a flagged unit's notes say about its security, as a Markdown
-/// list under a "Security" line: each standing finding with its severity
-/// and class, its path from where the input enters to where it does harm,
-/// what is missing on it and how it is exploited; then each fact that
-/// needs a close look, on one line. Empty when the unit isn't flagged or
-/// has neither.
-pub fn security(u: &Unit) -> String {
-    if u.decision != Decision::Investigate {
-        return String::new();
-    }
-    let findings = standing(u);
-    let facts = facts_from(u, Weight::Attention);
-    if findings.is_empty() && facts.is_empty() {
-        return String::new();
-    }
-    let code = |s: &str| format!("`{}`", s.replace('`', "'"));
-    let mut out = String::from("\n**Security**\n\n");
-    for f in findings {
-        out.push_str(&format!(
-            "- **{} · {}**: {}\n  - path: {}\n  - missing: {}\n  - exploit: {}\n",
-            f.severity.word(),
-            class_name(f.class),
-            one_line(&f.title),
-            code(&path_text(f)),
-            one_line(&f.missing),
-            one_line(&f.exploit),
-        ));
-    }
-    for f in facts {
-        out.push_str(&format!(
-            "- **{}** (found by teer, {}): {}\n",
-            class_name(f.class),
-            code(&fact_place(u, f)),
-            one_line(&f.text),
-        ));
-    }
-    out
+/// `text` on one line: control characters and runs of blanks become one
+/// space. For what the agent wrote.
+pub(crate) fn one_line(text: &str) -> String {
+    sanitize(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The notes as Markdown: what the review is of, then for each note where
 /// it is, the change it is about as a diff, and the note. A flagged unit
-/// without a note is listed too, saying so. Under a flagged unit, what the
-/// security lens found ([`security`]); under a unit with a proposed change
-/// not put in yet, its hunks ([`proposed`]). Empty without notes, flags or
+/// without a note is listed too, saying so. Under a unit with a proposed
+/// change not put in yet, its hunks ([`proposed`]). Empty without notes, flags or
 /// proposed changes.
 pub fn markdown(review: &Review) -> String {
     let units = listed(review);
@@ -334,7 +255,6 @@ pub fn markdown(review: &Review) -> String {
         for l in u.dive.note.trim().lines() {
             out.push_str(&format!("> {}\n", sanitize(l)));
         }
-        out.push_str(&security(u));
         // Its own blank line first, unless one is there.
         let fix = proposed(u);
         if out.ends_with("\n\n") {
@@ -346,35 +266,72 @@ pub fn markdown(review: &Review) -> String {
     out
 }
 
-/// The first message for a Claude Code or Codex session that works
-/// through the notes. Empty without notes. With security findings or facts
-/// under a note, a word on what they are and what to do with them; with a
-/// proposed change, to put it in.
-pub fn agent_prompt(review: &Review) -> String {
-    let notes = markdown(review);
-    if notes.is_empty() {
-        return notes;
+/// The findings of a fix round as Markdown: for each unit where it is,
+/// its change as a diff, what teer found (`found`: the reasons for its
+/// level), the reviewer's note, and the change proposed for it. Empty without units.
+pub fn findings(review: &Review, found: &[(&Unit, Vec<String>)]) -> String {
+    if found.is_empty() {
+        return String::new();
     }
-    let listed = listed(review);
-    let lens = if listed.iter().any(|u| !security(u).is_empty()) {
-        "\n\nUnder some notes, a Security list says what teer's security lens found in that unit: \
-findings with the path from where the input enters to where it does harm, and facts teer read from \
-the code. Close the hole each one describes, or say why it can't happen there."
-    } else {
-        ""
-    };
-    let fix = if listed.iter().any(|u| !proposed(u).is_empty()) {
-        "\n\nWhere a change is proposed, put it in unless you see a reason not to, and say why if \
+    let n = found.len();
+    let mut out = format!(
+        "# Review findings\n\n{n} finding{} on {}.\n",
+        if n == 1 { "" } else { "s" },
+        scope(review)
+    );
+    for (u, reasons) in found {
+        let symbol = sanitize(&u.symbol).replace('`', "'");
+        out.push_str(&format!("\n## {} · `{symbol}`\n\n", place(u)));
+        if let Some(h) = hunk(review, u) {
+            out.push_str(&h);
+            out.push_str("\n\n");
+        }
+        if !reasons.is_empty() {
+            out.push_str("**Found**\n\n");
+            for r in reasons {
+                out.push_str(&format!("- {}\n", one_line(r)));
+            }
+        }
+        if !u.dive.note.trim().is_empty() {
+            out.push_str("\n**My note**\n\n");
+            for l in u.dive.note.trim().lines() {
+                out.push_str(&format!("> {}\n", sanitize(l)));
+            }
+        }
+        let fix = proposed(u);
+        if out.ends_with("\n\n") {
+            out.push_str(fix.strip_prefix('\n').unwrap_or(&fix));
+        } else {
+            out.push_str(&fix);
+        }
+    }
+    out
+}
+
+/// The message of fix round `round` for an agent session: what to do with
+/// the findings, then [`findings`]. Empty without units.
+pub fn findings_prompt(review: &Review, found: &[(&Unit, Vec<String>)], round: u32) -> String {
+    let body = findings(review, found);
+    if body.is_empty() {
+        return body;
+    }
+    let fix = if found.iter().any(|(u, _)| !proposed(u).is_empty()) {
+        " Where a change is proposed, put it in unless you see a reason not to, and say why if \
 you don't."
     } else {
         ""
     };
+    let again = if round > 1 {
+        format!(" This is round {round}: teer checked your last changes and these are still open.")
+    } else {
+        String::new()
+    };
     format!(
-        "These are my review notes, written in teer. Each one names the code it is about.\n\n\
-Work through them one by one. Where a note asks for a change, make it; where it asks a question \
-or you disagree, answer it instead of changing the code. A unit flagged without a note is one I \
-found something wrong with: look at it and say what you found before changing it. Leave code that \
-no note is about alone. At the end, list each note with what you did.{lens}{fix}\n\n{notes}"
+        "These are the findings of my review, made in teer. Each one names the code it is about.\
+{again}\n\nFix them one by one. Where a note of mine asks for something, do that; where you \
+disagree with a finding, say why instead of changing the code.{fix} Leave code that no finding is \
+about alone. Keep each change small. At the end, list each finding with what you did. teer checks \
+the changed code again when you are done.\n\n{body}"
     )
 }
 
@@ -482,14 +439,6 @@ mod tests {
             md.contains("_The code changed after this note was written"),
             "{md}"
         );
-    }
-
-    #[test]
-    fn the_prompt_asks_to_work_through_the_notes() {
-        let p = agent_prompt(&review(vec![unit("a", 1, "check")]));
-        assert!(p.starts_with("These are my review notes"), "{p}");
-        assert!(p.contains("# Review notes"), "{p}");
-        assert_eq!(agent_prompt(&review(vec![])), "");
     }
 
     #[test]

@@ -1,9 +1,8 @@
 //! What the author says a change is for: the commits between base and head,
 //! with the lines each one touched so units can be matched to them, and for
-//! a pull request its title and description (fetched in `pr`). Also how a
-//! commit subject reads: its conventional-commit type and the tickets it
-//! names. All of it is written by the change's author, so it is untrusted:
-//! sanitised when read, and only ever shown or quoted as data.
+//! a pull request its title and description (fetched in `pr`). All of it is
+//! written by the change's author, so it is untrusted: sanitised when read,
+//! and only ever shown or quoted as data.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -468,7 +467,7 @@ impl Review {
             let subjects: Vec<String> = self
                 .commits_of(u)
                 .into_iter()
-                .filter(|c| !tag(c).minor)
+                .filter(|c| !minor(c))
                 .map(|c| c.subject.clone())
                 .collect();
             if !subjects.is_empty() {
@@ -531,153 +530,13 @@ impl Brief {
 
 // ----------------------------------------------------------- subjects
 
-/// Conventional-commit types teer recognises.
-const TYPES: [&str; 11] = [
-    "feat", "fix", "refactor", "chore", "docs", "test", "perf", "build", "ci", "style", "revert",
-];
-
-/// How a commit subject reads.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Tag {
-    /// The conventional-commit type, or `fixup`, `squash`, `amend`, `merge`.
-    pub label: Option<String>,
-    /// The subject without the prefix that gave the label (a scope stays, as `scope: …`).
-    pub subject: String,
-    /// A fixup, squash or merge commit: not part of the story.
-    pub minor: bool,
-    /// `type!:`, a breaking change.
-    pub breaking: bool,
-}
-
-/// The label and subject of `c`.
-pub fn tag(c: &Commit) -> Tag {
+/// A fixup, squash, amend or merge commit: not part of the story.
+pub fn minor(c: &Commit) -> bool {
     let s = c.subject.trim();
-    let tagged = |label: &str, subject: &str, minor: bool, breaking: bool| Tag {
-        label: Some(label.to_string()),
-        subject: subject.trim().to_string(),
-        minor,
-        breaking,
-    };
-    for (prefix, label) in [
-        ("fixup! ", "fixup"),
-        ("squash! ", "squash"),
-        ("amend! ", "amend"),
-    ] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            return tagged(label, rest, true, false);
-        }
-    }
-    if c.merge || s.starts_with("Merge ") {
-        return tagged("merge", s, true, false);
-    }
-    if s.starts_with("Revert \"") {
-        return tagged("revert", s, false, false);
-    }
-    if let Some((head, rest)) = s.split_once(": ") {
-        let (head, breaking) = match head.strip_suffix('!') {
-            Some(h) => (h, true),
-            None => (head, false),
-        };
-        let (ty, scope) = match head.split_once('(') {
-            Some((t, sc)) => (t, sc.strip_suffix(')')),
-            None => (head, Some("")),
-        };
-        let ty = ty.to_ascii_lowercase();
-        if let Some(scope) = scope
-            && TYPES.contains(&ty.as_str())
-            && !scope.contains(['(', ')', ' '])
-        {
-            let subject = if scope.is_empty() {
-                rest.to_string()
-            } else {
-                format!("{scope}: {rest}")
-            };
-            return tagged(&ty, &subject, false, breaking);
-        }
-    }
-    Tag {
-        label: None,
-        subject: s.to_string(),
-        minor: false,
-        breaking: false,
-    }
-}
-
-/// Byte ranges of ticket references in `text`: `ABC-123` (a capital letter,
-/// capitals or digits, a dash and digits; `UTF-8` and the like aside) and `#123`.
-pub fn tickets(text: &str) -> Vec<(usize, usize)> {
-    let b = text.as_bytes();
-    let word_end = |k: usize| k == b.len() || !b[k].is_ascii_alphanumeric();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        let starts = i == 0 || !b[i - 1].is_ascii_alphanumeric();
-        if starts && b[i] == b'#' {
-            let mut j = i + 1;
-            while j < b.len() && b[j].is_ascii_digit() {
-                j += 1;
-            }
-            if j > i + 1 && word_end(j) {
-                out.push((i, j));
-                i = j;
-                continue;
-            }
-        }
-        if starts && b[i].is_ascii_uppercase() {
-            let mut j = i + 1;
-            while j < b.len() && (b[j].is_ascii_uppercase() || b[j].is_ascii_digit()) {
-                j += 1;
-            }
-            let key = &text[i..j];
-            if j - i >= 2 && j < b.len() && b[j] == b'-' && !["UTF", "SHA", "ISO"].contains(&key) {
-                let mut k = j + 1;
-                while k < b.len() && b[k].is_ascii_digit() {
-                    k += 1;
-                }
-                if k > j + 1 && word_end(k) {
-                    out.push((i, k));
-                    i = k;
-                    continue;
-                }
-            }
-        }
-        i += 1;
-    }
-    out
-}
-
-/// What the header says about the change: a title (the PR's, or the only
-/// commit's subject, or `N commits`), an author, and its size.
-pub fn headline(review: &Review) -> (Option<String>, Option<String>, Option<DiffSize>) {
-    let i = &review.intent;
-    if let Some(m) = &i.pr {
-        let author = (!m.author.is_empty()).then(|| format!("@{}", m.author));
-        return (Some(m.title.clone()), author, Some(m.size));
-    }
-    let title = match i.commits.len() {
-        0 => None,
-        1 => Some(i.commits[0].subject.clone()),
-        n => Some(format!("{n} commits")),
-    };
-    let mut authors: Vec<&str> = i.commits.iter().map(|c| c.author.as_str()).collect();
-    authors.sort();
-    authors.dedup();
-    let author = match authors[..] {
-        [one] if !one.is_empty() => Some(one.to_string()),
-        _ => None,
-    };
-    (title, author, i.size)
-}
-
-/// `+145 −44 · 13 files`.
-pub fn size_text(s: DiffSize) -> String {
-    format!(
-        "+{} −{} · {} file{}",
-        s.additions,
-        s.deletions,
-        s.files,
-        if s.files == 1 { "" } else { "s" }
-    )
+    c.merge
+        || ["fixup! ", "squash! ", "amend! ", "Merge "]
+            .iter()
+            .any(|p| s.starts_with(p))
 }
 
 #[cfg(test)]
@@ -749,32 +608,22 @@ mod tests {
     }
 
     #[test]
-    fn subjects_get_their_type() {
-        let t = tag(&commit("feat(api)!: add batching"));
-        assert_eq!(t.label.as_deref(), Some("feat"));
-        assert_eq!(t.subject, "api: add batching");
-        assert!(t.breaking && !t.minor);
-        assert_eq!(tag(&commit("Fix: typo")).label.as_deref(), Some("fix"));
-        assert_eq!(
-            tag(&commit("fixup! Batch withdraw.")).label.as_deref(),
-            Some("fixup")
-        );
-        assert!(tag(&commit("squash! x")).minor);
-        assert!(tag(&commit("Merge branch 'main' into x")).minor);
-        let plain = tag(&commit("Batch withdraw."));
-        assert_eq!(
-            (plain.label, plain.subject.as_str()),
-            (None, "Batch withdraw.")
-        );
-        assert_eq!(tag(&commit("Note: not a type")).label, None);
-        assert_eq!(tag(&commit("feat(a b): no")).label, None);
-    }
-
-    #[test]
-    fn tickets_are_found() {
-        let s = "[MD-732] Fix ABC-123 and #45, not UTF-8 or abc-1 or x#9";
-        let found: Vec<&str> = tickets(s).into_iter().map(|(a, b)| &s[a..b]).collect();
-        assert_eq!(found, ["MD-732", "ABC-123", "#45"]);
-        assert!(tickets("éé #7").len() == 1);
+    fn fixups_and_merges_are_minor() {
+        for subject in [
+            "fixup! Batch withdraw.",
+            "squash! x",
+            "amend! x",
+            "Merge branch 'main' into x",
+        ] {
+            assert!(minor(&commit(subject)), "{subject}");
+        }
+        for subject in ["Batch withdraw.", "feat(api)!: add batching", "Fix: typo"] {
+            assert!(!minor(&commit(subject)), "{subject}");
+        }
+        let merge = Commit {
+            merge: true,
+            ..commit("Batch withdraw.")
+        };
+        assert!(minor(&merge));
     }
 }

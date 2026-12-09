@@ -1,8 +1,7 @@
 //! The queue's behavior (v2 Phase 4), typed in Neovim notation through
 //! `App::on_key` on a synthetic review: where it opens, auto-advance, the
-//! note line of `f`, `F` and a selection, `A`/`F` on the file's pending
-//! units, counts, undo and redo of file actions with their notes, and
-//! resuming where the review was left. Drawing is `v2_queue`'s.
+//! note line of `f` and a selection, counts, undo, and resuming where the
+//! review was left. Drawing is `v2_queue`'s.
 
 use crate::common;
 
@@ -13,7 +12,7 @@ use teer::keymap::Keymap;
 use teer::review::model::{Change, Decision, Marker, Prep, Review, Risk, Unit, UnitStatus};
 use teer::review::prepare::PrepareEvent;
 use teer::review::store;
-use teer::session::app::{AppEvent, Effect, Overlay, Screen};
+use teer::session::app::{AppEvent, Effect, Overlay};
 
 use Decision::{Accepted as A, Investigate as F, Pending as P};
 
@@ -58,13 +57,13 @@ fn load(r: &Review) -> Review {
 #[test]
 fn teer_opens_on_the_queue_on_the_tree_of_the_files() {
     let d = Driver::new(6);
-    assert_eq!(d.screen(), Screen::Queue);
+    assert!(!d.in_pane());
     let names: Vec<String> = d.app.rows().into_iter().map(|r| r.name).collect();
     assert_eq!(names, ["f0.rs", "f1.rs"]);
     assert_eq!(d.app.cursor_row(), Some(0));
 }
 
-/// Unit `u{i}` in `file`, removed while something still calls it: ┃.
+/// Unit `u{i}` in `file`, removed while something still calls it: •.
 fn close_look(i: usize, file: &str) -> Unit {
     let mut u = unit(i, file);
     u.status = UnitStatus::Removed;
@@ -90,15 +89,15 @@ fn l_opens_the_unit_view_on_any_unit() {
     let mut d = Driver::new(6);
     decide(&mut d, &[A, F]);
     for (pos, key) in [(0, "l"), (1, "<cr>"), (2, "l")] {
-        d.app.screen = Screen::Queue;
+        d.app.leave_pane();
         d.select(pos);
         d.keys(key);
-        assert_eq!(d.screen(), Screen::Unit, "{key} on row {pos}");
+        assert!(d.in_pane(), "{key} on row {pos}");
     }
     // `s` was the v1 list's way into swipe; the queue has none.
-    d.app.screen = Screen::Queue;
+    d.app.leave_pane();
     d.keys("s");
-    assert_eq!(d.screen(), Screen::Queue);
+    assert!(!d.in_pane());
 }
 
 // ---- Auto-advance ---------------------------------------------------------------
@@ -210,43 +209,6 @@ fn esc_in_the_note_line_drops_the_edit() {
     assert_eq!(d.note("u0"), "old");
 }
 
-// ---- A and F --------------------------------------------------------------------
-
-#[test]
-fn upper_a_accepts_the_files_pending_units_at_once() {
-    // f0: u0 u1 u2, f1: u3 u4 u5.
-    let mut d = Driver::new(6);
-    decide(&mut d, &[P, F, P, P]);
-    note_on(&mut d, "u1", "keep me");
-    d.select(0);
-    let effects = d.keys("A");
-    assert!(effects.contains(&Effect::Save), "{effects:?}");
-    assert_eq!(*d.overlay(), Overlay::None, "no confirm");
-    assert_eq!(d.decisions(), vec![A, F, A, P, P, P], "the flag stays");
-    assert_eq!(d.note("u1"), "keep me");
-    assert_eq!(d.status(), "Accepted 2 units.");
-    assert_eq!(d.undo_steps(), 1);
-    assert_eq!(d.sel(), 3, "on to the next file's pending unit");
-    // Nothing pending in the file: nothing happens.
-    d.select(1);
-    d.keys("A");
-    assert_eq!(d.status(), "Nothing pending in this file.");
-    assert_eq!(d.undo_steps(), 1);
-    assert_eq!(d.sel(), 1);
-}
-
-#[test]
-fn upper_f_flags_the_files_pending_units_without_asking_for_a_note() {
-    let mut d = Driver::new(6);
-    decide(&mut d, &[P, P, P, P, A, P]);
-    d.select(3);
-    d.keys("F");
-    assert_eq!(d.decisions(), vec![P, P, P, F, A, F], "u4 stays accepted");
-    assert_eq!(*d.overlay(), Overlay::None);
-    assert_eq!(d.sel(), 0, "on to the next pending unit, from the top");
-    assert_eq!(d.undo_steps(), 1);
-}
-
 // ---- Visual mode ----------------------------------------------------------------
 
 #[test]
@@ -260,7 +222,7 @@ fn visual_f_flags_every_selected_unit_without_asking_for_a_note() {
     assert_eq!(d.app.visual, None);
 }
 
-/// A description comes in under a selection and raises a unit to ┃: the
+/// A description comes in under a selection and raises a unit to •: the
 /// tree keeps its order, the selection its rows.
 #[test]
 fn a_selection_keeps_its_rows_when_a_description_comes_in() {
@@ -281,11 +243,10 @@ fn a_selection_keeps_its_rows_when_a_description_comes_in() {
             risk: Risk::High,
         }],
         summary: None,
+        explain: None,
         cost: None,
         unmentioned: None,
-        suspects: Vec::new(),
         dropped: Vec::new(),
-        checking: false,
     }));
     assert_eq!((d.id_at(0), d.id_at(5)), ("u0".into(), "u5".into()));
     assert_eq!(d.selected().as_deref(), Some("u1"));
@@ -318,29 +279,7 @@ fn a_selection_whose_first_unit_leaves_the_list_ends() {
     assert_eq!(d.decision_of("u3"), P);
 }
 
-// ---- Undo and redo --------------------------------------------------------------
-
-#[test]
-fn undo_and_redo_take_file_actions_back_and_forth() {
-    let mut d = Driver::new(6);
-    decide(&mut d, &[P, A]);
-    d.keys("F");
-    assert_eq!(d.decisions()[..3], [F, A, F]);
-    d.keys("A");
-    assert_eq!(d.decisions(), vec![F, A, F, A, A, A]);
-    assert_eq!(d.undo_steps(), 2);
-    // The accept of f1, then the flags of f0.
-    d.keys("u");
-    assert_eq!(d.decisions(), vec![F, A, F, P, P, P]);
-    let effects = d.keys("u");
-    assert!(effects.contains(&Effect::Save), "{effects:?}");
-    assert_eq!(d.decisions(), vec![P, A, P, P, P, P]);
-    assert_eq!(d.sel(), 0, "on the step's first unit");
-    d.keys("<c-r>");
-    assert_eq!(d.decisions()[..3], [F, A, F]);
-    d.keys("<c-r>");
-    assert_eq!(d.decisions(), vec![F, A, F, A, A, A]);
-}
+// ---- Undo -----------------------------------------------------------------------
 
 #[test]
 fn undo_takes_back_a_selections_flag_and_leaves_a_note_typed_with_i() {

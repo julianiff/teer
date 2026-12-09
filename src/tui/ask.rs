@@ -1,4 +1,4 @@
-//! A unit's conversation (`K`, the unit view's ask panel, see
+//! A unit's conversation (`K`, the ask tile beside the pane's code, see
 //! [`super::unit`]): questions about the unit and the agent's answers,
 //! oldest first. Each answer names the units of this change it has to do
 //! with and shows the code it means, read by teer, in boxes; code of the
@@ -175,7 +175,7 @@ fn conversation(app: &App, which: &[usize], w: usize) -> (Vec<Line<'static>>, Ve
     (lines, links)
 }
 
-/// `› the question` and how it stands; `^r` asks the `last` again.
+/// The question, behind a bar, and how it stands; `^r` asks the `last` again.
 fn question_lines(
     app: &App,
     n: usize,
@@ -185,10 +185,9 @@ fn question_lines(
     lines: &mut Vec<Line<'static>>,
 ) {
     let t = &app.theme;
-    for (k, l) in wrap(&q.text, w.saturating_sub(2)).into_iter().enumerate() {
-        let lead = if k == 0 { "› " } else { "  " };
+    for l in wrap(&q.text, w.saturating_sub(2)) {
         lines.push(Line::from(vec![
-            Span::styled(lead, t.accent().add_modifier(Modifier::BOLD)),
+            Span::styled("┃ ", t.accent().add_modifier(Modifier::BOLD)),
             Span::styled(l, t.bold()),
         ]));
     }
@@ -214,7 +213,7 @@ fn question_lines(
             String::new()
         };
         lines.push(Line::styled(
-            truncate(&format!("  ✗ {}{again}", sanitize(e)), w),
+            truncate(&format!("  {}{again}", sanitize(e)), w),
             t.needs_fix(),
         ));
     } else if q.answer.is_none() {
@@ -227,7 +226,7 @@ fn question_lines(
     }
 }
 
-/// Who answers: the deep model, as for the unit view's other questions.
+/// Who answers: the deep model, as for the other questions about a unit.
 fn agent_label(app: &App) -> String {
     format!(
         "agent ({})",
@@ -235,7 +234,7 @@ fn agent_label(app: &App) -> String {
     )
 }
 
-/// A unit the answer has to do with: its level's icon, name and place, and
+/// A unit the answer has to do with: its level's bar, name and place, and
 /// why. `▌` when it is the link in focus; muted when it isn't in the list.
 fn related_line(app: &App, id: &str, why: &str, selected: bool, w: usize) -> Line<'static> {
     let t = &app.theme;
@@ -243,8 +242,8 @@ fn related_line(app: &App, id: &str, why: &str, selected: bool, w: usize) -> Lin
         return Line::default();
     };
     let level = app.assessment(id).map(|a| a.level);
-    let icon = level.map_or(" ", |l| l.icon());
-    let icon_style = level.map_or(t.muted(), |l| slim::level_style(app, l));
+    let bar = level.map_or(" ", |l| l.bar());
+    let bar_style = level.map_or(t.muted(), |l| slim::level_style(app, l));
     let gutter = if selected {
         Span::styled("▌", t.accent())
     } else {
@@ -268,7 +267,7 @@ fn related_line(app: &App, id: &str, why: &str, selected: bool, w: usize) -> Lin
     Line::from(vec![
         gutter,
         Span::raw(" "),
-        Span::styled(format!("{icon} "), icon_style),
+        Span::styled(format!("{bar} "), bar_style),
         Span::styled(name, name_style),
         Span::styled(
             truncate(&format!("  {place}{why}"), w.saturating_sub(used)),

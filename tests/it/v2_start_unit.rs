@@ -386,45 +386,20 @@ fn a_url_or_a_number_opens_the_pull_request_path() {
         None,
     );
     assert!(String::from_utf8_lossy(&out.stderr).contains("Run teer from a clone of x/y"));
-    for args in [&["7", "--base", "main"][..], &["pr", "--base", "main"]] {
-        let out = teer(&r.path(), args, None);
-        assert!(!out.status.success(), "{args:?}");
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("--base"),
-            "{args:?}"
-        );
-    }
+    let out = teer(&r.path(), &["7", "--base", "main"], None);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--base"));
     let out = teer(&r.path(), &["notse"], None);
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("neither a command nor a pull request"));
 }
 
 #[test]
-fn pr_without_a_url_is_the_picker_and_notes_stay_a_command() {
+fn pr_is_no_command_and_notes_stay_a_command() {
     let r = repo();
-    r.git(&[
-        "remote",
-        "add",
-        "origin",
-        "https://github.com/acme/shop.git",
-    ]);
-    let d = tempfile::tempdir().unwrap();
-    let gh = script(d.path(), "gh", "echo \"$@\" >> \"$0.args\"\necho '[]'");
-    // Not a terminal: the picker's lists are printed, as `teer pr` does.
-    let out = teer(&r.path(), &["pr"], Some(&gh));
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(String::from_utf8_lossy(&out.stdout).contains("No open pull requests in acme/shop"));
-    let calls = std::fs::read_to_string(d.path().join("gh.args")).unwrap();
-    assert_eq!(calls.lines().count(), 3, "{calls}");
-    assert!(
-        calls
-            .lines()
-            .all(|l| l.starts_with("pr list --repo acme/shop"))
-    );
+    let out = teer(&r.path(), &["pr"], None);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("neither a command nor a pull request"));
 
     let out = teer(&r.path(), &["notes"], None);
     assert!(String::from_utf8_lossy(&out.stderr).contains("no saved review of this repository"));

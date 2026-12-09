@@ -9,8 +9,8 @@ use teer::config::{AutoAccept, Config};
 use teer::keymap::Keymap;
 use teer::review::attention::Level;
 use teer::review::model::{
-    AcceptedBy, Change, Cost, Decision, LineRef, Marker, Prep, Range, Risk, SecondOpinion, Side,
-    Unit, UnitStatus, Unmentioned, Verdict,
+    AcceptedBy, Change, Cost, Decision, LineRef, Marker, Prep, Range, Risk, Side, Unit, UnitStatus,
+    Unmentioned,
 };
 use teer::tui::app::App;
 
@@ -27,20 +27,6 @@ fn at(line: u32) -> Vec<LineRef> {
         side: Side::New,
         line,
     }]
-}
-
-/// A second opinion that disputes `statement`.
-fn disputing(statement: &str) -> SecondOpinion {
-    SecondOpinion {
-        risk: Risk::Low,
-        verdicts: vec![Verdict {
-            statement: statement.into(),
-            agree: false,
-            why: "the retry wasn't removed, it moved to client.ts".into(),
-            evidence: at(2),
-        }],
-        missed: Vec::new(),
-    }
 }
 
 /// `units` under `cfg`, default keys, in a temp data dir.
@@ -105,11 +91,11 @@ fn za_lists_them_and_u_takes_one_back() {
     );
     d.keys("za");
     assert!(d.app.show_auto);
-    // In the tree with the rest, behind their own icon.
+    // In the tree with the rest, behind their own bar.
     assert_eq!(listed(&d), ["u0", "u1", "u2"]);
     let screen = d.render(80, 24);
-    assert!(screen.contains(" ○ b.rs"), "{screen}");
-    assert!(screen.contains(" ○ s1 ✓"), "{screen}");
+    assert!(screen.contains(" │ b.rs"), "{screen}");
+    assert!(screen.contains(" │ s1 accepted"), "{screen}");
     assert!(screen.contains("za hides 2 accepted for you"), "{screen}");
 
     d.select_id("u2");
@@ -129,12 +115,10 @@ fn za_lists_them_and_u_takes_one_back() {
     d.keys("za");
     assert_eq!(listed(&d), ["u0", "u2"]);
 
-    // `u` takes that step back: accepted for you again; `ctrl-r` redoes it.
+    // `u` takes that step back: accepted for you again.
     d.keys("u");
     assert_eq!(unit_of(&d, "u2").accepted_by, Some(AcceptedBy::Auto));
     assert_eq!(listed(&d), ["u0"]);
-    d.keys("<c-r>");
-    assert_eq!(d.decision_of("u2"), Decision::Pending);
 }
 
 #[test]
@@ -166,36 +150,12 @@ fn auto_accept_none_keeps_units_pending_and_listed() {
     assert_eq!(d.app.shown_level(1), Level::Routine);
     let screen = d.render(80, 20);
     assert!(!screen.contains("accepted for you"), "{screen}");
-    assert!(!screen.contains('○'), "{screen}");
+    assert!(!screen.contains("│ a.rs"), "{screen}");
+    assert!(screen.contains("┃ s1"), "{screen}");
 }
 
 #[test]
-fn a_disputed_unit_with_no_behavior_change_is_routine_and_waits() {
-    let mut disputed = same(1, "a.rs");
-    disputed.checks.second = Some(disputing("Only reformats."));
-    let d = driver(vec![unit(0, "a.rs"), disputed], Config::default());
-    assert_eq!(d.decision_of("u1"), Decision::Pending);
-    assert_eq!(d.app.assessment("u1").unwrap().level, Level::Routine);
-    assert!(listed(&d).contains(&"u1".to_string()));
-    assert_eq!(
-        unit_of(&d, "u1").reasons,
-        ["Disputed: \"Only reformats.\": \"the retry wasn't removed, it moved to client.ts\""]
-    );
-}
-
-#[test]
-fn a_dispute_arriving_later_takes_the_acceptance_back() {
-    let mut d = driver(vec![unit(0, "a.rs"), same(1, "a.rs")], Config::default());
-    assert!(unit_of(&d, "u1").auto_accepted());
-    d.app.review.unit_mut("u1").unwrap().checks.second = Some(disputing("Only reformats."));
-    d.app.rebuild_order();
-    assert_eq!(d.decision_of("u1"), Decision::Pending);
-    assert_eq!(unit_of(&d, "u1").accepted_by, None);
-    assert_eq!(listed(&d), ["u0", "u1"]);
-}
-
-#[test]
-fn marks_become_reasons_and_rows_show_only_the_dispute() {
+fn marks_become_reasons_and_rows_show_none() {
     let mut u = unit(0, "pay.rs");
     u.prep = Prep::Ready;
     u.changes = vec![Change {
@@ -208,7 +168,6 @@ fn marks_become_reasons_and_rows_show_only_the_dispute() {
         why: "Charges the card again on retry.".into(),
         evidence: at(1),
     });
-    u.checks.second = Some(disputing("Retries the charge."));
     u.checks.unmentioned = Some(Unmentioned {
         text: "Also stops sending the receipt.".into(),
         evidence: at(1),
@@ -219,7 +178,6 @@ fn marks_become_reasons_and_rows_show_only_the_dispute() {
         u.reasons,
         [
             "Expensive to undo: Charges the card again on retry.",
-            "Disputed: \"Retries the charge.\": \"the retry wasn't removed, it moved to client.ts\"",
             "Not mentioned in the commits or PR description: Also stops sending the receipt.",
         ]
     );
@@ -229,13 +187,13 @@ fn marks_become_reasons_and_rows_show_only_the_dispute() {
         .iter()
         .map(|s| s.content.as_ref())
         .collect();
-    assert_eq!(row.trim_end(), "▌┃ pay.rs ⚠");
+    assert_eq!(row.trim_end(), "▌┃ pay.rs");
     let screen = d.render(140, 30);
     for glyph in ['$', '≠'] {
         assert!(!screen.contains(glyph), "{glyph}:\n{screen}");
     }
     // Why it has its level is in its view, not in the pane.
-    assert!(screen.contains("┃ s0 ⚠"), "{screen}");
+    assert!(screen.contains("┃ s0"), "{screen}");
     assert!(!screen.contains("Expensive to undo"), "{screen}");
     let mut d = d;
     d.keys("l");
@@ -246,8 +204,8 @@ fn marks_become_reasons_and_rows_show_only_the_dispute() {
     );
 }
 
-/// Unit `id` in `file` at line `line`, its level set by `level`: ┃ removed
-/// while something still calls it, ┃ changed and not described, ┃
+/// Unit `id` in `file` at line `line`, its level set by `level`: • removed
+/// while something still calls it, • changed and not described, •
 /// changed and needing no description.
 fn at_level(id: &str, file: &str, line: u32, level: Level) -> Unit {
     let mut u = unit(0, file);
@@ -289,7 +247,7 @@ fn the_units_are_listed_by_file_then_line_and_the_review_starts_on_a_pending_att
         listed(&d),
         ["done", "callee", "caller", "look_a", "look_b", "close_c"]
     );
-    // The review starts on the first pending ┃.
+    // The review starts on the first pending •.
     assert_eq!(d.selected().as_deref(), Some("close_c"));
     // A file's lead unit: its most critical pending one.
     d.keys("gg");

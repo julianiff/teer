@@ -93,7 +93,7 @@ pub fn isolate_env() -> Env {
         unsafe {
             std::env::set_var("TEER_DATA_DIR", d.path().join("data"));
             std::env::set_var("TEER_CONFIG", d.path().join("config.toml"));
-            // `teer pr` asks gh for the PR's title: never the real one in tests.
+            // A pull request review asks gh for the PR's title: never the real one in tests.
             std::env::set_var("TEER_GH", d.path().join("no-gh"));
             // `s` (send to a session) finds no real Claude Code, Codex or pi
             // session, and runs no real codex or pi.

@@ -1,7 +1,7 @@
 //! v2 Phase 3, the prepare pipeline's output (P1–P8 of docs/v2-map.md §11):
 //! ○ units accepted for you (`accepted_by` auto) and hidden until `za`, the
-//! `auto_accept` switch, a disputed ○, `u` on a unit accepted for you, the
-//! `$ ⚠ ≠` marks as written reasons, what the queue rows show, the queue
+//! `auto_accept` switch, `u` on a unit accepted for you, the
+//! `$ ≠` marks as written reasons, what the queue rows show, the queue
 //! order and the first unit, and `--json`.
 //!
 //! Through the library: an [`App`] on a review made here, or on one a
@@ -23,11 +23,9 @@ use teer::keymap::{Action, Keymap};
 use teer::review::attention::Level;
 use teer::review::intent::Brief;
 use teer::review::model::{
-    AcceptedBy, Cost, Decision, Range, Review, Risk, SecondOpinion, SessionRef, Unit, UnitStatus,
-    Verdict,
+    AcceptedBy, Cost, Decision, Range, Review, SessionRef, Unit, UnitStatus,
 };
 use teer::review::prepare::prepare;
-use teer::review::prompts::SECOND_RULES;
 use teer::review::{BuildOptions, build_review};
 use teer::tui::app::App;
 
@@ -80,7 +78,7 @@ fn level(d: &Driver, id: &str) -> Level {
 
 // ---- Units -----------------------------------------------------------------
 
-/// `file::name`: a changed function, pending, ┃ (no agent asked).
+/// `file::name`: a changed function, pending, • (no agent asked).
 fn changed(file: &str, name: &str) -> Unit {
     let mut u = unit(0, file);
     u.id = format!("{file}::{name}");
@@ -97,7 +95,7 @@ fn same(file: &str, name: &str) -> Unit {
     u
 }
 
-/// ┃: removed while something still calls it.
+/// •: removed while something still calls it.
 fn removed_but_called(file: &str, name: &str) -> Unit {
     let mut u = changed(file, name);
     u.status = UnitStatus::Removed;
@@ -105,7 +103,7 @@ fn removed_but_called(file: &str, name: &str) -> Unit {
     u
 }
 
-/// ┃: expensive to undo.
+/// •: expensive to undo.
 fn expensive(file: &str, name: &str) -> Unit {
     let mut u = changed(file, name);
     u.checks.cost = Some(Cost {
@@ -115,23 +113,8 @@ fn expensive(file: &str, name: &str) -> Unit {
     u
 }
 
-/// `u`, with a second model that disputes its description because `why`.
-fn disputed(mut u: Unit, why: &str) -> Unit {
-    u.checks.second = Some(SecondOpinion {
-        risk: Risk::Low,
-        verdicts: vec![Verdict {
-            statement: "Only reformats the call.".into(),
-            agree: false,
-            why: why.into(),
-            evidence: Vec::new(),
-        }],
-        missed: Vec::new(),
-    });
-    u
-}
-
-/// Two ○ units among two others: `f0.rs` keep_total ┃, format_me ○;
-/// `f1.rs` rename_vat ○, charge_more ┃.
+/// Two ○ units among two others: `f0.rs` keep_total •, format_me ○;
+/// `f1.rs` rename_vat ○, charge_more •.
 fn mixed() -> Review {
     review(vec![
         changed("f0.rs", "keep_total"),
@@ -185,37 +168,6 @@ fn no_behavior_change_is_accepted_for_you() {
     );
     d.keys("za");
     assert_eq!(listed(&d), ["f0.rs::keep_total", "f1.rs::charge_more"]);
-}
-
-// ---- P2: a disputed ○ ------------------------------------------------------
-
-#[test]
-fn disputed_no_change_is_not_auto_accepted() {
-    // Per Q2 no model checks ○ units; a dispute that is there anyway raises
-    // the level, as it does for any unit, and the unit is the user's to review.
-    let d = open(
-        review(vec![
-            changed("f0.rs", "keep_total"),
-            disputed(
-                same("f0.rs", "format_me"),
-                "the retry wasn't removed, it moved to client.ts",
-            ),
-            same("f1.rs", "rename_vat"),
-        ]),
-        Config::default(),
-    );
-    assert!(level(&d, "f0.rs::format_me") > Level::Same, "goes up");
-    assert_eq!(get(&d, "f0.rs::format_me").decision, Decision::Pending);
-    assert!(not_for_you(get(&d, "f0.rs::format_me")));
-    assert!(
-        listed(&d).contains(&"f0.rs::format_me".to_string()),
-        "in the queue without za: {:?}",
-        listed(&d)
-    );
-    // The undisputed one still is accepted for you.
-    assert!(accepted_for_you(get(&d, "f1.rs::rename_vat")));
-    let screen = d.render(120, 30);
-    assert!(screen.contains("za shows 1 accepted for you"), "{screen}");
 }
 
 // ---- P3: auto_accept = "none" ----------------------------------------------
@@ -288,7 +240,7 @@ fn auto_accepted_count_and_undo() {
     );
 }
 
-// ---- P5, P6: marks become reasons; rows keep ⚠ only ------------------------
+// ---- P5, P6: marks become reasons; rows keep △ only ------------------------
 
 /// The first new line of each unit in a prompt, by id.
 fn units_in(prompt: &str) -> Vec<(String, u32)> {
@@ -309,55 +261,38 @@ fn units_in(prompt: &str) -> Vec<(String, u32)> {
 }
 
 const COST: &str = "Charges the card again on retry.";
-const DISPUTE: &str = "It calls charge_order twice.";
 const GAP: &str = "Also counts the items.";
 
 /// Describes every unit with one low-risk statement: `charge_order` is
 /// expensive to undo (`$`), `Cart.add` does something the PR description
-/// doesn't mention (`≠`). As the second model: disputes `new_helper` (`⚠`).
+/// doesn't mention (`≠`).
 fn responder(prompt: &str, _schema: &Value) -> anyhow::Result<Value> {
-    let second = prompt.starts_with(&SECOND_RULES[..40]);
     let units: Vec<Value> = units_in(prompt)
         .into_iter()
         .map(|(id, line)| {
             let ev = json!([{"side": "new", "line": line}]);
             let charge = id.ends_with("charge_order");
-            if second {
-                let dispute = id.ends_with("new_helper");
-                json!({
-                    "id": id,
-                    "risk": "low",
-                    "verdicts": [{
-                        "n": 1,
-                        "verdict": if dispute { "dispute" } else { "agree" },
-                        "why": if dispute { DISPUTE } else { "Right." },
-                        "evidence": ev
-                    }],
-                    "missed": []
-                })
-            } else {
-                let mut item = json!({
-                    "id": id,
-                    "summary": "Changes it.",
-                    "changes": [{"marker": "changed", "statement": "Does something new.", "risk": "low", "evidence": ev}],
-                    "undo": {
-                        "expensive": charge,
-                        "why": if charge { COST } else { "" },
-                        "evidence": if charge { ev.clone() } else { json!([]) }
-                    }
-                });
-                if id.ends_with("add") {
-                    item["unmentioned"] = json!({"text": GAP, "evidence": ev});
+            let mut item = json!({
+                "id": id,
+                "summary": "Changes it.",
+                "changes": [{"marker": "changed", "statement": "Does something new.", "risk": "low", "evidence": ev}],
+                "undo": {
+                    "expensive": charge,
+                    "why": if charge { COST } else { "" },
+                    "evidence": if charge { ev.clone() } else { json!([]) }
                 }
-                item
+            });
+            if id.ends_with("add") {
+                item["unmentioned"] = json!({"text": GAP, "evidence": ev});
             }
+            item
         })
         .collect();
     Ok(json!({ "units": units }))
 }
 
-/// The Python fixture, described by [`responder`] with a second opinion and
-/// a PR description to compare against.
+/// The Python fixture, described by [`responder`] with a PR description to
+/// compare against.
 async fn prepared() -> (FixtureRepo, Review) {
     isolate_env();
     let repo = FixtureRepo::new();
@@ -380,7 +315,6 @@ async fn prepared() -> (FixtureRepo, Review) {
         SessionRef::fresh("mock", repo.path()),
         review.to_prepare(None),
         2,
-        true,
         Arc::new(brief),
         tx,
     )
@@ -417,13 +351,7 @@ async fn marks_become_reasons() {
     has(&charge, &|s| {
         s.to_lowercase().starts_with("expensive to undo") && s.contains(COST.trim_end_matches('.'))
     });
-    // `⚠`: the second model's words, quoted.
     let helper = id_of(&d, "new_helper");
-    has(&helper, &|s| {
-        s.to_lowercase().starts_with("disputed: ")
-            && s.contains(DISPUTE.trim_end_matches('.'))
-            && (s.contains('"') || s.contains('“'))
-    });
     // `≠`: "Not mentioned in the commits or PR description".
     let add = id_of(&d, "add");
     has(&add, &|s| {
@@ -438,16 +366,13 @@ async fn marks_become_reasons() {
             "{id}: {r:?}"
         );
     };
-    none(&charge, "dispute");
     none(&charge, "not mentioned");
     none(&helper, "expensive");
     none(&add, "expensive");
-    none(&add, "dispute");
 
     // The queue's pane says each in the unit's code.
     for (id, text) in [
         (&charge, "╭ expensive to undo ─"),
-        (&helper, "it calls charge_order twice"),
         (&add, "╭ not mentioned ─"),
     ] {
         d.select_id(id);
@@ -457,7 +382,7 @@ async fn marks_become_reasons() {
 }
 
 #[tokio::test]
-async fn queue_rows_show_only_dispute_glyph() {
+async fn queue_rows_show_no_marks() {
     let (_repo, review) = prepared().await;
     let mut d = open(review, Config::default());
     // The preview, below the list at this width, shows a unit with no marks.
@@ -466,24 +391,15 @@ async fn queue_rows_show_only_dispute_glyph() {
     let screen = d.render(100, 60);
     assert!(!screen.contains('$'), "no $ in the queue: {screen}");
     assert!(!screen.contains('≠'), "no ≠ in the queue: {screen}");
-    let row = |name: &str| {
-        screen
-            .lines()
-            .find(|l| l.contains(name))
-            .unwrap_or_else(|| panic!("a row for {name}: {screen}"))
-            .to_string()
-    };
-    assert!(row("new_helper").contains('⚠'), "{screen}");
-    assert!(!row("charge_order").contains('⚠'), "{screen}");
 }
 
 // ---- P7: the tree's order and the first unit ---------------------------------
 
 #[test]
 fn queue_order_and_first_unit() {
-    // a.rs: a_callee ┃ (line 1), a_caller ┃ (line 50, calls a_callee),
-    // a_look ┃ (line 100); b.rs: b_top ┃ (accepted already), b_low ┃;
-    // c.rs: c_top ┃.
+    // a.rs: a_callee • (line 1), a_caller • (line 50, calls a_callee),
+    // a_look • (line 100); b.rs: b_top • (accepted already), b_low •;
+    // c.rs: c_top •.
     let mut callee = changed("a.rs", "a_callee");
     callee.new_range = Some(Range::new(1, 5));
     callee.callers = vec!["a.rs::a_caller".into()];
@@ -504,7 +420,7 @@ fn queue_order_and_first_unit() {
     ];
     let mut d = open(review(units), Config::default());
 
-    // The first unit shown is the first pending ┃.
+    // The first unit shown is the first pending •.
     assert_eq!(d.selected().as_deref(), Some("c.rs::c_top"));
 
     // The tree's order: file by file by path, in a file by line,

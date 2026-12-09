@@ -169,6 +169,7 @@ pub fn unit(f: &ChangedFile) -> Option<Unit> {
         callees: Vec::new(),
         decision: Decision::Pending,
         summary: None,
+        explain: None,
         dive: Default::default(),
         accepted_by: None,
         reasons: Vec::new(),

@@ -17,7 +17,6 @@ use crate::review::model::SessionRef;
 
 const STRUCTURED_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const DIVE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 pub struct ClaudeAdapter {
     pub bin: String,
@@ -26,8 +25,6 @@ pub struct ClaudeAdapter {
     pub untrusted: bool,
     /// Model and effort for describing units (see [`AgentAdapter::ask_prepare`]).
     pub prepare: PrepareModel,
-    /// Model and effort for second opinions (see [`AgentAdapter::ask_second`]).
-    pub second: PrepareModel,
 }
 
 impl Default for ClaudeAdapter {
@@ -36,7 +33,6 @@ impl Default for ClaudeAdapter {
             bin: commands::CLAUDE_BIN.into(),
             untrusted: false,
             prepare: PrepareModel::default(),
-            second: PrepareModel::default(),
         }
     }
 }
@@ -251,19 +247,8 @@ impl AgentAdapter for ClaudeAdapter {
         self.run_live(s, args, prompt, DIVE_TIMEOUT, &live).await
     }
 
-    async fn ask_probe(&self, s: &SessionRef, prompt: &str, schema: &Value) -> Result<Value> {
-        let args = commands::claude_dive(fork_of(s), &schema.to_string(), false);
-        self.run_structured(s, args, prompt, PROBE_TIMEOUT).await
-    }
-
     async fn ask_prepare(&self, s: &SessionRef, prompt: &str, schema: &Value) -> Result<Value> {
         let args = commands::claude_prepare(&self.prepare, &schema.to_string());
-        self.run_structured(s, args, prompt, STRUCTURED_TIMEOUT)
-            .await
-    }
-
-    async fn ask_second(&self, s: &SessionRef, prompt: &str, schema: &Value) -> Result<Value> {
-        let args = commands::claude_prepare(&self.second, &schema.to_string());
         self.run_structured(s, args, prompt, STRUCTURED_TIMEOUT)
             .await
     }

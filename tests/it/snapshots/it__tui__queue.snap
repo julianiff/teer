@@ -1,8 +1,10 @@
 ---
 source: tests/it/tui.rs
+assertion_line: 159
 expression: "render(&app, 90, 30).backend()"
 ---
 " your changes                                                                             "
+" Severity  [all 4]  medium+ 2  high 1                                                     "
 "▌┃ checkout.py                                                                            "
 "                                                                                          "
 "   za shows 3 accepted for you                                                            "
@@ -26,9 +28,8 @@ expression: "render(&app, 90, 30).backend()"
 "   ...                                                                                    "
 "                                                                                          "
 " ┃ old_helper                                                                             "
-"   Changes how orders are charged.                                                        "
 "    14 - def old_helper(x):                                                               "
 " … 21 more lines · ^d scroll                                                              "
 "                                                                                          "
 "                                                                                          "
-" 4 pending · 3 accepted                                                            ? keys "
+" 4 pending · 3 accepted   a accept · f flag · i note · l open · K ask              ? keys "

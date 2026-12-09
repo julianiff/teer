@@ -1,6 +1,6 @@
 //! v2 Phase 6: the `:w` sheet, end to end through the keys. One default
 //! step per case (your changes, a branch, a pull request; something flagged
-//! or everything accepted), its alternatives, the pending warning, `y`,
+//! or everything accepted), its alternatives, the pending warning,
 //! `i` on the commit message and on the review summary, and every safety
 //! check refusing. Real git in temp repositories; `gh`, the browser opener
 //! and the editor are scripts; no agent, no network.
@@ -13,7 +13,7 @@ use std::time::Duration;
 use common::*;
 use teer::approve::{self, EditOutcome, Tools};
 use teer::commit::{self, Io, Outcome};
-use teer::config::{AutoAccept, Config, Provider};
+use teer::config::{AutoAccept, Config};
 use teer::git::{ChangedFile, FileStatus};
 use teer::keymap::Keymap;
 use teer::review::model::{
@@ -84,7 +84,6 @@ fn branch(r: &FixtureRepo, d: Decision) -> App {
     let opts = BuildOptions {
         base: Some("main".into()),
         languages: None,
-        ..Default::default()
     };
     let mut rv = build_review(&r.path(), &opts).unwrap();
     assert!(!rv.units.is_empty());
@@ -152,7 +151,7 @@ fn your_changes_all_accepted_enter_commits_and_teer_ends_with_one_line() {
     let r = repo();
     let mut a = changes(&r, Decision::Accepted);
     assert!(keys(&mut a, ":w<cr>").is_empty(), "no agent: no draft");
-    assert_eq!(a.finish_steps(), [Step::Commit, Step::Yank]);
+    assert_eq!(a.finish_steps(), [Step::Commit]);
     assert_eq!(a.finish.draft, Some(DraftState::Template));
     let e = keys(&mut a, "<cr>");
     let (out, after) = run(&mut a, e);
@@ -169,46 +168,34 @@ fn your_changes_all_accepted_enter_commits_and_teer_ends_with_one_line() {
 }
 
 #[test]
-fn your_changes_flagged_send_the_notes_or_yank_them_or_commit_anyway() {
+fn your_changes_flagged_send_them_first_or_commit_anyway() {
     let r = repo();
     let mut a = changes(&r, Decision::Accepted);
     flag_first(&mut a, "the currency check runs after pay()");
     keys(&mut a, ":w<cr>");
     assert_eq!(
         a.finish_steps(),
-        [Step::SendNotes, Step::Yank, Step::Commit]
+        [Step::SendFlagged, Step::Done, Step::Commit]
     );
-    // ⏎: the notes go to Claude Code, in the repository.
-    let e = keys(&mut a, "<cr>");
-    let [
-        Effect::OpenAgent {
-            cli: Provider::Claude,
-            cwd,
-            prompt,
-            resume: None,
-        },
-    ] = &e[..]
-    else {
-        panic!("{e:?}")
-    };
-    assert_eq!(cwd, &r.path());
+    // The first step sends what is flagged, and no line beside it says so.
+    let screen = v2::screen(&a, 100, 40);
     assert!(
-        prompt.contains("> the currency check runs after pay()"),
-        "{prompt}"
+        screen.contains("▌ send 1 flagged unit to your agent"),
+        "{screen}"
     );
-    assert_eq!(a.overlay, Overlay::None);
-    // `j`: yank the notes.
-    keys(&mut a, ":w<cr>j");
+    assert!(!screen.contains("sends what is flagged"), "{screen}");
+    // ⏎: the sheet closes and the flagged unit goes out, with its note.
     let e = keys(&mut a, "<cr>");
-    let [Effect::Copy { text, what }] = &e[..] else {
+    assert_eq!(a.overlay, Overlay::None);
+    let Some(Effect::ListSessions { text, what }) = e.last() else {
         panic!("{e:?}")
     };
-    assert_eq!(what, "1 note as Markdown");
-    assert_eq!(*text, teer::notes::markdown(&a.review));
-    // teer waits for the changes now (Phase 7); `q` stops waiting.
-    assert!(a.waiting.is_some());
-    keys(&mut a, "q");
-    // `jj`: commit anyway, the reviewed files only.
+    assert_eq!(what, "what is flagged");
+    assert!(
+        text.contains("the currency check runs after pay()"),
+        "{text}"
+    );
+    // The last step: commit anyway, the reviewed files only.
     keys(&mut a, ":w<cr>jj");
     let e = keys(&mut a, "<cr>");
     let (out, _) = run(&mut a, e);
@@ -218,29 +205,11 @@ fn your_changes_flagged_send_the_notes_or_yank_them_or_commit_anyway() {
 }
 
 #[test]
-fn with_the_model_api_the_notes_are_copied_for_the_agent() {
-    let r = repo();
-    let mut a = changes(&r, Decision::Accepted);
-    a.cfg.provider = Some(Provider::Api);
-    flag_first(&mut a, "why?");
-    keys(&mut a, ":w<cr>");
-    let e = keys(&mut a, "<cr>");
-    let [Effect::Copy { text, what }] = &e[..] else {
-        panic!("{e:?}")
-    };
-    assert_eq!(*text, teer::notes::agent_prompt(&a.review));
-    assert_eq!(
-        what,
-        "1 note for your agent (teer can't hand them to the model API)"
-    );
-}
-
-#[test]
-fn a_branch_all_accepted_is_done_and_flagged_sends_the_notes() {
+fn a_branch_is_done_whether_all_is_accepted_or_something_is_flagged() {
     let r = branch_repo();
     let mut a = branch(&r, Decision::Accepted);
     keys(&mut a, ":w<cr>");
-    assert_eq!(a.finish_steps(), [Step::Done, Step::Yank]);
+    assert_eq!(a.finish_steps(), [Step::Done]);
     assert_eq!(keys(&mut a, "<cr>"), vec![Effect::Save, Effect::Quit]);
     let line = a.finish.exit_line.clone().unwrap();
     assert!(line.starts_with("Reviewed since "), "{line}");
@@ -250,9 +219,14 @@ fn a_branch_all_accepted_is_done_and_flagged_sends_the_notes() {
     let mut b = branch(&r, Decision::Accepted);
     flag_first(&mut b, "rename it");
     keys(&mut b, ":w<cr>");
-    assert_eq!(b.finish_steps(), [Step::SendNotes, Step::Yank]);
-    let e = keys(&mut b, "<cr>");
-    assert!(matches!(&e[..], [Effect::OpenAgent { .. }]), "{e:?}");
+    assert_eq!(b.finish_steps(), [Step::SendFlagged, Step::Done]);
+    keys(&mut b, "j");
+    let screen = v2::screen(&b, 100, 40);
+    assert!(
+        screen.contains("Leaves teer; the review is saved, what is flagged with it."),
+        "{screen}"
+    );
+    assert_eq!(keys(&mut b, "<cr>"), vec![Effect::Save, Effect::Quit]);
 }
 
 #[test]
@@ -265,10 +239,7 @@ fn pending_units_come_first_n_goes_there_and_the_other_steps_ask() {
     }
     a.sel = 0;
     keys(&mut a, ":w<cr>");
-    assert_eq!(
-        a.finish_steps(),
-        [Step::KeepReviewing, Step::Commit, Step::Yank]
-    );
+    assert_eq!(a.finish_steps(), [Step::KeepReviewing, Step::Commit]);
     let screen = v2::screen(&a, 100, 40);
     assert!(
         screen.contains("2 units pending · n goes to the first"),
@@ -294,42 +265,6 @@ fn pending_units_come_first_n_goes_there_and_the_other_steps_ask() {
     let e = keys(&mut a, "y");
     let (out, _) = run(&mut a, e);
     assert!(matches!(out, Outcome::Committed { .. }), "{out:?}");
-}
-
-#[test]
-fn y_copies_the_notes_as_markdown_each_with_its_diff() {
-    let r = repo();
-    let mut a = changes(&r, Decision::Accepted);
-    let name = flag_first(&mut a, "check \"limit\"");
-    a.review.units[1].decision = Decision::Investigate;
-    keys(&mut a, ":w<cr>");
-    // The sheet lists both.
-    let screen = v2::screen(&a, 100, 50);
-    assert!(screen.contains("check \"limit\""), "{screen}");
-    assert!(screen.contains("no note"), "{screen}");
-    let e = keys(&mut a, "y");
-    let [Effect::Copy { text, what }] = &e[..] else {
-        panic!("{e:?}")
-    };
-    assert_eq!(what, "1 note and 1 flagged unit without one as Markdown");
-    let repo_name = r.path().file_name().unwrap().to_string_lossy().to_string();
-    assert!(
-        text.starts_with(&format!(
-            "# Review notes\n\n1 note and 1 flagged unit without one on the uncommitted changes in `{repo_name}`.\n"
-        )),
-        "{text}"
-    );
-    assert!(text.contains(&format!("· `{name}`")), "{text}");
-    assert!(text.contains("```diff\n"), "{text}");
-    assert!(text.contains("> check \"limit\"\n"), "{text}");
-    assert!(
-        text.contains("_Flagged in the review, without a note._"),
-        "{text}"
-    );
-    // Notes to fix went out: the sheet closes and teer waits for the
-    // changes (Phase 7).
-    assert_eq!(a.overlay, Overlay::None);
-    assert!(a.waiting.is_some());
 }
 
 #[test]
@@ -543,6 +478,7 @@ fn unit(symbol: &str, lines: (u32, u32), d: Decision, note: &str) -> Unit {
         callees: Vec::new(),
         decision: d,
         summary: None,
+        explain: None,
         nbc_reason: None,
         dive: Dive {
             note: note.into(),
@@ -587,7 +523,8 @@ fn pr_app(o: &Origin, d: Decision, note: &str) -> App {
         history: Default::default(),
         branch: None,
         cursor: None,
-        mode: None,
+        severity: None,
+        flow: Default::default(),
     };
     App::new(rv, Config::default(), Keymap::default())
 }
@@ -681,7 +618,6 @@ async fn post(a: &mut App, fk: &Fakes, effects: Vec<Effect>) -> Vec<Effect> {
         build: BuildOptions {
             base: None,
             languages: None,
-            ..Default::default()
         },
         tools: fk.tools.clone(),
     };
@@ -702,13 +638,9 @@ async fn a_pr_with_something_flagged_requests_changes_with_the_notes_inline() {
     let fk = fakes("ok");
     let mut a = pr_app(&o, Decision::Investigate, "off by one");
     keys(&mut a, ":w<cr>");
-    assert_eq!(
-        a.finish_steps(),
-        [Step::RequestChanges, Step::CommentOnly, Step::Yank]
-    );
+    assert_eq!(a.finish_steps(), [Step::RequestChanges, Step::CommentOnly]);
     // Nothing reaches gh before ⏎.
     keys(&mut a, "jki");
-    keys(&mut a, "y");
     assert_eq!(fk.calls(), 0);
     let e = keys(&mut a, "<cr>");
     let after = post(&mut a, &fk, e).await;
@@ -727,14 +659,10 @@ async fn a_pr_with_something_flagged_requests_changes_with_the_notes_inline() {
 }
 
 #[tokio::test]
-async fn comment_only_posts_a_comment_and_yank_posts_nothing() {
+async fn comment_only_posts_a_comment() {
     let o = Origin::new();
     let fk = fakes("ok");
     let mut a = pr_app(&o, Decision::Investigate, "why?");
-    keys(&mut a, ":w<cr>jj");
-    let e = keys(&mut a, "<cr>");
-    assert!(matches!(&e[..], [Effect::Copy { .. }]), "{e:?}");
-    assert_eq!(fk.calls(), 0);
     keys(&mut a, ":w<cr>j");
     let e = keys(&mut a, "<cr>");
     post(&mut a, &fk, e).await;
@@ -747,10 +675,7 @@ async fn a_pr_all_accepted_approves_or_approves_with_the_written_comment() {
     let fk = fakes("ok");
     let mut a = pr_app(&o, Decision::Accepted, "");
     keys(&mut a, ":w<cr>");
-    assert_eq!(
-        a.finish_steps(),
-        [Step::Approve, Step::ApproveWithComment, Step::Yank]
-    );
+    assert_eq!(a.finish_steps(), [Step::Approve, Step::ApproveWithComment]);
     let e = keys(&mut a, "<cr>");
     let after = post(&mut a, &fk, e).await;
     assert_eq!(after, vec![Effect::Save, Effect::Quit]);

@@ -1,0 +1,10 @@
+# teer in the starship prompt: `3 · 1 close` when items wait for you,
+# nothing when none waits.
+#
+# Add this module to ~/.config/starship.toml.
+[custom.teer]
+command = "teer status"
+when = true
+shell = ["sh"]
+format = "([$output]($style) )"
+style = "yellow"

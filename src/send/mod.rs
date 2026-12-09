@@ -22,10 +22,8 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::Serialize;
-
 /// Which agent a session belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Agent {
     ClaudeCode,
     Codex,
@@ -43,7 +41,7 @@ impl Agent {
 }
 
 /// A session a result can be sent to.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
     pub agent: Agent,
     /// The session's id: Claude Code's session id, Codex's thread id,
@@ -59,13 +57,12 @@ pub struct Target {
     /// unknown.
     pub active_at: u64,
     /// How it is reached: its socket (Claude Code, pi); none for Codex.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub socket: Option<PathBuf>,
 }
 
 /// Whether pi sessions can be reached: pi isn't installed, or is without
 /// teer's extension, or has it (sessions started since register).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PiState {
     NotFound,
     NoExtension,

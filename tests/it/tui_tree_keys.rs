@@ -16,7 +16,7 @@ use ratatui::backend::TestBackend;
 use teer::config::Config;
 use teer::keymap::{Action, Keymap};
 use teer::review::model::{Decision, Prep, Range, Review, SessionRef, Unit, UnitKind, UnitStatus};
-use teer::session::app::{Effect, Overlay, Screen};
+use teer::session::app::{Effect, Overlay};
 use teer::tui::app::{App, Target};
 use teer::tui::{slim, ui};
 
@@ -49,6 +49,7 @@ fn unit(id: &str, file: &str, line: u32, kind: Kind) -> Unit {
         callees: Vec::new(),
         decision: Decision::Pending,
         summary: Some("summary".into()),
+        explain: None,
         nbc_reason: None,
         dive: Default::default(),
         accepted_by: None,
@@ -146,7 +147,8 @@ fn app_keys(units: Vec<Unit>, cfg: Config, keys: Keymap) -> App {
         history: Default::default(),
         branch: None,
         cursor: None,
-        mode: None,
+        severity: None,
+        flow: Default::default(),
     };
     let mut app = App::new(review, cfg, keys);
 
@@ -197,10 +199,6 @@ fn ctrl(a: &mut App, c: char) -> Vec<Effect> {
     press(a, KeyCode::Char(c), KeyModifiers::CONTROL)
 }
 
-fn shift_a(a: &mut App) -> Vec<Effect> {
-    press(a, KeyCode::Char('A'), KeyModifiers::SHIFT)
-}
-
 /// The name of the row the cursor is on.
 fn at(a: &App) -> String {
     a.rows()[a.cursor_row().expect("a cursor")].name.clone()
@@ -239,7 +237,7 @@ fn prepared(effects: &[Effect]) -> Vec<String> {
 fn every_file_is_one_row_under_its_directory_and_the_pane_has_its_units() {
     let a = app();
     let s = lines(&a, 120, 60);
-    let tree: Vec<String> = s[1..14]
+    let tree: Vec<String> = s[2..15]
         .iter()
         .map(|l| l.split('│').next().unwrap().trim_end().to_string())
         .collect();
@@ -249,9 +247,9 @@ fn every_file_is_one_row_under_its_directory_and_the_pane_has_its_units() {
     assert_eq!(
         tree,
         [
-            " ▾ assets",
+            "   assets/",
             "     logo.png  binary",
-            " ▾ src",
+            "   src/",
             "▌  ┃ c.rs",
             "   ┃ l0.rs",
             "   ┃ l1.rs",
@@ -265,33 +263,74 @@ fn every_file_is_one_row_under_its_directory_and_the_pane_has_its_units() {
         ]
     );
     // The cursor starts on the first close look; its file's units are in
-    // the pane, as they are in the file.
+    // the pane, as they are in the file. They share one summary: it is
+    // under the first only.
     assert_eq!(symbol(&a), "close_a");
-    let pane: Vec<&str> = s[1..14]
+    let pane: Vec<&str> = s[2..15]
         .iter()
         .map(|l| l.split('│').nth(1).unwrap().trim_end())
         .filter(|l| !l.is_empty())
         .collect();
     assert_eq!(
         pane,
-        [
-            " ┃ c_helper",
-            "   summary",
-            "▌┃ close_a",
-            "   summary",
-            " ┃ close_b",
-            "   summary",
-        ]
+        [" ┃ c_helper", "   summary", "▌┃ close_a", " ┃ close_b",]
     );
     insta::assert_snapshot!("tree", render(&a, 120, 30).backend());
     // `za` lists them: `tidy` with its file's other units, `q.rs` a row.
     let mut a = a;
     v2::press(&mut a, "za");
     let s = text(&a, 120, 60);
-    assert!(s.contains("   ○ q.rs"), "{s}");
-    assert!(s.contains(" ○ tidy ✓"), "{s}");
+    assert!(s.contains("   │ q.rs"), "{s}");
+    assert!(s.contains(" │ tidy accepted"), "{s}");
     assert!(s.contains("   za hides 2 accepted for you"), "{s}");
     assert_eq!(symbol(&a), "close_a");
+}
+
+#[test]
+fn a_summary_shows_only_when_the_unit_above_says_something_else() {
+    let pane = |units: Vec<Unit>| -> Vec<String> {
+        let a = app_with(units, Config::default());
+        lines(&a, 120, 60)[2..15]
+            .iter()
+            .map(|l| l.split('│').nth(1).unwrap().trim_end().to_string())
+            .filter(|l| !l.is_empty())
+            .collect()
+    };
+    let say = |us: &mut Vec<Unit>, i: usize, s: &str| us[i].summary = Some(s.into());
+    // The same, another, the first again: only a repeat of the unit
+    // directly above is left out.
+    let mut us = units();
+    say(&mut us, 2, "charges twice");
+    assert_eq!(
+        pane(us),
+        [
+            " ┃ c_helper",
+            "   summary",
+            "▌┃ close_a",
+            " ┃ close_b",
+            "   charges twice",
+        ]
+    );
+    let mut us = units();
+    say(&mut us, 1, "charges twice");
+    assert_eq!(
+        pane(us),
+        [
+            " ┃ c_helper",
+            "   summary",
+            "▌┃ close_a",
+            "   charges twice",
+            " ┃ close_b",
+            "   summary",
+        ]
+    );
+    // The next file starts again: its first unit says it, though the
+    // file above ended on the same words.
+    let mut a = app();
+    v2::press(&mut a, "]f");
+    assert_eq!(symbol(&a), "look_a");
+    let s = text(&a, 120, 60);
+    assert_eq!(s.matches("   summary").count(), 1, "{s}");
 }
 
 #[test]
@@ -323,12 +362,12 @@ fn a_long_chain_of_directories_is_cut_at_the_front_and_a_long_name_at_its_end() 
     let a = app_with(units, Config::default());
     let s = lines(&a, 40, 34);
     // The chain is one row; what is deepest stays.
-    assert_eq!(s[1].trim_end(), " ▾ …dule/MediaDistribution/Contract/Data");
-    assert_eq!(s[2].trim_end(), "▌  ┃ MembershipOfATenantInADistribution…");
+    assert_eq!(s[2].trim_end(), "   …ule/MediaDistribution/Contract/Data/");
+    assert_eq!(s[3].trim_end(), "▌  ┃ MembershipOfATenantInADistribution…");
     // With room both are whole.
     let s = lines(&a, 100, 34);
-    assert_eq!(s[1].trim_end(), format!(" ▾ {dir}"));
-    assert_eq!(s[2].trim_end(), format!("▌  ┃ {file}"));
+    assert_eq!(s[2].trim_end(), format!("   {dir}/"));
+    assert_eq!(s[3].trim_end(), format!("▌  ┃ {file}"));
 }
 
 // ---- Moving -----------------------------------------------------------------
@@ -376,9 +415,9 @@ fn l_and_h_open_and_fold_and_go_between_a_file_and_its_view() {
     // On a file `l` and enter open the unit view; `h` comes back to its row.
     for open in [KeyCode::Enter, KeyCode::Char('l')] {
         code(&mut a, open);
-        assert_eq!((a.screen, symbol(&a)), (Screen::Unit, "close_a"));
+        assert_eq!((a.in_pane(), symbol(&a)), (true, "close_a"));
         key(&mut a, 'h');
-        assert_eq!((a.screen, at(&a).as_str()), (Screen::Queue, "c.rs"));
+        assert_eq!((a.in_pane(), at(&a).as_str()), (false, "c.rs"));
     }
     // `h` on a file goes to its directory; `h` there folds it.
     key(&mut a, 'h');
@@ -387,7 +426,7 @@ fn l_and_h_open_and_fold_and_go_between_a_file_and_its_view() {
     key(&mut a, 'h');
     assert_eq!((at(&a).as_str(), a.rows().len()), ("src", 3));
     let s = text(&a, 120, 30);
-    assert!(s.contains("▌▸ src") && !s.contains("c.rs"), "{s}");
+    assert!(s.contains("▌┃ src/ …") && !s.contains("c.rs"), "{s}");
     // Folded, nothing is decided on it: a directory has no decision.
     key(&mut a, 'a');
     assert_eq!(a.status, "Select a file to decide on it.");
@@ -408,7 +447,7 @@ fn l_and_h_open_and_fold_and_go_between_a_file_and_its_view() {
     assert_eq!(a.rows().len(), 3);
     key(&mut a, 'n');
     assert_eq!(a.rows().len(), 11);
-    assert_eq!(a.screen, Screen::Queue);
+    assert!(!a.in_pane());
     assert!(a.selected().is_some());
 }
 
@@ -447,10 +486,10 @@ fn ctrl_d_and_d_move_nothing() {
     // ctrl+d scrolls the pane: no file jump.
     let mut c = app();
     ctrl(&mut c, 'd');
-    assert_eq!((c.screen, at(&c).as_str()), (Screen::Queue, "c.rs"));
-    // `d` is the notes view's alone.
+    assert_eq!((c.in_pane(), at(&c).as_str()), (false, "c.rs"));
+    // `d` deletes a note and moves nothing.
     key(&mut c, 'd');
-    assert_eq!((c.screen, at(&c).as_str()), (Screen::Queue, "c.rs"));
+    assert_eq!((c.in_pane(), at(&c).as_str()), (false, "c.rs"));
 }
 
 #[test]
@@ -466,9 +505,70 @@ fn the_selected_unit_stays_selected_through_a_rebuild() {
 // ---- Deciding ----------------------------------------------------------------
 
 #[test]
-fn a_and_f_decide_the_files_pending_units_as_one_step_and_move_on() {
+fn a_and_f_decide_the_unit_under_the_cursor_and_move_on_inside_the_file() {
     let mut a = app();
+    assert_eq!((at(&a).as_str(), symbol(&a)), ("c.rs", "close_a"));
     let effects = key(&mut a, 'a');
+    assert!(effects.contains(&Effect::Save));
+    assert_eq!(accepted(&a), ["close_a", "tidy", "quiet"], "one unit");
+    assert_eq!(a.review.history.undo.len(), 1);
+    // On to the file's next pending unit: the row stays.
+    assert_eq!((at(&a).as_str(), symbol(&a)), ("c.rs", "close_b"));
+    key(&mut a, 'f');
+    assert_eq!(a.overlay, Overlay::None, "a flag asks for no note");
+    assert_eq!(a.flagged_listed().len(), 1);
+    // None below: the one above, before the next file.
+    assert_eq!((at(&a).as_str(), symbol(&a)), ("c.rs", "c_helper"));
+    key(&mut a, 'a');
+    assert_eq!((at(&a).as_str(), symbol(&a)), ("l0.rs", "look_a"));
+    assert!(lines(&a, 120, 30)[5].starts_with("   ┃ c.rs flagged  "));
+    // `u` takes back one step: a unit, and goes to it.
+    key(&mut a, 'u');
+    assert_eq!((at(&a).as_str(), symbol(&a)), ("c.rs", "c_helper"));
+    assert_eq!(accepted(&a), ["close_a", "tidy", "quiet"]);
+    key(&mut a, 'u');
+    assert_eq!(symbol(&a), "close_b");
+    assert!(!text(&a, 120, 30).contains("flagged"));
+    key(&mut a, 'u');
+    assert_eq!(accepted(&a), ["tidy", "quiet"]);
+    assert_eq!(symbol(&a), "close_a");
+}
+
+#[test]
+fn double_brackets_move_the_panes_cursor_over_the_units_and_the_pane_follows() {
+    let mut a = app();
+    let bar = |a: &App| {
+        let s = lines(a, 120, 8);
+        let at = s.iter().filter(|l| l.contains("│▌┃ ")).count();
+        (at, s.join("\n"))
+    };
+    for (keys, row, unit) in [
+        ("]]", "c.rs", "close_b"),
+        ("[[", "c.rs", "close_a"),
+        ("[[", "c.rs", "c_helper"),
+        // At the ends, the neighbouring file.
+        ("3]]", "l0.rs", "look_a"),
+        ("]]", "l0.rs", "look_b"),
+        ("[[", "l0.rs", "look_a"),
+        ("[[", "c.rs", "close_b"),
+    ] {
+        v2::press(&mut a, keys);
+        assert_eq!((at(&a).as_str(), symbol(&a)), (row, unit), "{keys}");
+        // The unit's head, with the bar, is on show in a short pane.
+        let (bars, s) = bar(&a);
+        assert_eq!(bars, 1, "{keys}\n{s}");
+        assert!(s.contains(&format!("│▌┃ {unit}")), "{keys}\n{s}");
+    }
+    assert_eq!(accepted(&a), ["tidy", "quiet"], "moves decide nothing");
+    // `j` is over the rows: the next file's lead unit.
+    key(&mut a, 'j');
+    assert_eq!((at(&a).as_str(), symbol(&a)), ("l0.rs", "look_a"));
+}
+
+#[test]
+fn a_selected_row_is_decided_as_one_step_and_the_cursor_moves_on() {
+    let mut a = app();
+    let effects = v2::press(&mut a, "Va");
     assert!(effects.contains(&Effect::Save));
     assert_eq!(a.overlay, Overlay::None);
     assert_eq!(a.status, "Accepted 3 units.");
@@ -480,19 +580,19 @@ fn a_and_f_decide_the_files_pending_units_as_one_step_and_move_on() {
     assert_eq!(a.review.history.undo.len(), 1);
     // On to the next file with something pending.
     assert_eq!(at(&a), "l0.rs");
-    key(&mut a, 'f');
+    v2::press(&mut a, "Vf");
     assert_eq!(a.status, "Flagged 2 units.");
     assert_eq!(a.overlay, Overlay::None, "a flag asks for no note");
     assert_eq!(at(&a), "l1.rs");
     // The rows say it: the flag after the name; the accepted file is still
     // listed, and has no word for it.
     let s = lines(&a, 120, 30);
-    assert!(s[4].starts_with("   ┃ c.rs  "), "{}", s[4]);
-    assert!(s[5].starts_with("   ┃ l0.rs ⚑  "), "{}", s[5]);
+    assert!(s[5].starts_with("   ┃ c.rs  "), "{}", s[5]);
+    assert!(s[6].starts_with("   ┃ l0.rs flagged  "), "{}", s[6]);
     // `u` takes back one step: a file.
     key(&mut a, 'u');
     assert_eq!(at(&a), "l0.rs");
-    assert!(!text(&a, 120, 30).contains('⚑'));
+    assert!(!text(&a, 120, 30).contains("flagged"));
     key(&mut a, 'u');
     assert_eq!(accepted(&a), ["tidy", "quiet"]);
     assert_eq!(at(&a), "c.rs");
@@ -517,7 +617,7 @@ fn a_selection_of_rows_is_decided_at_once() {
 #[test]
 fn the_keys_can_be_rebound_in_the_config() {
     let cfg: Config =
-        toml::from_str("[keys]\n\"move.next_file\" = \"n\"\n\"decide.accept_file\" = \"<c-a>\"\n")
+        toml::from_str("[keys]\n\"move.next_file\" = \"n\"\n\"decide.accept\" = \"<c-a>\"\n")
             .unwrap();
     let (keys, _) = cfg.keymap().unwrap();
     let mut a = app_keys(units(), cfg, keys);
@@ -526,15 +626,16 @@ fn the_keys_can_be_rebound_in_the_config() {
     key(&mut a, 'n');
     assert_eq!(symbol(&a), "look_a");
     let before = decisions(&a);
-    shift_a(&mut a);
-    assert_eq!(decisions(&a), before, "A is unbound");
-    // The file's pending units, at once, as one undo step.
+    key(&mut a, 'a');
+    assert_eq!(decisions(&a), before, "a is unbound");
+    // The unit under the cursor.
     ctrl(&mut a, 'a');
     assert_eq!(
         accepted(&a),
-        ["tidy", "look_a", "look_b", "quiet"],
+        ["tidy", "look_a", "quiet"],
         "and the 2 accepted for you"
     );
+    assert_eq!(symbol(&a), "look_b");
     assert_eq!(a.review.history.undo.len(), 1);
 }
 
@@ -550,8 +651,8 @@ fn the_keys_are_in_the_help_overlay_and_the_legend_shows_when_it_fits() {
             out.contains("]f [f  next / previous file"),
             "{w}x{h}\n{out}"
         );
-        assert!(out.contains("a f  accept / flag the f"), "{w}x{h}\n{out}");
-        for gone in ["sidebar", "open / close", "list by file", "zf"] {
+        assert!(out.contains("a f  accept / flag the u"), "{w}x{h}\n{out}");
+        for gone in ["sidebar", "open / close", "list by file"] {
             assert!(!out.contains(gone), "{w}x{h}: {gone}\n{out}");
         }
     }
@@ -559,9 +660,9 @@ fn the_keys_are_in_the_help_overlay_and_the_legend_shows_when_it_fits() {
     // keys.
     let mut a = app();
     a.overlay = Overlay::Help;
-    let out = text(&a, 100, 40);
+    let out = text(&a, 200, 50);
     assert!(
-        out.contains("l/⏎ h/esc  look closer or open / fold or go up"),
+        out.contains("l/⏎ h/esc  into the code, or fold / fold or go up"),
         "{out}"
     );
     // A bigger terminal never loses the legend: the keys take another
@@ -571,8 +672,7 @@ fn the_keys_are_in_the_help_overlay_and_the_legend_shows_when_it_fits() {
         assert!(
             out.contains("legend")
                 && out.contains("┃ close look")
-                && out.contains("○ accepted for you")
-                && out.contains("⚑ flagged"),
+                && out.contains("┃ routine  │ accepted for you"),
             "{w}x{h}\n{out}"
         );
         assert!(!out.contains("needs fix"), "{w}x{h}\n{out}");
@@ -581,12 +681,12 @@ fn the_keys_are_in_the_help_overlay_and_the_legend_shows_when_it_fits() {
     // view's own in the unit view.
     let mut f = app();
     key(&mut f, 'l');
-    assert_eq!(f.screen, Screen::Unit);
+    assert!(f.in_pane());
     f.overlay = Overlay::Help;
     let out = text(&f, 100, 40);
-    assert!(out.contains("keys · unit"), "{out}");
+    assert!(out.contains("keys · code"), "{out}");
     assert!(!out.contains("resolved: ok"), "{out}");
-    assert!(out.contains("tests that cover this unit"), "{out}");
+    assert!(out.contains("open in the editor"), "{out}");
     // The footer has no file button.
     a.overlay = Overlay::None;
     let out = text(&a, 120, 30);
@@ -625,7 +725,7 @@ fn a_large_review_asks_about_a_file_when_the_cursor_gets_to_it() {
     assert_eq!(ids, ["src/l0.rs::look_a", "src/l0.rs::look_b"]);
     // Its row turns while the agent describes it.
     let s = lines(&a, 120, 30);
-    let row = s[5].split('│').next().unwrap().trim_end();
+    let row = s[6].split('│').next().unwrap().trim_end();
     assert!(row.starts_with("▌  ┃ l0.rs "), "{row}");
     assert!(
         teer::tui::slim::SPINNER.iter().any(|f| row.ends_with(f)),

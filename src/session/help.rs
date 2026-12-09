@@ -1,64 +1,19 @@
-//! What the help (`?`) lists: the actions each screen and panel handles,
-//! in the help's groups (Move, Decide, Look closer, More, Finish), pairs on
-//! one row, built from the keymap. Front ends lay the rows out.
+//! What the help (`?`) lists: the actions the queue and each panel
+//! handle, in the help's groups (Move, Decide, Look closer, More, Finish),
+//! pairs on one row, built from the keymap. The queue has one list for the
+//! tree and the code pane: what a key does where the focus is, and the
+//! keys that do nothing there under "Not now". Front ends lay the rows out.
 
-use serde::Serialize;
-
-use super::app::{App, Overlay, Screen};
+use super::app::{App, Overlay};
 use crate::keymap::Action;
 
 /// The actions the queue handles, for the help, in the order it lists them
 /// inside each of its groups (Move, Decide, Look closer, More, Finish).
-/// `A` and `F` do there what `a` and `f` do, which the help lists.
 pub const QUEUE: &[Action] = &[
     Action::MoveDown,
     Action::MoveUp,
     Action::MoveFirst,
     Action::MoveLast,
-    Action::MoveNextPending,
-    Action::MovePrevPending,
-    Action::MoveNextFile,
-    Action::MovePrevFile,
-    Action::ScrollHalfDown,
-    Action::ScrollHalfUp,
-    Action::ScrollPageDown,
-    Action::ScrollPageUp,
-    Action::FindUnit,
-    Action::DecideAccept,
-    Action::DecideFlag,
-    Action::InsertLeave,
-    Action::NoteEdit,
-    Action::VisualStart,
-    Action::HistoryUndo,
-    Action::HistoryRedo,
-    Action::HistoryRepeat,
-    Action::ViewOpen,
-    Action::ViewBack,
-    Action::AskOpen,
-    Action::GotoDefinition,
-    Action::GotoCallers,
-    Action::GotoEditor,
-    Action::ToolTests,
-    Action::ToolSecurity,
-    Action::ToolFix,
-    Action::ToggleAutoAccepted,
-    Action::ToggleSurface,
-    Action::ToolHistory,
-    Action::ToolNotes,
-    Action::ToolFlagged,
-    Action::ToolSettings,
-    Action::ToolMode,
-    Action::FinishApp,
-    Action::HelpOpen,
-    Action::FinishOpen,
-    Action::ReviewRerun,
-    Action::ReviewReset,
-    Action::ViewClose,
-];
-
-/// The actions the unit view handles, for the help, in the order it lists
-/// them inside each of its groups (Move, Decide, Look closer, More, Finish).
-pub const UNIT: &[Action] = &[
     Action::MoveNextPending,
     Action::MovePrevPending,
     Action::MoveNextUnit,
@@ -67,104 +22,42 @@ pub const UNIT: &[Action] = &[
     Action::MovePrevHunk,
     Action::MoveNextFile,
     Action::MovePrevFile,
-    Action::MoveNextTile,
-    Action::MovePrevTile,
-    Action::ToggleZoom,
-    Action::MoveDown,
-    Action::MoveUp,
-    Action::MoveFirst,
-    Action::MoveLast,
     Action::ScrollHalfDown,
     Action::ScrollHalfUp,
     Action::ScrollPageDown,
     Action::ScrollPageUp,
     Action::FindUnit,
-    Action::ViewBack,
     Action::DecideAccept,
     Action::DecideFlag,
-    Action::DecideAcceptFile,
-    Action::DecideFlagFile,
     Action::NoteEdit,
-    Action::HistoryUndo,
-    Action::HistoryRedo,
-    Action::HistoryRepeat,
-    Action::AskOpen,
-    Action::GotoDefinition,
-    Action::GotoCallers,
-    Action::GotoEditor,
-    Action::ToolTests,
-    Action::ToolSecurity,
-    Action::ToolProve,
-    Action::ToolFix,
+    Action::NoteDelete,
+    Action::MarkUseful,
+    Action::MarkNotUseful,
     Action::FixApply,
     Action::FixApplyAll,
-    Action::InsertLeave,
+    Action::VisualStart,
+    Action::HistoryUndo,
+    Action::ViewOpen,
+    Action::ViewBack,
+    Action::AskOpen,
+    Action::MoveNextTile,
+    Action::MovePrevTile,
+    Action::ToggleZoom,
+    Action::GotoEditor,
+    Action::ToolFix,
     Action::SendSession,
-    Action::ToolHistory,
-    Action::ToolNotes,
-    Action::ToolFlagged,
+    Action::SendFlagged,
+    Action::ToggleAutoAccepted,
+    Action::ToggleSeverity,
+    Action::ToggleFlagged,
+    Action::ToggleProposed,
     Action::ToolSettings,
-    Action::ToolMode,
-    Action::FinishApp,
     Action::HelpOpen,
     Action::FinishOpen,
     Action::ReviewRerun,
     Action::ReviewReset,
     Action::ViewClose,
 ];
-
-/// The actions the flagged list handles, for the help, in the order it
-/// lists them inside each of its groups.
-pub const FLAGGED: &[Action] = &[
-    Action::MoveNextPending,
-    Action::MovePrevPending,
-    Action::MoveNextHunk,
-    Action::MovePrevHunk,
-    Action::MoveDown,
-    Action::MoveUp,
-    Action::MoveFirst,
-    Action::MoveLast,
-    Action::ScrollHalfDown,
-    Action::ScrollHalfUp,
-    Action::ScrollPageDown,
-    Action::ScrollPageUp,
-    Action::FindUnit,
-    Action::ViewBack,
-    Action::DecideAccept,
-    Action::DecideFlag,
-    Action::NoteEdit,
-    Action::HistoryUndo,
-    Action::HistoryRedo,
-    Action::ViewOpen,
-    Action::AskOpen,
-    Action::GotoDefinition,
-    Action::GotoCallers,
-    Action::GotoEditor,
-    Action::ToolTests,
-    Action::ToolSecurity,
-    Action::ToolFix,
-    Action::ToolFlagged,
-    Action::ToolHistory,
-    Action::ToolNotes,
-    Action::ToolMode,
-    Action::HelpOpen,
-    Action::FinishOpen,
-    Action::ViewClose,
-];
-
-/// What the flagged list says an action does where `?` lists it, when
-/// that differs from the keymap's words.
-pub fn flagged_describe(a: Action) -> Option<&'static str> {
-    Some(match a {
-        Action::MoveNextPending | Action::MoveDown => "next flagged unit",
-        Action::MovePrevPending | Action::MoveUp => "previous flagged unit",
-        Action::ViewOpen => "look closer at it",
-        Action::DecideAccept => "accept it: it leaves the list",
-        Action::DecideFlag => "remove its flag: it leaves the list",
-        Action::ToolFlagged => "back",
-        _ => return None,
-    })
-}
 
 /// The actions the sheet handles, for the help. `⏎` (the step) and `esc`
 /// (close) are the sheet's own keys, as on every sheet.
@@ -175,7 +68,7 @@ pub const FINISH: &[Action] = &[
     Action::MoveLast,
     Action::MoveNextPending,
     Action::NoteEdit,
-    Action::FinishYank,
+    Action::SendFlagged,
     Action::ScrollHalfDown,
     Action::ScrollHalfUp,
     Action::ScrollPageDown,
@@ -185,35 +78,7 @@ pub const FINISH: &[Action] = &[
     Action::HelpOpen,
 ];
 
-/// The actions the notes view handles.
-pub const NOTES: &[Action] = &[
-    Action::MoveDown,
-    Action::MoveUp,
-    Action::MoveFirst,
-    Action::MoveLast,
-    Action::NoteEdit,
-    Action::NoteDelete,
-    Action::ViewOpen,
-    Action::ViewBack,
-    Action::ViewClose,
-    Action::HelpOpen,
-    Action::FinishYank,
-    Action::FinishOpen,
-];
-
-/// The actions the commits view handles.
-pub const COMMITS: &[Action] = &[
-    Action::MoveDown,
-    Action::MoveUp,
-    Action::MoveFirst,
-    Action::MoveLast,
-    Action::ViewOpen,
-    Action::ViewBack,
-    Action::ViewClose,
-    Action::ToolHistory,
-];
-
-/// The actions a jump list (`gd`, `gr`) handles.
+/// The actions the find list (`/`) handles.
 pub const JUMP: &[Action] = &[
     Action::MoveDown,
     Action::MoveUp,
@@ -233,36 +98,25 @@ pub fn help_panel(app: &App) -> Option<(&'static str, &'static [Action])> {
         other => other,
     };
     match over {
-        Overlay::Notes { .. } | Overlay::ConfirmDeleteNote { .. } => Some(("notes", NOTES)),
-        Overlay::Commits { .. } => Some(("commits", COMMITS)),
         Overlay::Jump { .. } => Some(("jump list", JUMP)),
         Overlay::Finish { .. } => Some(("finish", FINISH)),
         _ => None,
     }
 }
 
-/// The actions the screen or panel the help is about handles: the open
-/// panel, else the screen.
+/// The actions the panel the help is about handles; with none open, the
+/// queue's.
 pub fn screen_actions(app: &App) -> &'static [Action] {
-    match help_panel(app) {
-        Some((_, actions)) => actions,
-        None => match app.screen {
-            Screen::Queue => QUEUE,
-            Screen::Unit => UNIT,
-            Screen::Flagged => FLAGGED,
-        },
-    }
+    help_panel(app).map_or(QUEUE, |(_, actions)| actions)
 }
 
-/// What the help calls the screen or panel it is about.
+/// What the help calls what it is about: the panel, else where the focus
+/// is.
 pub fn screen_name(app: &App) -> &'static str {
     match help_panel(app) {
         Some((name, _)) => name,
-        None => match app.screen {
-            Screen::Queue => "queue",
-            Screen::Unit => "unit",
-            Screen::Flagged => "flagged units",
-        },
+        None if app.in_pane() => "code",
+        None => "files",
     }
 }
 
@@ -280,15 +134,13 @@ pub fn group_of(a: Action) -> usize {
         | MoveNextHunk | MovePrevHunk | MoveNextFile | MovePrevFile | MoveNextUnit
         | MovePrevUnit | ScrollHalfDown | ScrollHalfUp | ScrollPageDown | ScrollPageUp
         | FindUnit | ViewBack => 0,
-        DecideAccept | DecideFlag | NoteEdit | DecideAcceptFile | DecideFlagFile | VisualStart
-        | HistoryUndo | HistoryRedo | HistoryRepeat | NoteDelete | FixApply | FixApplyAll
-        | InsertLeave => 1,
-        ViewOpen | AskOpen | GotoDefinition | GotoCallers | GotoEditor | ToolTests
-        | ToolSecurity | ToolProve | ToolFix | ToolFlagged | MoveNextTile | MovePrevTile
-        | ToggleZoom | SendSession => 2,
-        ToggleAutoAccepted | ToggleSurface | ToolHistory | ToolNotes | ToolSettings | ToolMode
+        DecideAccept | DecideFlag | NoteEdit | VisualStart | HistoryUndo | NoteDelete
+        | FixApply | FixApplyAll | MarkUseful | MarkNotUseful => 1,
+        ViewOpen | AskOpen | GotoEditor | ToolFix | MoveNextTile | MovePrevTile | ToggleZoom
+        | SendSession | SendFlagged => 2,
+        ToggleAutoAccepted | ToggleSeverity | ToggleFlagged | ToggleProposed | ToolSettings
         | HelpOpen => 3,
-        FinishOpen | FinishYank | FinishApp | ReviewRerun | ReviewReset | ViewClose => 4,
+        FinishOpen | ReviewRerun | ReviewReset | ViewClose => 4,
     }
 }
 
@@ -303,10 +155,8 @@ pub const PAIRS: &[(Action, Action)] = &[
     (Action::ScrollHalfDown, Action::ScrollHalfUp),
     (Action::ScrollPageDown, Action::ScrollPageUp),
     (Action::DecideAccept, Action::DecideFlag),
-    (Action::DecideAcceptFile, Action::DecideFlagFile),
-    (Action::HistoryUndo, Action::HistoryRedo),
+    (Action::MarkUseful, Action::MarkNotUseful),
     (Action::ViewOpen, Action::ViewBack),
-    (Action::GotoDefinition, Action::GotoCallers),
     (Action::MoveNextTile, Action::MovePrevTile),
 ];
 
@@ -344,17 +194,19 @@ pub fn joined(a: &str, b: &str) -> String {
 
 /// One row of the help: the keys and what they do; and each action on
 /// it with its keys, for a click to press.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HelpRow {
     pub keys: String,
     pub what: String,
     pub each: Vec<Hint>,
+    /// It does nothing right now: listed under [`NOT_NOW`], shown dim.
+    pub off: bool,
 }
 
 /// A key and what it does.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hint {
-    /// As the keymap labels it: `gd`, `<space>a`, `:w`.
+    /// As the keymap labels it: `gf`, `<space>e`, `:w`.
     pub keys: String,
     /// The action's id (`decide.accept`), for a click to run.
     pub action: &'static str,
@@ -377,145 +229,157 @@ impl Hint {
 pub fn describe(app: &App, a: Action) -> &'static str {
     match (help_panel(app), a) {
         (Some(("finish", _)), Action::NoteEdit) => "edit the commit message or summary",
-        (None, a) if app.screen == Screen::Flagged => flagged_describe(a).unwrap_or(a.describe()),
-        (None, a) if app.screen == Screen::Queue && app.mode.improves() => {
-            improve_describe(a).unwrap_or(a.describe())
-        }
-        (None, a) if app.screen == Screen::Queue => queue_describe(a).unwrap_or(a.describe()),
+        (None, Action::ToggleFlagged) if app.flagged_only => "list every unit again",
+        (None, Action::ToggleProposed) if app.proposed_only => "list every unit again",
+        (None, a) if app.in_pane() => pane_describe(app, a).unwrap_or(a.describe()),
+        (None, a) => tree_describe(a).unwrap_or(a.describe()),
         _ => a.describe(),
     }
 }
 
-/// What the queue says an action does where `?` lists it, when that
-/// differs from the keymap's words: the cursor is on a file or a
-/// directory of the tree.
-pub fn queue_describe(a: Action) -> Option<&'static str> {
+/// What an action does with the focus on the tree, when that differs
+/// from the keymap's words: the cursor is on a file or a directory.
+pub fn tree_describe(a: Action) -> Option<&'static str> {
     Some(match a {
-        Action::MoveFirst => "first row",
-        Action::MoveLast => "last row",
+        Action::MoveFirst => "first file",
+        Action::MoveLast => "last file",
         Action::MoveNextPending => "next pending file",
         Action::MovePrevPending => "previous pending file",
-        Action::DecideAccept => "accept the file's pending units",
-        Action::DecideFlag => "flag the file's pending units",
-        Action::VisualStart => "select rows",
-        Action::ViewOpen => "look closer or open",
+        Action::ViewOpen => "into the code, or fold",
         Action::ViewBack => "fold or go up",
+        Action::ViewClose => "quit",
         _ => return None,
     })
 }
 
-/// What improve mode's list says an action does where `?` lists it, when
-/// that differs from the keymap's words: the cursor is on an insert.
-pub fn improve_describe(a: Action) -> Option<&'static str> {
+/// What an action does with the focus in the pane, when that differs
+/// from the keymap's words: the move keys scroll what has the focus.
+pub fn pane_describe(app: &App, a: Action) -> Option<&'static str> {
     Some(match a {
-        Action::MoveDown => "next insert",
-        Action::MoveUp => "previous insert",
-        Action::MoveFirst => "first insert",
-        Action::MoveLast => "last insert",
-        Action::MoveNextPending => "next insert still proposed",
-        Action::MovePrevPending => "previous insert still proposed",
-        Action::DecideAccept | Action::FixApply => "mark the insert to add (again: take it back)",
-        Action::FixApplyAll => "mark every insert of its unit to add",
-        Action::DecideFlag => "flag its unit: its inserts to add go to your agent with the notes",
-        Action::FinishOpen => "put the inserts to add in",
-        Action::ViewOpen => "look closer at the insert",
+        Action::MoveDown => "scroll down",
+        Action::MoveUp => "scroll up",
+        Action::MoveFirst => "to the top",
+        Action::MoveLast => "to the end",
+        Action::ViewOpen => "ask the first question offered",
+        Action::ViewBack | Action::ViewClose if app.pane.zoom => "end the zoom",
+        Action::ViewBack | Action::ViewClose if app.pane.ask => "close the ask tile",
+        Action::ViewBack | Action::ViewClose => "back to the files",
         _ => return None,
     })
 }
 
 /// Does `a` do something right now, where the help was opened? The help
 /// lists only these: no undo with nothing to undo, no hunk to put in with
-/// none proposed, no tile keys with no tile open, nothing that needs an
-/// agent without one. In a panel (the notes, the sheet) its keys all count.
+/// none proposed, no tile keys with no tile open, no selection with the
+/// focus in the pane, nothing that needs an agent without one. In a panel
+/// (the sheet) its keys all count.
 pub fn relevant(app: &App, a: Action) -> bool {
-    use crate::review::model::{Decision, DiveKind};
+    use crate::review::model::Decision;
     use Action::*;
-    if help_panel(app).is_some() {
-        return true;
+    match help_panel(app) {
+        Some(("finish", _)) if a == SendFlagged => return app.flagged_to_send() > 0,
+        Some(_) => return true,
+        None => {}
     }
     if AGENT_KEYS.contains(&a) && !app.can_ask() {
         return false;
     }
     let units = &app.review.units;
-    let unit = app.current_unit();
-    let in_unit = app.screen == Screen::Unit;
+    let unit = app.selected();
+    let in_pane = app.in_pane();
     let pending = || units.iter().any(|u| u.decision == Decision::Pending);
     let files = || {
         let mut all = units.iter().map(|u| &u.file);
         all.next().is_some_and(|first| all.any(|f| f != first))
     };
     match a {
-        HistoryUndo => app.review.history.can_undo(),
-        HistoryRedo => app.review.history.can_redo(),
-        HistoryRepeat => app.last_decision.is_some(),
-        // In the flagged list these go through the flagged units.
-        MoveNextPending | MovePrevPending => app.screen == Screen::Flagged || pending(),
+        HistoryUndo => app.can_undo(),
+        NoteDelete => unit.is_some_and(|u| !u.dive.note.trim().is_empty()),
+        MarkUseful | MarkNotUseful => {
+            unit.is_some_and(|u| !crate::review::comments::comments(u).is_empty())
+        }
+        MoveNextPending | MovePrevPending => pending(),
         MoveNextFile | MovePrevFile => files(),
-        MoveNextUnit | MovePrevUnit => in_unit && app.unit_mates().len() > 1,
-        // In the queue it folds a directory, or goes to it: the tree's,
-        // not the list of inserts'.
-        ViewBack if app.screen == Screen::Queue => {
+        MoveNextUnit | MovePrevUnit => app.order.len() > 1,
+        // On the tree it folds a directory, or goes to it.
+        ViewBack if !in_pane => {
             let dir = |r: &super::tree::TreeRow| r.kind == super::tree::RowKind::Dir;
-            !app.mode.improves() && app.rows().iter().any(dir)
+            app.rows().iter().any(dir)
         }
-        MoveNextHunk | MovePrevHunk => {
-            !in_unit || app.unit.hunks.borrow().len() + app.unit.fixes.borrow().len() > 1
-        }
-        MoveNextTile | MovePrevTile | ToggleZoom => !app.unit.tiles.is_empty(),
+        // In the pane, `enter` asks what the ask tile offers.
+        ViewOpen if in_pane => app.pane.on_ask && app.offers_at_once(),
+        ViewOpen => unit.is_some() || app.dir.is_some(),
+        MoveNextHunk | MovePrevHunk => app.pane.hunks.borrow().len() > 1,
+        MoveNextTile | MovePrevTile => in_pane && app.pane.ask,
+        ToggleZoom => in_pane,
         ScrollHalfDown | ScrollHalfUp | ScrollPageDown | ScrollPageUp => {
             app.detail_max_scroll.get() > 0
         }
+        VisualStart if in_pane => false,
         FindUnit | VisualStart => app.order.len() > 1,
-        DecideAcceptFile | DecideFlagFile => unit.is_some_and(|c| {
-            units
-                .iter()
-                .filter(|u| u.file == c.file && u.decision == Decision::Pending)
-                .count()
-                > 1
-        }),
-        GotoCallers => unit.is_some_and(|u| !u.callers.is_empty()),
-        ToolSecurity | ToggleSurface => app.security.enabled,
-        ToolProve => unit.is_some_and(|u| {
-            u.dive
-                .results
-                .get(&DiveKind::Security)
-                .and_then(|r| r.audit.as_ref())
-                .is_some_and(|a| !a.findings.is_empty() && !a.proving)
-        }),
-        FixApply | FixApplyAll => unit.and_then(|u| app.shown_proposal(u)).is_some_and(|p| {
-            p.hunks
-                .iter()
-                .any(|h| h.state == crate::fix::HunkState::Proposed)
-        }),
-        InsertLeave => app.mode.improves() && (in_unit || app.insert_at().is_some()),
-        SendSession => {
-            in_unit && unit.is_some_and(|u| app.unit.panel.is_some_and(|p| app.can_send(u, p)))
-        }
+        FixApply | FixApplyAll => app.hunks_to_put().is_some(),
+        SendSession => app.ask_focused() && unit.is_some_and(|u| app.can_send(u)),
+        SendFlagged => app.fix_line().is_some(),
         ToggleAutoAccepted => app.auto_accepted() > 0,
-        ToolHistory => app.review.pr.is_some() || !app.review.intent.commits.is_empty(),
-        ToolNotes => !crate::notes::noted(&app.review).is_empty(),
-        ToolFlagged => {
-            app.screen == Screen::Flagged
-                || units.iter().any(|u| u.decision == Decision::Investigate)
+        ToggleFlagged => {
+            app.flagged_only || units.iter().any(|u| u.decision == Decision::Investigate)
         }
+        ToggleProposed => app.proposed_only || app.proposed_count() > 0,
         ReviewReset => units.iter().any(|u| u.decision != Decision::Pending),
         _ => true,
     }
 }
 
-/// The help's rows for `actions`, by group: each group's name and its
-/// rows, pairs on one row, unbound actions left out.
-pub fn help_groups(app: &App, actions: &[Action]) -> Vec<(&'static str, Vec<HelpRow>)> {
-    let mut groups: Vec<(&'static str, Vec<HelpRow>)> =
-        GROUPS.iter().map(|g| (*g, Vec::new())).collect();
-    // Only what does something right now: what the mode leaves out, and
-    // what has nothing to act on, isn't listed.
-    let actions: Vec<Action> = actions
-        .iter()
-        .copied()
-        .filter(|&a| app.allows(a) && relevant(app, a))
-        .collect();
-    let actions = &actions[..];
+/// The help's last group: the keys of the screen that do nothing right
+/// now, each with why. Hidden until `?` is pressed again ([`help_shown`]).
+pub const NOT_NOW: &str = "Not now";
+
+/// Why `a` does nothing right now, in a few words; empty when the help
+/// has no better word than "not now".
+pub fn why_not(app: &App, a: Action) -> String {
+    use Action::*;
+    if AGENT_KEYS.contains(&a) && !app.can_ask() {
+        return "needs an agent".into();
+    }
+    match a {
+        HistoryUndo => "nothing to undo",
+        NoteDelete => "no note",
+        MarkUseful | MarkNotUseful => "no finding on this unit",
+        MoveNextPending | MovePrevPending => "nothing pending",
+        MoveNextFile | MovePrevFile => "one file only",
+        MoveNextUnit | MovePrevUnit => "one unit only",
+        MoveNextHunk | MovePrevHunk => "one hunk only",
+        MoveNextTile | MovePrevTile => "no ask tile open",
+        ToggleZoom => "the focus is on the files",
+        VisualStart if app.in_pane() => "the focus is in the code",
+        ViewOpen if app.in_pane() => "nothing offered to ask",
+        ScrollHalfDown | ScrollHalfUp | ScrollPageDown | ScrollPageUp => "nothing to scroll",
+        FixApply | FixApplyAll => "no change proposed",
+        ToggleAutoAccepted => "none accepted for you",
+        ToggleFlagged => "nothing flagged",
+        ToggleProposed => "no change proposed",
+        ReviewReset => "no decisions",
+        SendSession => "no answer in the ask tile",
+        SendFlagged => "nothing flagged to send",
+        ViewBack => "nothing to fold",
+        FindUnit | VisualStart => "one unit only",
+        _ => "",
+    }
+    .into()
+}
+
+/// The rows for `actions`, each with the group it is listed under: pairs
+/// on one row, unbound actions left out. `off` rows say why they do
+/// nothing.
+fn rows_of(app: &App, actions: &[Action], off: bool) -> Vec<(usize, HelpRow)> {
+    let what_of = |a: Action| {
+        let what = describe(app, a).to_string();
+        match why_not(app, a) {
+            why if off && !why.is_empty() => format!("{what} · {why}"),
+            _ => what,
+        }
+    };
+    let mut rows = Vec::new();
     for &a in actions {
         // The second of a pair is on the first one's row.
         if PAIRS
@@ -534,26 +398,84 @@ pub fn help_groups(app: &App, actions: &[Action]) -> Vec<(&'static str, Vec<Help
             .map(|(_, y)| *y)
             .filter(|y| !app.keys.labels(*y).is_empty());
         let row = match other {
-            Some(b) => HelpRow {
-                keys: format!("{keys} {}", app.keys.labels(b)),
-                what: joined(describe(app, a), describe(app, b)),
-                each: vec![Hint::of(app, a), Hint::of(app, b)],
-            },
+            Some(b) => {
+                let both = joined(describe(app, a), describe(app, b));
+                HelpRow {
+                    keys: format!("{keys} {}", app.keys.labels(b)),
+                    what: match why_not(app, a) {
+                        why if off && !why.is_empty() => format!("{both} · {why}"),
+                        _ => both,
+                    },
+                    each: vec![Hint::of(app, a), Hint::of(app, b)],
+                    off,
+                }
+            }
             None => HelpRow {
                 keys,
-                what: describe(app, a).to_string(),
+                what: what_of(a),
                 each: vec![Hint::of(app, a)],
+                off,
             },
         };
-        groups[group_of(a)].1.push(row);
+        rows.push((group_of(a), row));
     }
+    rows
+}
+
+/// The help's rows for `actions`, by group: each group's name and its
+/// rows. What does something right now comes first, in [`GROUPS`]; what
+/// has nothing to act on is listed last under [`NOT_NOW`], so every key
+/// of the screen can be found.
+pub fn help_groups(app: &App, actions: &[Action]) -> Vec<(&'static str, Vec<HelpRow>)> {
+    let mut groups: Vec<(&'static str, Vec<HelpRow>)> =
+        GROUPS.iter().map(|g| (*g, Vec::new())).collect();
+    let (now, not_now): (Vec<Action>, Vec<Action>) =
+        actions.iter().copied().partition(|&a| relevant(app, a));
+    for (g, row) in rows_of(app, &now, false) {
+        groups[g].1.push(row);
+    }
+    let off: Vec<HelpRow> = rows_of(app, &not_now, true)
+        .into_iter()
+        .map(|(_, row)| row)
+        .collect();
+    groups.push((NOT_NOW, off));
     groups.retain(|(_, rows)| !rows.is_empty());
     groups
 }
 
+/// The help as it shows first: `groups` without [`NOT_NOW`], and how many
+/// keys that group holds (`? again: N keys that do nothing now`). Once
+/// `?` was pressed again ([`App::help_all`]), every group and no count.
+pub fn help_shown(
+    app: &App,
+    mut groups: Vec<(&'static str, Vec<HelpRow>)>,
+) -> (Vec<(&'static str, Vec<HelpRow>)>, usize) {
+    if app.help_all {
+        return (groups, 0);
+    }
+    let hidden = (groups.iter().filter(|(name, _)| *name == NOT_NOW))
+        .flat_map(|(_, rows)| rows)
+        .map(|r| r.each.len())
+        .sum();
+    groups.retain(|(name, _)| *name != NOT_NOW);
+    (groups, hidden)
+}
+
+/// What the help's last line says while [`NOT_NOW`] is hidden.
+pub fn more_line(app: &App, hidden: usize) -> String {
+    let s = if hidden == 1 {
+        "key that does"
+    } else {
+        "keys that do"
+    };
+    format!(
+        "{} again: {hidden} {s} nothing now",
+        app.keys.label(Action::HelpOpen)
+    )
+}
+
 /// Keys that need an agent.
-/// (The Security tile isn't one: without an agent it shows teer's facts.)
-pub const AGENT_KEYS: [Action; 3] = [Action::AskOpen, Action::ToolProve, Action::ToolFix];
+pub const AGENT_KEYS: [Action; 2] = [Action::AskOpen, Action::ToolFix];
 
 #[cfg(test)]
 mod tests {
@@ -571,12 +493,9 @@ mod tests {
             Action::ToggleAutoAccepted,
             Action::ViewBack,
             Action::FinishOpen,
-            Action::ToolHistory,
         ] {
             assert!(QUEUE.contains(&a), "{}", a.id());
         }
-        assert!(!QUEUE.contains(&Action::FinishYank));
-        assert!(!QUEUE.contains(&Action::MoveNextHunk));
     }
 
     #[test]
@@ -591,17 +510,13 @@ mod tests {
             joined("scroll half a page down", "scroll half a page up"),
             "scroll half a page down / up"
         );
-        assert_eq!(
-            joined("undo the last decision", "redo"),
-            "undo the last decision / redo"
-        );
         assert_eq!(joined("open", "back"), "open / back");
         assert_eq!(joined("same", "same"), "same / same");
     }
 
     #[test]
     fn every_action_is_on_some_screen_once() {
-        let tables = [QUEUE, UNIT, FINISH, NOTES, COMMITS, JUMP];
+        let tables = [QUEUE, FINISH, JUMP];
         for a in Action::all() {
             assert!(
                 tables.iter().any(|t| t.contains(&a)),

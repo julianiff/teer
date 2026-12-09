@@ -2,10 +2,7 @@
 //! `tui::finish`): approving it, requesting changes, or commenting.
 //!
 //! The user's notes on units become inline review comments (when their line
-//! is part of the PR diff) or lines of the review summary. A flagged unit's
-//! standing security findings go under its inline note, and the summary
-//! gets a "Security" section with the findings and the facts that need a
-//! close look of every flagged unit. A hunk of a proposed change the
+//! is part of the PR diff) or lines of the review summary. A hunk of a proposed change the
 //! reviewer suggested (`p` on a pull request) becomes a GitHub suggestion
 //! on its lines when they are in the PR diff, merged into the unit's note
 //! when that lands on them; otherwise it goes into the summary's "Proposed
@@ -25,11 +22,7 @@ use crate::fix::{HunkState, ProposedHunk};
 use crate::gh::{self, Output as GhOut};
 use crate::git::ChangedFile;
 use crate::pr;
-use crate::review::model::{Decision, PrInfo, Range, Review, Side, Unit};
-use crate::security::Weight;
-use crate::security::order::{
-    cite_text, class_name, fact_place, facts_from, one_line, path_text, standing,
-};
+use crate::review::model::{PrInfo, Range, Review, Side, Unit};
 use crate::util::{DiffOp, diff_lines, sanitize};
 
 /// First line of every approval summary (editable by the user).
@@ -42,8 +35,6 @@ pub const BODY_MAX_LINES: usize = 40;
 pub const INLINE_MAX_CHARS: usize = 2000;
 /// Most inline comments in one review; the rest go into the summary.
 pub const INLINE_MAX: usize = 50;
-/// Most lines of the summary's Security section.
-pub const SECURITY_MAX_LINES: usize = 15;
 /// Longest "Proposed changes" section, in characters, on top of the
 /// summary's [`BODY_MAX_CHARS`]: the code isn't cut to fit the notes.
 pub const PROPOSED_MAX_CHARS: usize = 4000;
@@ -400,9 +391,6 @@ pub struct NoteEntry {
     pub note: String,
     /// Inline target; `None` means the note can only go into the summary.
     pub target: Option<(u32, Side)>,
-    /// A flagged unit's standing security findings, a Markdown list item
-    /// each, for under its inline note (see [`finding_lines`]).
-    pub security: Vec<String>,
 }
 
 /// A suggested hunk of a unit's proposed change ([`HunkState::Suggested`]),
@@ -484,7 +472,6 @@ pub fn collect_notes(review: &Review, order: &[usize]) -> Vec<NoteEntry> {
                 line: u.display_line(),
                 note,
                 target,
-                security: finding_lines(u),
             })
         })
         .collect()
@@ -506,14 +493,9 @@ pub fn collect_suggestions(review: &Review, order: &[usize]) -> Vec<SuggestionEn
     let mut hunks: HashMap<&Path, Vec<Range>> = HashMap::new();
     let mut out = Vec::new();
     for u in units {
-        // An insert marked to add goes as a suggestion too.
-        let suggested = crate::notes::proposals(u).into_iter().flat_map(|(k, p)| {
-            p.hunks.iter().filter(move |h| {
-                h.state == HunkState::Suggested
-                    || (k == crate::review::model::DiveKind::Improve
-                        && h.state == HunkState::Picked)
-            })
-        });
+        let suggested = crate::notes::proposal(u)
+            .into_iter()
+            .flat_map(|p| p.hunks.iter().filter(|h| h.state == HunkState::Suggested));
         for h in suggested {
             let path = safe_path(&h.file);
             let file = review.files.iter().find(|f| f.path == h.file);
@@ -531,7 +513,7 @@ pub fn collect_suggestions(review: &Review, order: &[usize]) -> Vec<SuggestionEn
                 symbol: sanitize(&u.symbol),
                 file: path.unwrap_or_else(|| sanitize(&h.file.to_string_lossy())),
                 lines: h.lines,
-                why: clamp_text(&one_line(&h.why), INLINE_MAX_CHARS),
+                why: clamp_text(&crate::notes::one_line(&h.why), INLINE_MAX_CHARS),
                 diff: whole_diff(file.and_then(|f| f.new_content.as_deref()), h),
                 inline,
             });
@@ -561,7 +543,7 @@ fn suggestion_body(file: &ChangedFile, shown: &[Range], h: &ProposedHunk) -> Opt
     } else {
         format!("{fence}suggestion\n{text}\n{fence}")
     };
-    let why = clamp_text(&one_line(&h.why), INLINE_MAX_CHARS);
+    let why = clamp_text(&crate::notes::one_line(&h.why), INLINE_MAX_CHARS);
     let body = if why.is_empty() {
         block
     } else {
@@ -575,87 +557,13 @@ fn code(text: &str) -> String {
     format!("`{}`", text.replace('`', "'"))
 }
 
-/// A flagged unit's standing security findings, most severe first, one
-/// Markdown list item each: severity and class, the title, the path from
-/// source to sink, what is missing. None when it isn't flagged.
-pub fn finding_lines(u: &Unit) -> Vec<String> {
-    if u.decision != Decision::Investigate {
-        return Vec::new();
-    }
-    standing(u)
-        .into_iter()
-        .map(|f| {
-            format!(
-                "- **{} · {}**: {} Path: {}. Missing: {}",
-                f.severity.word(),
-                class_name(f.class),
-                one_line(&f.title),
-                code(&path_text(f)),
-                one_line(&f.missing),
-            )
-        })
-        .collect()
-}
-
-/// The summary's "Security" section: for every flagged unit, in `order`
-/// (then those it doesn't list), its standing findings (severity, title,
-/// where they do harm) and its facts that need a close look (class, text,
-/// where). At most [`SECURITY_MAX_LINES`] lines. `None` when there is
-/// nothing to say.
-pub fn security_section(review: &Review, order: &[usize]) -> Option<String> {
-    let listed: HashSet<usize> = order.iter().copied().collect();
-    let flagged = order
-        .iter()
-        .copied()
-        .chain((0..review.units.len()).filter(|i| !listed.contains(i)))
-        .filter_map(|i| review.units.get(i))
-        .filter(|u| u.decision == Decision::Investigate);
-    let mut lines = Vec::new();
-    for u in flagged {
-        for f in standing(u) {
-            lines.push(format!(
-                "- **{}** · {}: {} ({})",
-                f.severity.word(),
-                class_name(f.class),
-                one_line(&f.title),
-                code(&cite_text(&f.sink)),
-            ));
-        }
-        for f in facts_from(u, Weight::Attention) {
-            lines.push(format!(
-                "- **found by teer** · {}: {} ({})",
-                class_name(f.class),
-                one_line(&f.text),
-                code(&fact_place(u, f)),
-            ));
-        }
-    }
-    if lines.is_empty() {
-        return None;
-    }
-    if lines.len() > SECURITY_MAX_LINES {
-        let more = lines.len() - (SECURITY_MAX_LINES - 1);
-        lines.truncate(SECURITY_MAX_LINES - 1);
-        lines.push(format!("- … and {more} more"));
-    }
-    Some(format!("### Security\n\n{}", lines.join("\n")))
-}
-
 /// The review to post for `review` listed in `order`: [`build_plan`] of its
 /// notes ([`collect_notes`]) and suggested hunks ([`collect_suggestions`]),
-/// the summary's [`security_section`] when there is one, then its
-/// [`proposed_section`]. The notes give way to the security section when
-/// the summary is too long for both; the proposed changes come on top.
+/// then the summary's [`proposed_section`].
 pub fn plan(review: &Review, order: &[usize], intro: &str, inline_on: bool) -> Plan {
     let notes = collect_notes(review, order);
     let suggestions = collect_suggestions(review, order);
     let (mut plan, rest) = place(&notes, &suggestions, intro, inline_on);
-    if let Some(section) = security_section(review, order) {
-        let section = clamp_text(&section, BODY_MAX_CHARS / 2);
-        let room = BODY_MAX_CHARS.saturating_sub(section.chars().count() + 2);
-        let body = clamp_text(&plan.body, room);
-        plan.body = format!("{body}\n\n{section}");
-    }
     if let Some(section) = proposed_section(&rest) {
         plan.body = format!("{}\n\n{section}", plan.body);
     }
@@ -738,22 +646,9 @@ fn compose_body(intro: &str, listed: &[&NoteEntry]) -> String {
     clamp_text(&out, BODY_MAX_CHARS)
 }
 
-/// An inline comment's body: the note, then the unit's security findings
-/// under a "Security" line.
-fn inline_body(e: &NoteEntry) -> String {
-    if e.security.is_empty() {
-        return e.note.clone();
-    }
-    let findings = e.security.join("\n");
-    clamp_text(
-        &format!("{}\n\n**Security** (teer)\n{findings}", e.note),
-        INLINE_MAX_CHARS,
-    )
-}
-
 /// The review to post: with `inline_on`, notes that have a target become
-/// inline comments (at most [`INLINE_MAX`]), a flagged unit's security
-/// findings under its note; everything else is listed in the summary.
+/// inline comments (at most [`INLINE_MAX`]); everything else is listed in
+/// the summary.
 pub fn build_plan(notes: &[NoteEntry], intro: &str, inline_on: bool) -> Plan {
     place(notes, &[], intro, inline_on).0
 }
@@ -781,7 +676,7 @@ fn place<'a>(
                     line,
                     start_line: None,
                     side,
-                    body: inline_body(e),
+                    body: e.note.clone(),
                     symbol: e.symbol.clone(),
                     suggestion: false,
                 });
@@ -1072,7 +967,7 @@ pub async fn post(
         }
         Ok(now) if !now.eq_ignore_ascii_case(&head) => {
             return Err(format!(
-                "PR #{n} has new commits since you reviewed it (reviewed {}, now {}). Run teer pr again.",
+                "PR #{n} has new commits since you reviewed it (reviewed {}, now {}). Run teer {n} again.",
                 &head[..7],
                 &now[..7.min(now.len())]
             ));
@@ -1145,6 +1040,7 @@ mod tests {
             callees: Vec::new(),
             decision: Decision::Accepted,
             summary: None,
+            explain: None,
             nbc_reason: None,
             dive: Default::default(),
             accepted_by: None,
@@ -1284,7 +1180,6 @@ mod tests {
             line: i,
             note: format!("n{i}"),
             target: t.then_some((i, Side::New)),
-            security: Vec::new(),
         };
         let notes: Vec<_> = (1..=60).map(|i| mk(i, i != 2)).collect();
         let p = build_plan(&notes, DEFAULT_INTRO, true);

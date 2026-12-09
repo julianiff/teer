@@ -1,7 +1,7 @@
 //! The queue on screen: the header says what is reviewed with the change's
 //! summary under it; the tree lists the changed files under their
-//! directories, each behind the icon of its level, with `⚑` when flagged
-//! and `⚠` when disputed; a line names the key that shows the units
+//! directories, each behind the bar of its level, with `flagged` when it is;
+//! a line names the key that shows the units
 //! accepted for you; the pane with the file's changes sits beside or below;
 //! the bottom bar counts, keeps the mode and says when nothing is pending;
 //! the note line; the help.
@@ -21,9 +21,9 @@ use teer::config::Config;
 use teer::keymap::{Action, Keymap, parse_keys};
 use teer::review::model::{
     BranchNames, Change, Commit, Decision, LineRef, Marker, PrInfo, PrMeta, Prep, Review, Risk,
-    SecondOpinion, Side, Unit, UnitStatus, Verdict,
+    Side, Unit, UnitStatus,
 };
-use teer::session::app::{Overlay, Screen};
+use teer::session::app::Overlay;
 use teer::tui::app::{App, Target};
 use teer::tui::{preview, slim, ui};
 
@@ -31,7 +31,7 @@ use teer::tui::{preview, slim, ui};
 const NOTE: &str = "The retry is gone and nothing replaces it when the call times out.";
 
 /// Unit `u{i}` named `name` in `file`, described with one statement of
-/// `risk`: high is ┃, medium ┃, low ┃.
+/// `risk`: high is •, medium •, low •.
 fn described(i: usize, file: &str, name: &str, risk: Risk) -> Unit {
     let mut u = unit(i, file);
     u.symbol = name.into();
@@ -49,22 +49,6 @@ fn described(i: usize, file: &str, name: &str, risk: Risk) -> Unit {
     u
 }
 
-/// A second model that disputes `u`'s statement.
-fn disputed(mut u: Unit) -> Unit {
-    let statement = u.changes[0].statement.clone();
-    u.checks.second = Some(SecondOpinion {
-        risk: u.changes[0].risk,
-        verdicts: vec![Verdict {
-            statement,
-            agree: false,
-            why: "the retry moved to client.rs".into(),
-            evidence: Vec::new(),
-        }],
-        missed: Vec::new(),
-    });
-    u
-}
-
 /// A unit with no behavior change: accepted for you.
 fn no_change(i: usize, file: &str) -> Unit {
     let mut u = unit(i, file);
@@ -72,8 +56,8 @@ fn no_change(i: usize, file: &str) -> Unit {
     u
 }
 
-/// ┃ `refund` pending, ┃ `create_order` flagged with [`NOTE`], ┃ `cart_row`
-/// accepted, ┃ `total` pending; two units accepted for you.
+/// • `refund` pending, • `create_order` flagged with [`NOTE`], • `cart_row`
+/// accepted, • `total` pending; two units accepted for you.
 fn units() -> Vec<Unit> {
     let mut flagged = described(1, "src/api/routes.rs", "create_order", Risk::Medium);
     flagged.decision = Decision::Investigate;
@@ -94,13 +78,10 @@ fn units() -> Vec<Unit> {
 fn queue_of(review: Review) -> App {
     let _env = isolate_env();
     let mut app = App::new(review, Config::default(), Keymap::default());
-    app.screen = Screen::Queue;
+    app.leave_pane();
 
     app.rebuild_order();
     app.sel = 0;
-    // The rows where they always were: the attack-surface card over them
-    // is security_queue.rs's.
-    app.security.enabled = false;
     app
 }
 
@@ -131,13 +112,21 @@ fn bar(app: &App, w: u16) -> String {
 }
 
 /// The tree drawn beside the pane, `w` x `h`: its rows without the
-/// header, the bar and the blank rows under it.
+/// header, the severity bar, the bottom bar and the blank rows under it.
 fn tree(app: &App, w: u16, h: u16) -> Vec<String> {
     assert!(w >= 110, "beside the pane");
     let s = rows(&draw(app, w, h));
-    let mut tree: Vec<String> = s[1..s.len() - 1]
+    // Up to the pane's edge: a row can have a thin bar of its own.
+    let edge = preview_area(app).x as usize;
+    let mut tree: Vec<String> = s[2..s.len() - 1]
         .iter()
-        .map(|l| l.split('│').next().unwrap().trim_end().to_string())
+        .map(|l| {
+            l.chars()
+                .take(edge)
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
         .collect();
     while tree.last().is_some_and(String::is_empty) {
         tree.pop();
@@ -207,8 +196,9 @@ fn the_header_says_what_is_reviewed_with_the_summary_under_it() {
     let app = queue_of(r);
     let s = rows(&draw(&app, 120, 30));
     assert_eq!(s[0].trim_end(), " feature/refunds");
-    // No summary yet: the tree starts under the header.
-    assert!(s[1].starts_with(" ▾ src"), "{}", s[1]);
+    // No summary yet: the severity bar is under the header, then the tree.
+    assert!(s[1].starts_with(" Severity  [all 4]"), "{}", s[1]);
+    assert!(s[2].starts_with("   src/"), "{}", s[2]);
 
     // A pull request, by its title, then its number.
     let mut r = review(units());
@@ -246,12 +236,12 @@ fn the_tree_lists_directories_and_files_behind_their_marks() {
     assert_eq!(
         tree(&app, 160, 40),
         [
-            " ▾ src",
-            "   ▾ api",
-            "▌    ┃ routes.rs ⚑",
-            "   ▾ billing",
+            "   src/",
+            "     api/",
+            "▌    ┃ routes.rs flagged",
+            "     billing/",
             "     ┃ charge.rs",
-            "   ▾ ui",
+            "     ui/",
             "     ┃ cart.rs",
             "",
             "   za shows 2 accepted for you",
@@ -263,9 +253,11 @@ fn the_tree_lists_directories_and_files_behind_their_marks() {
 fn a_row_says_no_more_than_its_mark_its_name_and_what_to_act_on() {
     let mut app = queue();
     let rows = tree(&app, 160, 40).join("\n");
-    // No state in words, no path, no note, no count.
+    // No state but the flag (see the rows above), no path, no note, no
+    // count.
     let first: String = NOTE.chars().take(10).collect();
-    for gone in ["pending", "flagged", "src/", &first, "1/", "unit"] {
+    assert_eq!(rows.matches("flagged").count(), 1, "{rows}");
+    for gone in ["pending", "src/api", &first, "1/", "unit"] {
         assert!(!rows.contains(gone), "{gone}:\n{rows}");
     }
     // A file with nothing left to do steps back: its row is muted.
@@ -314,8 +306,8 @@ fn the_mark_in_front_has_the_colour_of_the_files_level() {
     assert_eq!(mark("routes.rs"), ("┃".into(), Some(t.risk_medium)));
     // A routine file is calm.
     assert_eq!(mark("cart.rs"), ("┃".into(), t.muted().fg));
-    // An open directory has no colour of its own.
-    assert_eq!(mark("billing"), ("▾".into(), t.muted().fg));
+    // An open directory has no mark of its own.
+    assert_eq!(mark("billing"), (" ".into(), t.muted().fg));
 }
 
 #[test]
@@ -325,11 +317,11 @@ fn a_folded_directory_has_the_colour_of_the_most_attention_under_it() {
     app.select_row(billing);
     common::v2::press(&mut app, "l");
     let rows = tree(&app, 160, 40);
-    assert_eq!(rows[3], "▌  ▸ billing");
+    assert_eq!(rows[3], "▌  ┃ billing/ …");
     assert!(!rows.iter().any(|r| r.contains("charge.rs")), "{rows:?}");
     let buf = draw(&app, 160, 40);
-    assert_eq!(buf[(3, 4)].symbol(), "▸");
-    assert_eq!(buf[(3, 4)].style().fg, Some(app.theme.risk_high));
+    assert_eq!(buf[(3, 5)].symbol(), "┃");
+    assert_eq!(buf[(3, 5)].style().fg, Some(app.theme.risk_high));
     // The pane beside a directory is empty.
     let pane = preview_area(&app);
     for y in pane.y..pane.bottom() {
@@ -344,25 +336,6 @@ fn a_folded_directory_has_the_colour_of_the_most_attention_under_it() {
 }
 
 #[test]
-fn a_disputed_unit_shows_the_warning() {
-    let mut us = units();
-    us[3] = disputed(us[3].clone());
-    let mut app = queue_of(review(us));
-    let rows = tree(&app, 160, 40);
-    let cart = row_at(&app, "cart.rs");
-    assert!(rows[cart].ends_with("cart.rs ⚠"), "{rows:?}");
-    assert_eq!(rows.iter().filter(|r| r.contains('⚠')).count(), 1);
-    // In the pane, on the unit it is about.
-    app.select_row(cart);
-    let s = screen(&app, 160, 40);
-    assert!(s.contains("total ⚠"), "{s}");
-    assert!(
-        !s.contains("cart_row ⚠") && !s.contains("cart_row ✓ ⚠"),
-        "{s}"
-    );
-}
-
-#[test]
 fn the_auto_line_names_the_key_that_shows_the_units_accepted_for_you() {
     let mut app = queue();
     let s = screen(&app, 160, 40);
@@ -371,7 +344,7 @@ fn the_auto_line_names_the_key_that_shows_the_units_accepted_for_you() {
     app.show_auto = true;
     app.rebuild_order();
     let rows = tree(&app, 160, 40);
-    assert!(rows.contains(&"     ○ style.rs".to_string()), "{rows:?}");
+    assert!(rows.contains(&"     │ style.rs".to_string()), "{rows:?}");
     assert_eq!(rows.last().unwrap(), "   za hides 2 accepted for you");
     // None accepted for you: no line.
     let app = queue_of(review(units().into_iter().take(4).collect()));
@@ -407,8 +380,6 @@ fn a_click_on_a_row_selects_it() {
             .iter()
             .find(|(_, t)| *t == Target::Row(i))
             .expect("the row is a target");
-        // Not a double click.
-        app.last_click = None;
         for kind in [
             MouseEventKind::Down(MouseButton::Left),
             MouseEventKind::Up(MouseButton::Left),
@@ -447,22 +418,22 @@ fn the_pane_sits_beside_on_a_wide_terminal_and_below_on_a_narrow_one() {
     let app = queue();
     let s = screen(&app, 160, 40);
     let wide = preview_area(&app);
-    assert!(wide.x > 0 && wide.y == 1, "{wide:?}");
+    assert!(wide.x > 0 && wide.y == 2, "{wide:?}");
     // The unit's head line, then what the agent says it does.
     let line = s
         .lines()
-        .find(|l| l.contains("┃ create_order ⚑"))
+        .find(|l| l.contains("┃ create_order flagged"))
         .expect(&s);
-    assert!(line.starts_with(" ▾ src"), "beside the tree: {line}");
+    assert!(line.starts_with("   src/"), "beside the tree: {line}");
     assert!(s.contains("│   Summary of create_order."), "{s}");
 
     let s = screen(&app, 100, 40);
     let narrow = preview_area(&app);
-    assert!(narrow.x == 0 && narrow.y > 1, "{narrow:?}");
+    assert!(narrow.x == 0 && narrow.y > 2, "{narrow:?}");
     let lines: Vec<&str> = s.lines().collect();
     let head = (lines
         .iter()
-        .position(|l| l.starts_with(" ┃ create_order ⚑")))
+        .position(|l| l.starts_with(" ┃ create_order flagged")))
     .expect(&s);
     assert!(lines[head - 1].starts_with("────"), "under the rule: {s}");
     assert!(
@@ -472,7 +443,7 @@ fn the_pane_sits_beside_on_a_wide_terminal_and_below_on_a_narrow_one() {
 
     // The layout the queue draws is the one `layout_of` gives it.
     for w in [100u16, 160] {
-        let (list, pane) = preview::layout_of(&app, Rect::new(0, 1, w, 38));
+        let (list, pane) = preview::layout_of(&app, Rect::new(0, 2, w, 37));
         let (pane, _) = pane.unwrap();
         draw(&app, w, 40);
         assert_eq!(preview_area(&app), pane, "{w}");
@@ -484,7 +455,11 @@ fn the_pane_sits_beside_on_a_wide_terminal_and_below_on_a_narrow_one() {
 fn the_pane_leaves_what_the_unit_view_is_for() {
     let mut app = queue();
     app.has_agent = true;
-    let s = screen(&app, 160, 40);
+    // The severity bar is the queue's own line, not the pane's.
+    let s: String = (screen(&app, 160, 40).lines())
+        .filter(|l| !l.starts_with(" Severity "))
+        .collect::<Vec<_>>()
+        .join("\n");
     for gone in [
         "review",
         "agent",
@@ -501,18 +476,18 @@ fn the_pane_leaves_what_the_unit_view_is_for() {
 #[test]
 fn beside_the_pane_the_tree_is_as_wide_as_its_rows_and_at_most_45_percent() {
     let app = queue();
-    let (list, _) = preview::layout_of(&app, Rect::new(0, 1, 120, 38));
+    let (list, _) = preview::layout_of(&app, Rect::new(0, 2, 120, 37));
     assert_eq!(list.width as usize, slim::fit_width(&app));
     assert_eq!(list.width, 31);
     // A long name: no wider than 45%.
     let mut us = units();
     us[0].file = format!("src/billing/{}.rs", "long_".repeat(20)).into();
     let app = queue_of(review(us));
-    let (list, _) = preview::layout_of(&app, Rect::new(0, 1, 120, 38));
+    let (list, _) = preview::layout_of(&app, Rect::new(0, 2, 120, 37));
     assert_eq!(list.width, 54);
     // A short tree: no narrower than 24.
     let app = queue_of(review(vec![described(0, "a.rs", "f", Risk::Low)]));
-    let (list, _) = preview::layout_of(&app, Rect::new(0, 1, 120, 38));
+    let (list, _) = preview::layout_of(&app, Rect::new(0, 2, 120, 37));
     assert_eq!(list.width, 24);
 }
 
@@ -582,6 +557,21 @@ fn the_bottom_bar_says_when_nothing_is_pending() {
             u.decision = Decision::Accepted;
         }
     }
+    // A flagged unit is open work: the bar says what sends it.
+    let line = bar(&app, 120);
+    assert!(
+        line.starts_with(" Nothing pending · 1 flagged: ␣M sends them · 5 accepted"),
+        "{line}"
+    );
+    // A click on `␣M` sends.
+    let (r, _) = *targets(&app)
+        .iter()
+        .find(|(_, t)| *t == Target::Action(Action::SendFlagged))
+        .expect("␣M is a target");
+    assert_eq!((r.x, r.y, r.width), (30, 29, 2));
+    // Where nothing would go out (a pull request, the agent at work, the
+    // rounds used up), `:w` is the next step, as with nothing flagged.
+    app.review.flow.round = app.cfg.flow.max_rounds;
     let line = bar(&app, 120);
     assert!(
         line.starts_with(" Nothing pending. :w to finish · 1 flagged · 5 accepted"),
@@ -593,6 +583,7 @@ fn the_bottom_bar_says_when_nothing_is_pending() {
         .find(|(_, t)| *t == Target::Action(Action::FinishOpen))
         .expect(":w is a target");
     assert_eq!((r.x, r.y, r.width), (18, 29, 2));
+    app.review.flow.round = 0;
     // Nothing flagged: not said.
     let i = app.order[pos_of(&app, "u1")];
     app.review.units[i].decision = Decision::Accepted;
@@ -646,7 +637,7 @@ fn the_bottom_bar_keeps_the_mode_after_the_counts() {
     feed(&mut app, "g");
     let line = bar(&app, 160);
     assert!(
-        line.starts_with(" 2 pending · 1 flagged · 3 accepted  g  g first unit · d what"),
+        line.starts_with(" 2 pending · 1 flagged · 3 accepted  g  g first unit · f open"),
         "{line}"
     );
     let mut app = queue();
@@ -684,9 +675,10 @@ fn the_status_shows_on_the_right_whole() {
 }
 
 #[test]
-fn the_bar_is_on_the_unit_view_and_under_the_finish_sheet() {
+fn the_bar_is_under_the_pane_in_focus_and_under_the_finish_sheet() {
     let mut app = queue();
-    app.screen = Screen::Unit;
+    app.pane.focus = true;
+    assert!(app.in_pane());
     assert!(bar(&app, 120).starts_with(" 2 pending · 1 flagged · 3 accepted"));
     let mut app = queue();
     app.overlay = Overlay::Finish { sel: 0 };
@@ -699,7 +691,6 @@ fn a_note_is_typed_in_the_bar() {
     app.overlay = Overlay::Note {
         id: "u0".into(),
         text: "check the retry".into(),
-        back: None,
     };
     let s = rows(&draw(&app, 120, 30));
     let line = s.last().unwrap();
@@ -722,7 +713,6 @@ fn a_note_is_typed_in_the_bar() {
     app.overlay = Overlay::Note {
         id: "u0".into(),
         text: format!("{} the end", "x".repeat(200)),
-        back: None,
     };
     let line = bar(&app, 80);
     assert!(
@@ -739,15 +729,12 @@ fn the_help_lists_the_queues_keys() {
     app.overlay = Overlay::Help;
     let s = screen(&app, 160, 50);
     for want in [
-        "keys · queue",
-        "a f  accept / flag the file's pending units",
+        "keys · files",
+        "a f  accept / flag the unit",
         "za  show units accepted for you",
-        "l/⏎ h/esc  look closer or open / fold or go up",
-        "⚑ flagged",
-        "✓ accepted",
+        "l/⏎ h/esc  into the code, or fold / fold or go up",
         ":w  finish",
-        "○ accepted for you",
-        "⚠ disputed",
+        "┃ close look  ┃ worth a look  ┃ routine  │ accepted for you",
     ] {
         assert!(s.contains(want), "{want}:\n{s}");
     }

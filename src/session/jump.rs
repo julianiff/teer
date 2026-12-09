@@ -1,24 +1,21 @@
-//! The jump list: `/` finds a unit by file or name, `gd` lists what the
-//! unit calls and `gr` what calls it, and `enter` goes to the one picked.
+//! The jump list: `/` finds a unit by file or name, and `enter` goes to
+//! the one picked.
 
-use std::collections::HashSet;
-
-use super::app::{App, Effect, JumpKind, Overlay, typed};
-use crate::keymap::{Action, Edit, Key};
+use super::app::{App, Effect, Overlay, typed};
+use crate::keymap::{Edit, Key};
 
 /// Longest query, in characters.
 const QUERY_MAX: usize = 200;
 
 impl App {
-    /// Open the jump list of `kind`. A list that would be empty doesn't
-    /// open; the status line says why.
-    pub fn open_jump(&mut self, kind: JumpKind) -> Vec<Effect> {
-        if self.items_for(&kind, "").is_empty() {
-            self.status = self.nothing_to_jump_to(&kind);
+    /// Open the jump list. With nothing listed it doesn't open; the status
+    /// line says why.
+    pub fn open_jump(&mut self) -> Vec<Effect> {
+        if self.found("").is_empty() {
+            self.status = "Nothing is listed to find.".into();
             return Vec::new();
         }
         self.overlay = Overlay::Jump {
-            kind,
             query: String::new(),
             sel: 0,
         };
@@ -29,89 +26,50 @@ impl App {
     /// match first.
     pub fn jump_items(&self) -> Vec<usize> {
         match &self.overlay {
-            Overlay::Jump { kind, query, .. } => self.items_for(kind, query),
+            Overlay::Jump { query, .. } => self.found(query),
             _ => Vec::new(),
         }
     }
 
-    /// A key while the jump list is open. Finding, the query is a text
-    /// input ([`crate::keymap::Keymap::edit`]) and `↑ ↓` move the
-    /// selection; the `gd` and `gr` lists are panels
-    /// ([`App::panel_action`]): `j`/`k`/`gg`/`G` move, `view.open` goes,
-    /// `view.back` or `view.close` closes.
+    /// A key while the jump list is open: the query is a text input
+    /// ([`crate::keymap::Keymap::edit`]) and `↑ ↓` move the selection.
     pub(crate) fn jump_key(&mut self, k: Key) -> Vec<Effect> {
-        let Overlay::Jump {
-            kind,
-            mut query,
-            sel,
-        } = self.overlay.clone()
-        else {
+        let Overlay::Jump { mut query, sel } = self.overlay.clone() else {
             return Vec::new();
         };
-        let items = self.items_for(&kind, &query);
+        let items = self.found(&query);
         let last = items.len().saturating_sub(1);
         let mut sel = sel.min(last);
-        if kind == JumpKind::Find {
-            match self.keys.edit(k) {
-                Edit::Submit => {
-                    // Nothing matches: nothing to go to, the query stays.
-                    let Some(&i) = items.get(sel) else {
-                        return Vec::new();
-                    };
-                    return self.jump_to(i);
-                }
-                Edit::Cancel => {
-                    self.overlay = Overlay::None;
+        match self.keys.edit(k) {
+            Edit::Submit => {
+                // Nothing matches: nothing to go to, the query stays.
+                let Some(&i) = items.get(sel) else {
                     return Vec::new();
-                }
-                Edit::Down => sel = (sel + 1).min(last),
-                Edit::Up => sel = sel.saturating_sub(1),
-                e => {
-                    if typed(&mut query, e, QUERY_MAX) {
-                        let n = self.items_for(&kind, &query).len();
-                        sel = sel.min(n.saturating_sub(1));
-                    }
-                }
+                };
+                return self.jump_to(i);
             }
-        } else {
-            let Some(a) = self.panel_action(k) else {
+            Edit::Cancel => {
+                self.overlay = Overlay::None;
                 return Vec::new();
-            };
-            match a {
-                Action::MoveDown => sel = (sel + 1).min(last),
-                Action::MoveUp => sel = sel.saturating_sub(1),
-                Action::MoveFirst => sel = 0,
-                Action::MoveLast => sel = last,
-                Action::ViewOpen => {
-                    if let Some(&i) = items.get(sel) {
-                        return self.jump_to(i);
-                    }
+            }
+            Edit::Down => sel = (sel + 1).min(last),
+            Edit::Up => sel = sel.saturating_sub(1),
+            e => {
+                if typed(&mut query, e, QUERY_MAX) {
+                    let n = self.found(&query).len();
+                    sel = sel.min(n.saturating_sub(1));
                 }
-                Action::ViewBack | Action::ViewClose => {
-                    self.overlay = Overlay::None;
-                    return Vec::new();
-                }
-                _ => {}
             }
         }
-        self.overlay = Overlay::Jump { kind, query, sel };
+        self.overlay = Overlay::Jump { query, sel };
         Vec::new()
     }
 
-    /// Close the list and go to unit `i` (an index into `review.units`):
-    /// in the unit view when it is open, else in the queue.
+    /// Close the list and go to unit `i` (an index into `review.units`).
     fn jump_to(&mut self, i: usize) -> Vec<Effect> {
         let id = self.review.units[i].id.clone();
         self.overlay = Overlay::None;
         self.go_to_unit(&id).unwrap_or_default()
-    }
-
-    fn items_for(&self, kind: &JumpKind, query: &str) -> Vec<usize> {
-        match kind {
-            JumpKind::Find => self.found(query),
-            JumpKind::Definition { of } => self.linked(of, true),
-            JumpKind::Callers { of } => self.linked(of, false),
-        }
     }
 
     /// Listed units whose file and symbol match `query`, ignoring case:
@@ -139,57 +97,6 @@ impl App {
         ranked.sort_by_key(|&(loose, _)| loose);
         ranked.into_iter().map(|(_, i)| i).collect()
     }
-
-    /// Listed units unit `of` calls (`callees`), or that call it, in list
-    /// order: from the units' own lists and the review's call graph.
-    fn linked(&self, of: &str, callees: bool) -> Vec<usize> {
-        let mut ids: HashSet<&str> = HashSet::new();
-        if let Some(u) = self.review.unit(of) {
-            let mine = if callees { &u.callees } else { &u.callers };
-            ids.extend(mine.iter().map(String::as_str));
-        }
-        for u in &self.review.units {
-            let theirs = if callees { &u.callers } else { &u.callees };
-            if theirs.iter().any(|id| id == of) {
-                ids.insert(&u.id);
-            }
-        }
-        let g = &self.review.graph;
-        for &(caller, callee) in &g.edges {
-            let (from, to) = if callees {
-                (caller, callee)
-            } else {
-                (callee, caller)
-            };
-            if g.nodes.get(from).is_some_and(|n| n.id == of)
-                && let Some(n) = g.nodes.get(to)
-            {
-                ids.insert(&n.id);
-            }
-        }
-        self.order
-            .iter()
-            .copied()
-            .filter(|&i| {
-                let id = self.review.units[i].id.as_str();
-                id != of && ids.contains(id)
-            })
-            .collect()
-    }
-
-    /// Why the list of `kind` is empty, for the status line.
-    fn nothing_to_jump_to(&self, kind: &JumpKind) -> String {
-        let symbol = |of: &str| {
-            self.review
-                .unit(of)
-                .map_or_else(|| of.to_string(), |u| u.symbol.clone())
-        };
-        match kind {
-            JumpKind::Find => "Nothing is listed to find.".into(),
-            JumpKind::Definition { of } => format!("{} calls nothing in this review.", symbol(of)),
-            JumpKind::Callers { of } => format!("Nothing in this review calls {}.", symbol(of)),
-        }
-    }
 }
 
 /// Whether `text` holds the characters of `query` in order, gaps allowed.
@@ -206,7 +113,6 @@ mod tests {
     use crate::config::Config;
     use crate::keymap::{Keymap, parse_keys};
     use crate::review::model::{Decision, Prep, Review, Unit, UnitKind, UnitStatus};
-    use crate::session::app::Screen;
 
     fn unit(file: &str, symbol: &str) -> Unit {
         Unit {
@@ -226,6 +132,7 @@ mod tests {
             callees: Vec::new(),
             decision: Decision::Pending,
             summary: None,
+            explain: None,
             nbc_reason: None,
             dive: Default::default(),
             accepted_by: None,
@@ -257,23 +164,20 @@ mod tests {
             history: Default::default(),
             branch: None,
             cursor: None,
-            mode: None,
+            severity: None,
+            flow: Default::default(),
         };
         App::new(review, Config::default(), Keymap::default())
     }
 
     /// `app.rs::charge`, `app.rs::refund`, `cart.rs::add`,
-    /// `checkout.rs::pay`; `charge` calls `pay`.
+    /// `checkout.rs::pay`.
     fn shop() -> App {
-        let mut charge = unit("app.rs", "charge");
-        charge.callees = vec!["checkout.rs::pay".into()];
-        let mut pay = unit("checkout.rs", "pay");
-        pay.callers = vec!["app.rs::charge".into()];
         app(vec![
-            charge,
+            unit("app.rs", "charge"),
             unit("app.rs", "refund"),
             unit("cart.rs", "add"),
-            pay,
+            unit("checkout.rs", "pay"),
         ])
     }
 
@@ -306,7 +210,7 @@ mod tests {
     #[test]
     fn find_ranks_substrings_before_letters_in_order() {
         let mut a = shop();
-        a.open_jump(JumpKind::Find);
+        a.open_jump();
         let listed: Vec<String> = ids(&a, &a.order.clone());
         // Empty: every listed unit, in list order.
         assert_eq!(query(&mut a, ""), listed);
@@ -329,53 +233,9 @@ mod tests {
     }
 
     #[test]
-    fn definition_and_callers_come_from_the_call_graph() {
-        let mut a = shop();
-        a.open_jump(JumpKind::Definition {
-            of: "app.rs::charge".into(),
-        });
-        assert_eq!(ids(&a, &a.jump_items()), vec!["checkout.rs::pay"]);
-        a.open_jump(JumpKind::Callers {
-            of: "checkout.rs::pay".into(),
-        });
-        assert_eq!(ids(&a, &a.jump_items()), vec!["app.rs::charge"]);
-        // Only one side recorded is enough: the graph's edges count too.
-        let mut a = app(vec![unit("a.rs", "f"), unit("a.rs", "g")]);
-        a.review.graph = crate::graph::GraphData {
-            nodes: ["f", "g"]
-                .iter()
-                .map(|s| crate::graph::SymbolNode {
-                    id: format!("a.rs::{s}"),
-                    file: PathBuf::from("a.rs"),
-                    symbol: s.to_string(),
-                    kind: UnitKind::Function,
-                    range: crate::review::model::Range::new(1, 2),
-                    in_review: true,
-                })
-                .collect(),
-            edges: vec![(0, 1)],
-        };
-        a.open_jump(JumpKind::Callers {
-            of: "a.rs::g".into(),
-        });
-        assert_eq!(ids(&a, &a.jump_items()), vec!["a.rs::f"]);
-    }
-
-    #[test]
     fn an_empty_list_does_not_open_and_says_why() {
-        let mut a = shop();
-        a.open_jump(JumpKind::Definition {
-            of: "cart.rs::add".into(),
-        });
-        assert_eq!(a.overlay, Overlay::None);
-        assert_eq!(a.status, "add calls nothing in this review.");
-        a.open_jump(JumpKind::Callers {
-            of: "app.rs::charge".into(),
-        });
-        assert_eq!(a.overlay, Overlay::None);
-        assert_eq!(a.status, "Nothing in this review calls charge.");
         let mut empty = app(Vec::new());
-        empty.open_jump(JumpKind::Find);
+        empty.open_jump();
         assert_eq!(empty.overlay, Overlay::None);
         assert!(!empty.status.is_empty());
     }
@@ -383,7 +243,7 @@ mod tests {
     #[test]
     fn typing_narrows_and_keeps_the_selection_on_the_list() {
         let mut a = shop();
-        a.open_jump(JumpKind::Find);
+        a.open_jump();
         press(&mut a, "<down><down><down><down>");
         assert!(matches!(a.overlay, Overlay::Jump { sel: 3, .. }));
         // Three units hold a `p`: the selection stays on the last.
@@ -408,43 +268,9 @@ mod tests {
     fn enter_goes_to_the_unit_in_the_list() {
         let mut a = shop();
         a.sel = 0;
-        a.open_jump(JumpKind::Find);
+        a.open_jump();
         press(&mut a, "refund<cr>");
         assert_eq!(a.overlay, Overlay::None);
-        assert_eq!(a.screen, Screen::Queue, "in the queue, the queue");
         assert_eq!(selected(&a), "app.rs::refund");
-        // gd: a panel; `j` moves, `l` goes.
-        a.open_jump(JumpKind::Definition {
-            of: "app.rs::charge".into(),
-        });
-        press(&mut a, "jl");
-        assert_eq!(selected(&a), "checkout.rs::pay");
-    }
-
-    #[test]
-    fn the_gd_list_closes_with_back_or_close() {
-        for key in ["h", "<esc>", "q"] {
-            let mut a = shop();
-            a.open_jump(JumpKind::Definition {
-                of: "app.rs::charge".into(),
-            });
-            let at = a.sel;
-            press(&mut a, key);
-            assert_eq!(a.overlay, Overlay::None, "{key}");
-            assert_eq!(a.sel, at, "{key}");
-        }
-        // Keys other screens use do nothing here.
-        let mut a = shop();
-        a.open_jump(JumpKind::Definition {
-            of: "app.rs::charge".into(),
-        });
-        press(&mut a, "a");
-        assert!(matches!(a.overlay, Overlay::Jump { .. }));
-        assert!(
-            a.review
-                .units
-                .iter()
-                .all(|u| u.decision == Decision::Pending)
-        );
     }
 }

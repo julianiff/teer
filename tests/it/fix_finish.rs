@@ -1,8 +1,8 @@
 //! Proposed changes: fix_finish (see FEATURES.md, proposed changes). The
-//! finish of a change the agent proposed: its hunks in the notes and in the
-//! fix loop's prompt, the hunks the reviewer suggested on a pull request as
+//! finish of a change the agent proposed: its hunks in the notes, the hunks
+//! the reviewer suggested on a pull request as
 //! GitHub suggestions in the posted review (or diffs in its summary), and
-//! its line in the flagged list. No network: `gh` is a script in a temp
+//! its line on the `:w` sheet. No network: `gh` is a script in a temp
 //! dir, and the "remote" a local bare repository.
 
 use crate::common;
@@ -15,11 +15,7 @@ use common::{FixtureRepo, isolate_env};
 use teer::approve::{self, Tools, Verdict};
 use teer::fix::{HunkState, Proposal, ProposedHunk, Reason};
 use teer::git::{ChangedFile, FileStatus};
-use teer::review::model::{
-    Decision, DiveKind, DiveResult, PrInfo, Range, Review, Risk, Side, Unit,
-};
-use teer::security::SecondCheck;
-use teer::session::app::Screen;
+use teer::review::model::{Decision, DiveKind, DiveResult, PrInfo, Range, Review, Side, Unit};
 use teer::session::finish::Step;
 
 // ---- Building proposals ------------------------------------------------------
@@ -31,7 +27,6 @@ fn hunk(file: &str, lines: (u32, u32), old: &str, new: &str, why: &str) -> Propo
         old: old.into(),
         new: new.into(),
         why: why.into(),
-        kind: None,
         parses: true,
         state: HunkState::Proposed,
     }
@@ -52,7 +47,6 @@ fn proposing(mut u: Unit, reason: Reason, hunks: Vec<ProposedHunk>) -> Unit {
                 reason,
                 summary: "adds the owner check before the query, nothing else".into(),
                 hunks,
-                second: None,
                 dropped: 0,
             }),
             ..Default::default()
@@ -67,16 +61,6 @@ fn proposal_mut(u: &mut Unit) -> &mut Proposal {
         .get_mut(&DiveKind::Fix)
         .and_then(|r| r.proposal.as_mut())
         .unwrap()
-}
-
-const IDOR: &str = "the asset id reaches the query without the owner check";
-
-fn finding() -> Reason {
-    Reason::Finding {
-        index: 0,
-        title: IDOR.into(),
-        severity: Risk::High,
-    }
 }
 
 /// The owner check, at lines 3-5 of `src/a.php`.
@@ -113,7 +97,7 @@ fn the_notes_carry_a_proposed_change_under_its_unit() {
     let mut us = noted();
     us[0] = proposing(
         us[0].clone(),
-        finding(),
+        Reason::Note,
         vec![
             owner_check(),
             state(
@@ -126,11 +110,6 @@ fn the_notes_carry_a_proposed_change_under_its_unit() {
             ),
         ],
     );
-    proposal_mut(&mut us[0]).second = Some(SecondCheck {
-        agree: true,
-        why: "it closes the hole and changes nothing else".into(),
-        evidence: None,
-    });
     let md = teer::notes::markdown(&review(us));
     let at = md.find("## src/a.php · `s0`").expect(&md);
     let end = md[at..].find("\n## ").map_or(md.len(), |e| at + e);
@@ -139,9 +118,8 @@ fn the_notes_carry_a_proposed_change_under_its_unit() {
         "",
         "**Proposed change**",
         "",
-        &format!("- answers: the finding \"{IDOR}\" (high)"),
+        "- answers: the note",
         "- what it does: adds the owner check before the query, nothing else",
-        "- check: agrees: it closes the hole and changes nothing else",
         "- proposed: check the owner first",
         "",
         "  ```diff",
@@ -181,10 +159,6 @@ fn notes_without_a_proposal_are_as_they_were() {
     us[2] = proposing(us[2].clone(), Reason::Advice, Vec::new());
     let r = review(us);
     assert_eq!(teer::notes::markdown(&r), teer::notes::markdown(&bare));
-    assert_eq!(
-        teer::notes::agent_prompt(&r),
-        teer::notes::agent_prompt(&bare)
-    );
     assert_eq!(teer::notes::listed(&r).len(), 3);
     assert!(!teer::notes::markdown(&r).contains("Proposed"));
 }
@@ -229,25 +203,6 @@ fn a_unit_with_only_a_proposed_change_is_listed_and_counted() {
     assert_eq!(
         teer::notes::count(&teer::notes::listed(&review(two))),
         "1 note and 1 proposed change"
-    );
-}
-
-#[test]
-fn the_prompt_asks_to_put_a_proposed_change_in_only_when_there_is_one() {
-    const ASK: &str = "Where a change is proposed, put it in unless you see a reason not to, \
-and say why if you don't.";
-    let bare = teer::notes::agent_prompt(&review(noted()));
-    assert!(!bare.contains(ASK), "{bare}");
-    let mut us = noted();
-    us[0] = proposing(us[0].clone(), finding(), vec![owner_check()]);
-    let r = review(us);
-    let prompt = teer::notes::agent_prompt(&r);
-    assert_eq!(prompt.matches(ASK).count(), 1, "{prompt}");
-    assert!(prompt.ends_with(&teer::notes::markdown(&r)), "{prompt}");
-    // Before the notes, after the rest of what to do.
-    assert!(
-        prompt.find(ASK).unwrap() < prompt.find("# Review notes").unwrap(),
-        "{prompt}"
     );
 }
 
@@ -588,11 +543,13 @@ fn the_sheet_shows_the_suggestions_that_will_be_posted() {
         "### Proposed changes",
         "-    db.write(item)",
         "+    db.write(item, user)",
-        "✎ change proposed: 1 hunk, 2 suggested",
-        "✎ change proposed: 2 suggested",
+        "▎ change proposed: 1 hunk, 2 suggested",
     ] {
         assert!(text.contains(want), "{want}:\n{text}");
     }
+    // A unit without a note is not listed under the steps: its
+    // suggestions are in what will be posted.
+    assert!(!text.contains("▎ change proposed: 2 suggested"), "{text}");
 }
 
 // ---- gh -------------------------------------------------------------------------
@@ -753,15 +710,15 @@ async fn refused_inline_comments_put_every_suggestion_in_the_summary() {
     );
 }
 
-// ---- The flagged list -------------------------------------------------------------
+// ---- The sheet's line -------------------------------------------------------------
 
 #[test]
-fn the_flagged_list_says_a_change_is_proposed() {
-    use teer::session::flagged_list::proposal_line;
+fn the_sheet_says_a_change_is_proposed() {
+    use teer::session::finish::proposal_line;
     let mut us = noted();
     us[0] = proposing(
         us[0].clone(),
-        finding(),
+        Reason::Note,
         vec![
             owner_check(),
             owner_check(),
@@ -783,22 +740,11 @@ fn the_flagged_list_says_a_change_is_proposed() {
     );
     assert_eq!(proposal_line(&us[1]), None);
     let mut d = Driver::of(us);
-    d.keys("<space>f");
-    assert_eq!(d.app.screen, Screen::Flagged);
+    d.keys(":w<cr>");
     let text = d.render(100, 40);
-    let row = |s: &str| {
-        text.lines()
-            .position(|l| l.contains(s))
-            .unwrap_or_else(|| panic!("{s}:\n{text}"))
-    };
-    assert_eq!(row("✎ change proposed: 2 hunks"), row(" s0") + 1, "{text}");
-    // Once: the preview's own line ("a change is proposed") isn't repeated here.
-    assert!(!text.contains("a change is proposed"), "{text}");
-    assert_eq!(
-        row("✎ change proposed: 1 suggested"),
-        row(" s2") + 1,
-        "{text}"
-    );
+    assert!(text.contains("▎ change proposed: 2 hunks"), "{text}");
+    // The sheet lists the units with a note only: the third has none.
+    assert!(!text.contains("▎ change proposed: 1 suggested"), "{text}");
     // Every hunk in the code: no line.
     for h in &mut proposal_mut(&mut d.app.review.units[0]).hunks {
         h.state = HunkState::Applied;

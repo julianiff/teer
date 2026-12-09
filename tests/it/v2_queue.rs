@@ -16,24 +16,15 @@ use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventK
 use teer::config::Config;
 use teer::keymap::Action;
 use teer::review::model::{
-    Change, Decision, LineRef, Marker, PrInfo, PrMeta, Prep, Range, Review, Risk, SecondOpinion,
-    Side, Unit, UnitStatus, Unmentioned, Verdict,
+    Change, Decision, LineRef, Marker, PrInfo, PrMeta, Prep, Range, Review, Risk, Side, Unit,
+    UnitStatus, Unmentioned,
 };
 use teer::review::{BuildOptions, build_review};
-use teer::session::app::{Effect, Overlay, Screen};
+use teer::session::app::Effect;
 
 use Decision::{Accepted as A, Investigate as F, Pending as P};
 
 // ---- Guesses about names the queue's code chooses ------------------------------
-
-/// The note line open on a unit: its id and the text in it. (Phase 1 opens
-/// it as `Overlay::Note`.)
-fn note_line(d: &Driver) -> Option<(String, String)> {
-    match d.overlay() {
-        Overlay::Note { id, text, .. } => Some((id.clone(), text.clone())),
-        _ => None,
-    }
-}
 
 /// The bottom bar's counts (`4 pending · 1 flagged · 37 accepted`), a
 /// count of none left out.
@@ -60,7 +51,7 @@ fn accepted_for_you_line(d: &Driver, n: usize) -> String {
 
 // ---- Fixtures ---------------------------------------------------------------------
 
-/// Unit `u{i}` named `name` in `file` at line `line`, pending, routine (┃).
+/// Unit `u{i}` named `name` in `file` at line `line`, pending, routine (•).
 fn named(i: usize, file: &str, name: &str, line: u32) -> Unit {
     let mut u = unit(i, file);
     u.symbol = name.into();
@@ -102,29 +93,16 @@ fn at(line: u32) -> Vec<LineRef> {
     }]
 }
 
-/// `u` described by the agent with one statement at `risk`, disputed by
-/// the second model when `disputed`.
-fn described(mut u: Unit, risk: Risk, disputed: bool) -> Unit {
+/// `u` described by the agent with one statement at `risk`.
+fn described(mut u: Unit, risk: Risk) -> Unit {
     let statement = format!("Changes how {} works.", u.symbol);
     u.prep = Prep::Ready;
     u.changes = vec![Change {
         marker: Marker::Changed,
-        statement: statement.clone(),
+        statement,
         evidence: at(1),
         risk,
     }];
-    if disputed {
-        u.checks.second = Some(SecondOpinion {
-            risk: Risk::Low,
-            verdicts: vec![Verdict {
-                statement,
-                agree: false,
-                why: "the retry moved, it wasn't removed".into(),
-                evidence: at(1),
-            }],
-            missed: Vec::new(),
-        });
-    }
     u
 }
 
@@ -161,15 +139,15 @@ fn mouse(d: &mut Driver, kind: MouseEventKind, (column, row): (u16, u16)) -> Vec
 #[test]
 fn queue_is_the_default_screen() {
     let mut d = queue(6);
-    assert_eq!(d.screen(), Screen::Queue);
+    assert!(!d.in_pane());
     // Any unit opens, flagged or not; back is the queue.
     d.keys("l");
-    assert_eq!(d.screen(), Screen::Unit);
+    assert!(d.in_pane());
     d.keys("h");
-    assert_eq!(d.screen(), Screen::Queue);
+    assert!(!d.in_pane());
     // `s` was v1's way into swipe; there is no swipe.
     d.keys("s");
-    assert_eq!(d.screen(), Screen::Queue, "s opens no swipe from the queue");
+    assert!(!d.in_pane(), "s opens no swipe from the queue");
 }
 
 // ---- Q2 ---------------------------------------------------------------------------
@@ -219,28 +197,45 @@ fn row_contents() {
         named(0, "src/pay.rs", "charge", 1),
         named(1, "src/pay.rs", "refund", 10),
         named(2, "src/pay.rs", "retry", 20),
-        described(named(3, "src/pay.rs", "settle", 30), Risk::Low, true),
+        described(named(3, "src/pay.rs", "settle", 30), Risk::Medium),
     ];
     units[1].decision = A;
     units[2].decision = F;
     units[2].dive.note = note.into();
     let d = queue_of(units);
     let screen = d.render(100, 40);
-    // The file's row: the icon of the most attention in it, its name,
-    // then what there is to act on. No path, no count, no word for a state.
-    assert_eq!(row_with(&screen, "pay.rs").trim_end(), "▌  ┃ pay.rs ⚑ ⚠");
-    // Under the tree, a head line per unit: its icon, its name, and how it
+    // The file's row: the bar of the most attention in it, its name,
+    // then what there is to act on. No path, no count.
+    assert_eq!(
+        row_with(&screen, "pay.rs").trim_end(),
+        "▌  ┃ pay.rs flagged"
+    );
+    // Under the tree, a head line per unit: its bar, its name, and how it
     // was decided; the bar on the one the keys act on.
-    for head in [" ┃ charge", " ┃ refund ✓", " ┃ retry ⚑", "▌┃ settle ⚠"] {
+    for head in [
+        " ┃ charge",
+        " ┃ refund accepted",
+        " ┃ retry flagged",
+        "▌┃ settle",
+    ] {
         assert!(
             screen.lines().any(|l| l.trim_end() == head),
             "{head}:\n{screen}"
         );
     }
-    let body: Vec<&str> = screen.lines().collect();
+    // The severity bar says what `␣M` sends. The rows say a state only
+    // where a unit is decided: the flagged file and the two heads above.
+    let body: Vec<&str> = (screen.lines())
+        .filter(|l| !l.starts_with(" Severity "))
+        .collect();
     let body = body[..body.len() - 1].join("\n");
-    for word in ["pending", "accepted", "flagged", "src/pay.rs"] {
-        assert!(!body.contains(word), "{word}:\n{screen}");
+    for (word, times) in [
+        ("pending", 0),
+        ("accepted", 1),
+        ("flagged", 2),
+        ("src/pay.rs", 0),
+    ] {
+        assert_eq!(body.matches(word).count(), times, "{word}:\n{screen}");
     }
     // The reviewer's note is whole, on its card.
     assert!(screen.contains(note), "{screen}");
@@ -270,8 +265,8 @@ fn za_shows_auto_accepted() {
     d.keys("za");
     assert_eq!(d.app.order.len(), 5);
     let screen = d.render(120, 30);
-    // In the tree and the pane, behind their own icon.
-    for shown in ["○ b.rs", "○ fmt_one ✓"] {
+    // In the tree and the pane, behind their own bar.
+    for shown in ["│ b.rs", "│ fmt_one accepted"] {
         assert!(screen.contains(shown), "{shown}: {screen}");
     }
     d.keys("j");
@@ -330,7 +325,7 @@ fn count_accepts_pending_units() {
 // ---- Q13 --------------------------------------------------------------------------
 
 #[test]
-fn mouse_select_and_copy() {
+fn a_click_selects_and_decides_nothing() {
     let mut d = queue_singles(3);
     let screen = d.render(100, 30);
     let at = find(&screen, "f02.rs").unwrap();
@@ -338,18 +333,6 @@ fn mouse_select_and_copy() {
     mouse(&mut d, MouseEventKind::Up(MouseButton::Left), at);
     assert_eq!(d.selected().as_deref(), Some("u2"), "a click selects");
     assert_eq!(d.decisions(), vec![P, P, P], "and decides nothing");
-
-    let screen = d.render(100, 30);
-    let (x, y) = find(&screen, "f01.rs").unwrap();
-    mouse(&mut d, MouseEventKind::Down(MouseButton::Left), (x, y));
-    mouse(&mut d, MouseEventKind::Drag(MouseButton::Left), (x + 5, y));
-    d.render(100, 30);
-    let effects = mouse(&mut d, MouseEventKind::Up(MouseButton::Left), (x + 5, y));
-    let copied = effects.iter().find_map(|e| match e {
-        Effect::Copy { text, .. } => Some(text.clone()),
-        _ => None,
-    });
-    assert_eq!(copied.as_deref(), Some("f01.rs"), "{effects:?}");
 }
 
 // ---- Q14 --------------------------------------------------------------------------
@@ -413,7 +396,7 @@ fn resume_after_quit_and_crash() {
 
     // A crash: nothing more is saved; the next start resumes from the last save.
     let mut d = reopen(&repo);
-    assert_eq!(d.screen(), Screen::Queue);
+    assert!(!d.in_pane());
     assert_eq!(symbol(&d), "three", "the cursor where it was");
     assert_eq!(decision_by_symbol(&d, "one"), A);
     assert_eq!(decision_by_symbol(&d, "two"), F);
@@ -432,7 +415,7 @@ fn resume_after_quit_and_crash() {
     keys_saved(&mut d, "ln");
     assert_eq!(symbol(&d), "four");
     keys_saved(&mut d, "q");
-    assert_eq!(d.screen(), Screen::Queue);
+    assert!(!d.in_pane());
     let effects = keys_saved(&mut d, "q");
     assert!(effects.contains(&Effect::Quit), "{effects:?}");
     let mut d = reopen(&repo);
@@ -451,14 +434,4 @@ fn bulk_and_undo() {
     assert_eq!(d.decisions()[..4], [F, F, F, P]);
     d.keys("u");
     assert!(d.decisions().iter().all(|x| *x == P), "{:?}", d.decisions());
-    d.keys("<c-r>");
-    assert_eq!(d.decisions()[..4], [F, F, F, P]);
-    // `.` on the next unit flags it.
-    d.keys("n");
-    let next = d.selected().unwrap();
-    assert_eq!(d.decision_of(&next), P);
-    d.keys(".");
-    assert_eq!(d.decision_of(&next), F);
-    assert_eq!(note_line(&d), None, "notes are not repeated");
-    assert_eq!(d.decisions()[..3], [F, F, F]);
 }

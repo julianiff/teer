@@ -1,7 +1,7 @@
 //! v2's default keys on today's screens (Phase 1): one test per binding of
 //! the default table, typed in Neovim notation through `App::on_key` on a
 //! synthetic review, and the keymap's modes around them: prefixes and their
-//! timeout, counts, the command line, `.`, visual mode, undo and redo saved
+//! timeout, counts, the command line, visual mode, undo saved
 //! with the review, and rebinding. The keymap module's own tests cover the
 //! notation and the four rules; `no_key_literals` the "no `KeyCode::`" rule.
 
@@ -13,8 +13,7 @@ use std::path::PathBuf;
 use common::v2::{Driver, review, singles, unit, units};
 use teer::keymap::{Action, KeySpec, Keymap, Trigger};
 use teer::review::model::{Change, Decision, DiveKind, DiveResult, Marker, Range, Risk};
-use teer::session::app::{Effect, JumpKind, Overlay, Screen};
-use teer::session::unit::Panel;
+use teer::session::app::{Effect, Overlay};
 
 use Decision::{Accepted as A, Investigate as F, Pending as P};
 
@@ -34,7 +33,7 @@ fn accept(d: &mut Driver, at: &[usize]) {
     }
 }
 
-/// `u` with one change statement, so the second model has something to check.
+/// `u` with one change statement.
 fn described(mut u: teer::review::model::Unit) -> teer::review::model::Unit {
     u.changes = vec![Change {
         marker: Marker::Changed,
@@ -43,12 +42,6 @@ fn described(mut u: teer::review::model::Unit) -> teer::review::model::Unit {
         risk: Risk::Low,
     }];
     u
-}
-
-fn has_dive(effects: &[Effect], id: &str, want: DiveKind) -> bool {
-    effects
-        .iter()
-        .any(|e| matches!(e, Effect::Dive { unit_id, kind, .. } if unit_id == id && *kind == want))
 }
 
 // ---- Moves --------------------------------------------------------------------
@@ -141,29 +134,28 @@ fn bracket_f_jumps_between_files_with_a_count() {
 }
 
 #[test]
-fn double_brackets_step_through_the_units_of_the_file_in_the_unit_view() {
+fn double_brackets_step_through_the_units_of_the_file() {
     let mut d = Driver::new(6);
-    // In the queue they do nothing.
-    for keys in ["]]", "[["] {
-        assert!(d.keys(keys).is_empty(), "{keys}");
-        assert_eq!((d.screen(), d.sel()), (Screen::Queue, 0), "{keys}");
+    // In the queue: the pane's cursor, over the units and on into the
+    // neighbouring file.
+    for (keys, to) in [("]]", 1), ("[[", 0), ("3]]", 3), ("[[", 2), ("gg", 0)] {
+        d.keys(keys);
+        assert_eq!((d.in_pane(), d.sel()), (false, to), "{keys}");
     }
-    // In the unit view: the next and the previous unit of the file,
-    // decided or not, and no further than the file.
-    d.keys("l");
-    assert_eq!(d.app.unit.id, "u0");
-    d.app.review.unit_mut("u1").unwrap().decision = A;
-    d.keys("]]");
-    assert_eq!(d.app.unit.id, "u1");
-    d.keys("5]]");
-    assert_eq!(d.app.unit.id, "u2");
-    d.keys("]]");
-    assert_eq!(d.app.unit.id, "u2");
-    assert_eq!(d.status(), "No more units below in this file.");
-    d.keys("2[[");
-    assert_eq!(d.app.unit.id, "u0");
     d.keys("[[");
-    assert_eq!(d.status(), "No more units above in this file.");
+    assert_eq!((d.sel(), d.status()), (0, "first unit"));
+    assert!(d.decisions().iter().all(|x| *x == P));
+    // With the focus in the pane: the same units, decided or not, and
+    // the focus stays there.
+    d.keys("l");
+    assert_eq!(d.app.selected_id().as_deref(), Some("u0"));
+    d.app.review.unit_mut("u1").unwrap().decision = A;
+    for (keys, to) in [("]]", 1), ("3]]", 4), ("9]]", 5), ("2[[", 3)] {
+        d.keys(keys);
+        assert_eq!((d.in_pane(), d.sel()), (true, to), "{keys}");
+    }
+    d.keys("9]]]]");
+    assert_eq!((d.sel(), d.status()), (5, "last unit"));
 }
 
 #[test]
@@ -185,6 +177,7 @@ fn detail(d: &mut Driver, rows: usize, max: usize) {
     d.app.detail_offset();
     d.app.detail_rows.set(rows);
     d.app.detail_max_scroll.set(max);
+    d.app.pane.text_max.set(max);
 }
 
 #[test]
@@ -220,7 +213,6 @@ fn slash_opens_the_find_list() {
     assert_eq!(
         *d.overlay(),
         Overlay::Jump {
-            kind: JumpKind::Find,
             query: String::new(),
             sel: 0
         }
@@ -308,29 +300,6 @@ fn i_opens_the_note_line_and_decides_nothing() {
     assert_eq!(d.undo_steps(), 0, "a note is no decision");
 }
 
-#[test]
-fn shift_a_accepts_the_files_pending_units_in_one_step() {
-    // The queue acts at once (Phase 4).
-    let mut d = Driver::new(6);
-    flag(&mut d, &[1]);
-    d.keys("A");
-    assert_eq!(*d.overlay(), Overlay::None);
-    assert_eq!(d.decisions(), vec![A, F, A, P, P, P]);
-    assert_eq!(d.undo_steps(), 1);
-}
-
-#[test]
-fn shift_f_flags_the_files_pending_units_in_one_step() {
-    let mut d = Driver::new(6);
-    accept(&mut d, &[1]);
-    d.keys("F");
-    assert_eq!(d.decisions(), vec![F, A, F, P, P, P]);
-    assert_eq!(*d.overlay(), Overlay::None);
-    assert_eq!(d.undo_steps(), 1);
-    d.keys("u");
-    assert_eq!(d.decisions(), vec![P, A, P, P, P, P]);
-}
-
 // ---- Visual mode ----------------------------------------------------------------
 
 #[test]
@@ -366,7 +335,7 @@ fn esc_leaves_visual_mode_and_decides_nothing() {
     let mut d = Driver::new(6);
     d.keys("Vj<esc>");
     assert_eq!(d.app.visual, None);
-    assert_eq!(d.screen(), Screen::Queue);
+    assert!(!d.in_pane());
     assert!(d.decisions().iter().all(|x| *x == P));
     d.keys("Vh");
     assert_eq!(d.app.visual, None, "h is view.back too");
@@ -381,10 +350,10 @@ fn another_action_leaves_visual_mode_then_runs() {
     assert!(d.decisions().iter().all(|x| *x == P));
 }
 
-// ---- Undo, redo, repeat ---------------------------------------------------------
+// ---- Undo -----------------------------------------------------------------------
 
 #[test]
-fn u_undoes_and_ctrl_r_redoes_through_the_reviews_history() {
+fn u_undoes_through_the_reviews_history() {
     let mut d = Driver::singles(6);
     d.keys("aa");
     assert_eq!(d.sel(), 2);
@@ -392,11 +361,7 @@ fn u_undoes_and_ctrl_r_redoes_through_the_reviews_history() {
     assert!(effects.contains(&Effect::Save), "{effects:?}");
     assert_eq!(d.decisions()[..2], [A, P]);
     assert_eq!(d.sel(), 1, "the cursor goes to the unit undone");
-    assert_eq!(d.app.review.history.redo.len(), 1);
-    let effects = d.keys("<c-r>");
-    assert!(effects.contains(&Effect::Save), "{effects:?}");
-    assert_eq!(d.decisions()[..2], [A, A]);
-    d.keys("uu");
+    d.keys("u");
     assert!(d.decisions().iter().all(|x| *x == P));
     d.keys("u");
     assert!(
@@ -407,73 +372,24 @@ fn u_undoes_and_ctrl_r_redoes_through_the_reviews_history() {
 }
 
 #[test]
-fn undo_redo_survives_restart() {
+fn undo_survives_restart() {
     let mut r = review(singles(6));
-    r.repo_root = PathBuf::from("/v2/undo-redo-survives-restart");
+    r.repo_root = PathBuf::from("/v2/undo-survives-restart");
     let mut d = Driver::with(r, Keymap::default());
-    d.keys("aau");
-    assert_eq!(d.decisions()[..2], [A, P]);
+    d.keys("aa");
+    assert_eq!(d.decisions()[..2], [A, A]);
     teer::review::store::save(&d.app.review).unwrap();
 
     let r = &d.app.review;
     let back = teer::review::store::load(&r.repo_root, None, &r.base, &r.head, &r.head_commit)
         .expect("saved");
     let mut d = Driver::with(back, Keymap::default());
-    assert_eq!(d.decisions()[..2], [A, P]);
-    d.keys("<c-r>");
-    assert_eq!(d.decisions()[..2], [A, A], "redo after a restart");
+    assert_eq!(d.decisions()[..2], [A, A]);
     d.keys("uu");
     assert!(
         d.decisions().iter().all(|x| *x == P),
         "undo after a restart"
     );
-}
-
-#[test]
-fn dot_repeats_the_last_decision_with_its_count() {
-    let mut d = Driver::singles(12);
-    d.keys("2a");
-    assert_eq!(d.positions(A), vec![0, 1]);
-    d.keys(".");
-    assert_eq!(d.positions(A), vec![0, 1, 2, 3]);
-    // A typed count replaces the recorded one.
-    d.keys("3.");
-    assert_eq!(d.positions(A), vec![0, 1, 2, 3, 4, 5, 6]);
-    assert_eq!(d.undo_steps(), 3);
-}
-
-#[test]
-fn dot_repeats_decisions_not_notes() {
-    let mut d = Driver::singles(6);
-    d.keys("a");
-    d.keys("ix<cr>");
-    assert_eq!(d.note("u1"), "x");
-    d.keys(".");
-    assert_eq!(d.decision(1), A, "the accept is repeated");
-    assert_eq!(*d.overlay(), Overlay::None, "the note line is not");
-    assert_eq!(d.note("u2"), "");
-}
-
-#[test]
-fn dot_after_visual_repeats_on_as_many_units() {
-    let mut d = Driver::singles(9);
-    d.keys("Vja");
-    assert_eq!(d.positions(A), vec![0, 1]);
-    // The count recorded is the units decided: two.
-    d.select(4);
-    d.keys(".");
-    assert_eq!(d.positions(A), vec![0, 1, 4, 5]);
-}
-
-#[test]
-fn dot_after_a_file_decision_decides_the_file_under_the_cursor() {
-    let mut d = Driver::new(9);
-    d.keys("A");
-    assert_eq!(d.positions(A), vec![0, 1, 2]);
-    d.select(4);
-    d.keys(".");
-    assert_eq!(*d.overlay(), Overlay::None, "at once, as `A`");
-    assert_eq!(d.positions(A), vec![0, 1, 2, 3, 4, 5]);
 }
 
 // ---- Views ----------------------------------------------------------------------
@@ -485,7 +401,7 @@ fn l_and_enter_open_any_unit_in_the_unit_view() {
         flag(&mut d, &[2]);
         d.select(pos);
         d.keys(keys);
-        assert_eq!(d.screen(), Screen::Unit, "{keys}");
+        assert!(d.in_pane(), "{keys}");
     }
 }
 
@@ -495,7 +411,7 @@ fn h_and_esc_do_nothing_on_the_list_outside_visual_mode() {
     d.select(2);
     for keys in ["h", "<esc>"] {
         assert!(d.keys(keys).is_empty(), "{keys}");
-        assert_eq!(d.screen(), Screen::Queue);
+        assert!(!d.in_pane());
         assert_eq!(d.sel(), 2);
         assert_eq!(*d.overlay(), Overlay::None);
     }
@@ -514,18 +430,18 @@ fn shift_k_opens_ask() {
     // On the queue: the unit view, with the ask panel open.
     let mut d = Driver::new(3);
     d.keys("K");
-    assert_eq!(d.screen(), Screen::Unit);
-    assert_eq!(d.app.unit.panel, Some(Panel::Ask));
+    assert!(d.in_pane());
+    assert!(d.app.pane.on_ask);
     // In the unit view: the ask tile, typing; esc stops typing, a second
     // esc closes the tile.
     d.keys("<esc>");
-    assert_eq!(d.app.unit.panel, Some(Panel::Ask));
-    assert!(!d.app.unit.typing);
+    assert!(d.app.pane.on_ask);
+    assert!(!d.app.pane.typing);
     d.keys("<esc>");
-    assert_eq!(d.app.unit.panel, None);
+    assert!(!d.app.pane.on_ask);
     d.keys("K");
-    assert_eq!(d.app.unit.panel, Some(Panel::Ask));
-    assert!(d.app.unit.typing);
+    assert!(d.app.pane.on_ask);
+    assert!(d.app.pane.typing);
     assert_eq!(*d.overlay(), Overlay::None);
 }
 
@@ -537,40 +453,6 @@ fn question_mark_opens_the_help() {
 }
 
 // ---- Go to ----------------------------------------------------------------------
-
-#[test]
-fn gd_lists_what_the_unit_calls_and_gr_what_calls_it() {
-    let mut us = units(3);
-    us[0].callees = vec!["u2".into()];
-    us[2].callers = vec!["u0".into()];
-    let mut d = Driver::of(us);
-    d.select_id("u0");
-    d.keys("gd");
-    assert!(
-        matches!(d.overlay(), Overlay::Jump { kind: JumpKind::Definition { of }, .. } if of == "u0"),
-        "{:?}",
-        d.overlay()
-    );
-    d.app.overlay = Overlay::None;
-    d.select_id("u2");
-    d.keys("gr");
-    assert!(
-        matches!(d.overlay(), Overlay::Jump { kind: JumpKind::Callers { of }, .. } if of == "u2"),
-        "{:?}",
-        d.overlay()
-    );
-}
-
-#[test]
-fn gd_and_gr_with_nothing_to_list_say_so_and_open_nothing() {
-    let mut d = Driver::new(3);
-    d.keys("gd");
-    assert_eq!(*d.overlay(), Overlay::None);
-    assert_eq!(d.status(), "s0 calls nothing in this review.");
-    d.keys("gr");
-    assert_eq!(*d.overlay(), Overlay::None);
-    assert_eq!(d.status(), "Nothing in this review calls s0.");
-}
 
 #[test]
 fn gf_opens_the_editor_at_the_unit() {
@@ -594,195 +476,45 @@ fn za_says_when_nothing_is_accepted_for_you() {
     assert_eq!(d.status(), "No units are accepted for you.");
 }
 
-// ---- Leader: tools --------------------------------------------------------------
-
 #[test]
-fn leader_tools_on_the_queue_open_the_unit_view_with_that_panel() {
-    for (keys, kind) in [
-        ("<space>t", DiveKind::Tests),
-        ("<space>x", DiveKind::Security),
-        ("<space>x", DiveKind::Security),
-        ("<space>x", DiveKind::Security),
-    ] {
-        // Any unit, flagged or not; old against new and the diagram need
-        // an agent.
-        let mut d = Driver::new(6);
-        d.app.has_agent = true;
-        d.app.review.agent_session = Some(teer::review::model::SessionRef::default());
-        d.app.cfg.dive_web = false;
-        d.select(2);
-        let effects = d.keys(keys);
-        assert_eq!(d.screen(), Screen::Unit, "{keys}");
-        assert_eq!(d.app.unit.panel, Some(Panel::Tool(kind)), "{keys}");
-        assert!(has_dive(&effects, "u2", kind), "{keys}: {effects:?}");
-    }
+fn zp_goes_to_the_next_severity_and_says_what_is_not_listed() {
+    let mut d = Driver::new(3);
+    assert_eq!(d.keys("zp"), vec![Effect::Save]);
+    assert_eq!(d.app.severity, teer::severity::Severity::Medium);
+    assert_eq!(
+        d.status(),
+        "Severity: medium+. 3 units below it not listed."
+    );
+    assert_eq!(d.keys("3zp"), vec![Effect::Save]);
+    assert_eq!(d.status(), "Severity: all.");
 }
+
+// ---- Leader: tools --------------------------------------------------------------
 
 #[test]
 fn the_v1_tile_keys_are_gone_from_the_queue_and_the_unit_view() {
     // v1's tile: what to do (`␣w`). (`␣a`, once the agent reading the
-    // tests, asks for advice now; `␣m`, once the second model, picks the
-    // mode.)
+    // tests, asks for advice now.)
     let keys = "<space>w";
     let mut d = Driver::of(units(3).into_iter().map(described).collect());
     d.app.has_agent = true;
     d.app.review.agent_session = Some(teer::review::model::SessionRef::default());
     assert!(d.keys(keys).is_empty(), "{keys}");
-    assert_eq!(d.screen(), Screen::Queue, "{keys}");
+    assert!(!d.in_pane(), "{keys}");
     assert_eq!(d.decisions(), vec![P, P, P], "{keys}");
     d.keys("l");
-    assert_eq!(d.screen(), Screen::Unit, "{keys}");
+    assert!(d.in_pane(), "{keys}");
     assert!(d.keys(keys).is_empty(), "{keys}");
-    assert_eq!(d.app.unit.panel, None, "{keys}");
-}
-
-#[test]
-fn zs_shows_the_attack_surface_over_the_tree_and_hides_it() {
-    let mut d = Driver::new(6);
-    let listed = d.app.order.clone();
-    d.app.sel = 4;
-    d.keys("zs");
-    assert!(d.app.security.surface);
-    // The tree keeps its order, and the cursor its file.
-    assert_eq!(d.app.order, listed);
-    assert_eq!(d.app.selected_id().as_deref(), Some("u4"));
-    assert!(d.app.status.is_empty(), "{}", d.app.status);
-    d.keys("zs");
-    assert!(!d.app.security.surface);
-}
-
-#[test]
-fn leader_p_proves_the_findings_of_the_unit() {
-    use teer::review::model::Cite;
-    use teer::security::{Audit, Class, Finding, Proof};
-
-    let cite = |line: u32| Cite {
-        file: PathBuf::from("f0.rs"),
-        start: line,
-        end: line,
-    };
-    let finding = |title: &str| Finding {
-        class: Class::Authorization,
-        severity: Risk::High,
-        confidence: Risk::Medium,
-        title: title.into(),
-        source: cite(1),
-        path: Vec::new(),
-        sink: cite(2),
-        missing: "the owner check".into(),
-        exploit: "tenant B reads tenant A's asset".into(),
-        path_verified: true,
-        second: None,
-        proof: None,
-    };
-    let audited = |d: &mut Driver, findings: Vec<Finding>| {
-        d.app.review.unit_mut("u0").unwrap().dive.results.insert(
-            DiveKind::Security,
-            DiveResult {
-                audit: Some(Audit {
-                    findings,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-        );
-    };
-    let proving = |d: &Driver| {
-        d.app.review.units[0].dive.results[&DiveKind::Security]
-            .audit
-            .as_ref()
-            .unwrap()
-            .proving
-    };
-
-    // No agent: nothing to prove with.
-    let mut d = Driver::new(3);
-    assert!(d.keys("<space>p").is_empty());
-    assert_eq!(d.status(), "No agent: proving needs one.");
-
-    // No findings: the Security tile asks for them first.
-    d.app.has_agent = true;
-    d.app.review.agent_session = Some(teer::review::model::SessionRef::default());
-    assert!(d.keys("<space>p").is_empty());
-    assert_eq!(d.status(), "No findings to prove: ␣x asks for them first.");
-    audited(&mut d, Vec::new());
-    assert!(d.keys("<space>p").is_empty());
-    assert!(
-        d.status().starts_with("No findings to prove"),
-        "{}",
-        d.status()
-    );
-
-    // From the queue: the unit under the cursor, the findings not run yet.
-    let mut done = finding("already run");
-    done.proof = Some(Proof::Unproven {
-        why: "needs a database".into(),
-    });
-    audited(
-        &mut d,
-        vec![finding("asset loads for another tenant"), done],
-    );
-    assert_eq!(d.selected().as_deref(), Some("u0"));
-    assert_eq!(
-        d.keys("<space>p"),
-        vec![Effect::ProveFindings {
-            unit_id: "u0".into()
-        }]
-    );
-    assert_eq!(d.screen(), Screen::Queue);
-    assert!(proving(&d));
-    assert_eq!(d.status(), "Proving 1 finding old against new…");
-    // One proof at a time.
-    assert!(d.keys("<space>p").is_empty());
-    assert!(d.status().starts_with("Already proving"), "{}", d.status());
-
-    // What came back clears it; every finding run, nothing is left.
-    d.app.on_app_event(teer::session::app::AppEvent::Dive(
-        teer::review::dive::DiveEvent::Proved {
-            id: "u0".into(),
-            fingerprint: "fp0".into(),
-            proofs: vec![(
-                0,
-                Proof::NotShown {
-                    case: "c".into(),
-                    before: "1".into(),
-                    after: "1".into(),
-                },
-            )],
-        },
-    ));
-    assert!(!proving(&d));
-    assert!(d.keys("<space>p").is_empty());
-    assert!(
-        d.status().starts_with("Nothing left to prove"),
-        "{}",
-        d.status()
-    );
-
-    // In the unit view, with the Security tile open: it gets the focus.
-    audited(&mut d, vec![finding("asset loads for another tenant")]);
-    d.keys("<space>x");
-    assert_eq!(d.screen(), Screen::Unit);
-    assert_eq!(d.app.unit.panel, Some(Panel::Tool(DiveKind::Security)));
-    d.keys("<tab>");
-    assert_ne!(d.app.unit.panel, Some(Panel::Tool(DiveKind::Security)));
-    assert_eq!(
-        d.keys("<space>p"),
-        vec![Effect::ProveFindings {
-            unit_id: "u0".into()
-        }]
-    );
-    assert_eq!(d.app.unit.panel, Some(Panel::Tool(DiveKind::Security)));
-    assert!(proving(&d));
+    assert!(!d.app.pane.on_ask, "{keys}");
 }
 
 #[test]
 fn leader_e_asks_for_a_proposed_change() {
-    // From the queue: the unit view opens on the unit; no agent, no change.
+    // From the tree, the focus staying there: no agent, no change.
     let mut d = Driver::new(3);
     d.keys("<space>e");
-    assert_eq!(d.screen(), Screen::Unit);
-    assert_eq!(d.app.unit.id, "u0");
+    assert!(!d.in_pane());
+    assert_eq!(d.app.selected_id().as_deref(), Some("u0"));
     assert_eq!(d.status(), "No agent: proposing a change needs one.");
     // With an agent and something to fix (a note): the agent is asked.
     d.app.has_agent = true;
@@ -811,7 +543,6 @@ fn p_and_shift_p_put_proposed_hunks_into_the_code() {
         old: format!("l{line}"),
         new: format!("L{line}"),
         why: String::new(),
-        kind: None,
         parses: true,
         state: HunkState::Proposed,
     };
@@ -822,21 +553,19 @@ fn p_and_shift_p_put_proposed_hunks_into_the_code() {
                 reason: Reason::Note,
                 summary: "s".into(),
                 hunks: vec![hunk(2), hunk(9)],
-                second: None,
                 dropped: 0,
             }),
             ..Default::default()
         },
     );
-    // `p`: the unit view at its first hunk, asking; yes puts it in.
+    // `p`: its first hunk, asked about over the queue; yes puts it in.
     assert!(d.keys("p").is_empty());
-    assert_eq!(d.screen(), Screen::Unit);
+    assert!(!d.in_pane());
     assert_eq!(
         d.overlay(),
         &Overlay::ConfirmApply {
             id: "u0".into(),
             hunks: vec![0],
-            kind: DiveKind::Fix,
         }
     );
     assert_eq!(
@@ -844,7 +573,6 @@ fn p_and_shift_p_put_proposed_hunks_into_the_code() {
         vec![Effect::ApplyHunks {
             unit_id: "u0".into(),
             hunks: vec![0],
-            kind: DiveKind::Fix,
         }]
     );
     // `P`: every one; esc says no.
@@ -854,7 +582,6 @@ fn p_and_shift_p_put_proposed_hunks_into_the_code() {
         &Overlay::ConfirmApply {
             id: "u0".into(),
             hunks: vec![0, 1],
-            kind: DiveKind::Fix,
         }
     );
     assert!(d.keys("<esc>").is_empty());
@@ -865,10 +592,7 @@ fn p_and_shift_p_put_proposed_hunks_into_the_code() {
 fn s_sends_the_tiles_result_to_an_agent_session() {
     let mut d = Driver::new(3);
     assert!(d.keys("s").is_empty());
-    assert_eq!(
-        d.status(),
-        "Open a unit and focus a tile to send its result."
-    );
+    assert_eq!(d.status(), "Open the ask tile (K) to send its result.");
     d.app.has_agent = true;
     d.app.review.agent_session = Some(teer::review::model::SessionRef::fresh(
         "mock",
@@ -883,9 +607,9 @@ fn s_sends_the_tiles_result_to_an_agent_session() {
     );
     d.keys("l");
     assert!(d.keys("s").is_empty());
-    assert_eq!(d.status(), "Focus a tile (tab) to send its result.");
+    assert_eq!(d.status(), "Open the ask tile (K) to send its result.");
     // On the advice: the sessions are looked for, with the message.
-    d.keys("<tab>");
+    d.keys("K<esc>");
     let effects = d.keys("s");
     let [Effect::ListSessions { text, what }] = effects.as_slice() else {
         panic!("{effects:?}");
@@ -895,25 +619,65 @@ fn s_sends_the_tiles_result_to_an_agent_session() {
 }
 
 #[test]
-fn leader_c_opens_the_commits_or_says_there_are_none() {
+fn d_deletes_the_units_note_after_asking() {
     let mut d = Driver::new(3);
-    d.keys("<space>c");
+    assert!(d.keys("d").is_empty());
+    assert_eq!(d.status(), "No note here to delete.");
+    d.app.review.unit_mut("u0").unwrap().dive.note = "check this".into();
+    d.keys("d");
+    assert_eq!(*d.overlay(), Overlay::ConfirmDeleteNote { id: "u0".into() });
+    let effects = d.keys("y");
+    assert!(effects.contains(&Effect::Save), "{effects:?}");
+    assert_eq!(d.note("u0"), "");
     assert_eq!(*d.overlay(), Overlay::None);
+}
+
+#[test]
+fn plus_and_minus_mark_the_finding_useful_or_not_and_again_take_the_mark_off() {
+    let mut d = Driver::of(vec![described(unit(0, "f0.rs"))]);
+    d.app.review.repo_root = PathBuf::from("/v2/keymap-useful");
+    d.app.review.units[0].prep = teer::review::model::Prep::Ready;
+    let mark = |d: &Driver| d.app.review.units[0].dive.useful.values().next().copied();
+    let effects = d.keys("+");
+    assert!(effects.contains(&Effect::Save), "{effects:?}");
+    assert_eq!(mark(&d), Some(true));
+    assert_eq!(d.status(), "Marked useful: Changes how orders are charged.");
+    d.keys("-");
+    assert_eq!(mark(&d), Some(false));
     assert_eq!(
         d.status(),
-        "No commits: these changes are not committed yet."
+        "Marked not useful: Changes how orders are charged."
+    );
+    d.keys("-");
+    assert_eq!(mark(&d), None);
+    assert_eq!(
+        d.status(),
+        "Mark taken off: Changes how orders are charged."
     );
 }
 
 #[test]
-fn leader_n_opens_the_notes_or_says_there_are_none() {
+fn zf_lists_only_what_is_flagged_and_again_every_unit() {
     let mut d = Driver::new(3);
-    d.keys("<space>n");
-    assert_eq!(*d.overlay(), Overlay::None);
-    assert!(d.status().starts_with("No notes yet: i "), "{}", d.status());
-    d.app.review.unit_mut("u1").unwrap().dive.note = "check this".into();
-    d.keys("<space>n");
-    assert_eq!(*d.overlay(), Overlay::Notes { sel: 0 });
+    d.unit_keys("u1", "f");
+    d.keys("zf");
+    assert!(d.app.flagged_only);
+    assert_eq!(d.app.order.len(), 1);
+    assert_eq!(d.id_at(0), "u1", "the one unit listed is the flagged one");
+    d.keys("zf");
+    assert!(!d.app.flagged_only);
+    assert_eq!(d.app.order.len(), 3);
+}
+
+#[test]
+fn zc_lists_only_what_has_a_proposed_change_and_again_every_unit() {
+    let mut d = Driver::new(3);
+    d.keys("zc");
+    assert!(d.app.proposed_only);
+    assert!(d.app.order.is_empty(), "nothing is proposed");
+    d.keys("zc");
+    assert!(!d.app.proposed_only);
+    assert_eq!(d.app.order.len(), 3);
 }
 
 #[test]
@@ -925,12 +689,6 @@ fn leader_s_opens_the_settings() {
 // ---- Command line ---------------------------------------------------------------
 
 #[test]
-fn colon_app_saves_and_hands_the_review_to_the_app() {
-    let mut d = Driver::new(3);
-    assert_eq!(d.keys(":app<cr>"), vec![Effect::Save, Effect::OpenApp]);
-}
-
-#[test]
 fn colon_w_opens_the_finish_sheet_on_the_step_that_fits() {
     use teer::session::finish::Step;
     let mut d = Driver::new(3);
@@ -938,16 +696,6 @@ fn colon_w_opens_the_finish_sheet_on_the_step_that_fits() {
     assert_eq!(*d.overlay(), Overlay::Finish { sel: 0 });
     assert_eq!(d.app.finish_step(), Some(Step::KeepReviewing));
     d.keys("<esc>");
-
-    d.app.review.unit_mut("u1").unwrap().dive.note = "check this".into();
-    d.keys("<space>n");
-    assert!(matches!(d.overlay(), Overlay::Notes { .. }));
-    d.keys(":w<cr>");
-    assert!(
-        matches!(d.overlay(), Overlay::Finish { .. }),
-        "{:?}",
-        d.overlay()
-    );
 
     let mut d = Driver::new(3);
     accept(&mut d, &[0, 1, 2]);
@@ -988,8 +736,8 @@ fn command_line_accepts_four_commands() {
 }
 
 #[test]
-fn keys_of_the_notes_view_do_nothing_on_the_list() {
-    for keys in ["y", "d", "c", "p"] {
+fn keys_bound_nowhere_do_nothing_on_the_list() {
+    for keys in ["y", "c", "p"] {
         let mut d = Driver::new(3);
         d.select(1);
         assert!(d.keys(keys).is_empty(), "{keys}");
@@ -999,41 +747,47 @@ fn keys_of_the_notes_view_do_nothing_on_the_list() {
     }
 }
 
-// ---- The unit view's tiles ------------------------------------------------------
+// ---- The pane's ask tile ---------------------------------------------------------
 
 #[test]
-fn tile_keys_move_the_focus_and_zoom_in_the_unit_view_only() {
+fn tile_keys_move_the_focus_and_zoom_in_the_pane_only() {
     let mut d = Driver::new(3);
     d.app.has_agent = true;
     d.app.review.agent_session = Some(teer::review::model::SessionRef::default());
     d.app.cfg.dive_web = false;
-    // In the queue they do nothing.
+    // On the tree they do nothing.
     for keys in ["<tab>", "gt", "<s-tab>", "gT", "zz"] {
         assert!(d.keys(keys).is_empty(), "{keys}");
-        assert_eq!((d.screen(), d.sel()), (Screen::Queue, 0), "{keys}");
+        assert_eq!((d.in_pane(), d.sel()), (false, 0), "{keys}");
+        assert!(!d.app.pane.zoom && !d.app.pane.on_ask, "{keys}");
     }
-    d.keys("<space>t<space>x");
-    assert_eq!(d.screen(), Screen::Unit);
-    let rec = Panel::Ask;
-    let tests = Panel::Tool(DiveKind::Tests);
-    let run = Panel::Tool(DiveKind::Security);
-    // The advice tile is open from the start.
-    assert_eq!(d.app.unit.tiles, [rec, tests, run]);
-    for (keys, focus) in [
-        ("<tab>", None),
-        ("gt", Some(rec)),
-        ("gt", Some(tests)),
-        ("<s-tab>", Some(rec)),
-        ("gT", None),
-        ("gT", Some(run)),
+    // `<space>e` with nothing to fix says why, and opens no tile.
+    d.keys("<space>e");
+    assert!(!d.in_pane() && !d.app.pane.ask);
+    assert!(
+        d.status().starts_with("Nothing to fix yet"),
+        "{}",
+        d.status()
+    );
+    // In the pane with no tile open, the focus has nowhere to go.
+    d.keys("l<tab>gt");
+    assert!(d.in_pane() && !d.app.pane.on_ask);
+    // `K` opens the ask tile: the focus goes between it and the code.
+    d.keys("K<esc>");
+    assert!(d.app.pane.ask && d.app.pane.on_ask);
+    for (keys, on_ask) in [
+        ("<tab>", false),
+        ("gt", true),
+        ("<s-tab>", false),
+        ("gT", true),
     ] {
         d.keys(keys);
-        assert_eq!(d.app.unit.panel, focus, "{keys}");
+        assert_eq!(d.app.pane.on_ask, on_ask, "{keys}");
     }
     d.keys("zz");
-    assert!(d.app.unit.zoom);
+    assert!(d.app.pane.zoom);
     d.keys("zz");
-    assert!(!d.app.unit.zoom);
+    assert!(!d.app.pane.zoom);
 }
 
 // ---- Advice -----------------------------------------------------------------------
@@ -1059,42 +813,15 @@ fn space_a_asks_for_advice_from_the_queue_and_the_unit_view_only_when_pressed() 
     };
     assert_eq!(asks(&d.keys("l")), 0, "opening asks nothing");
     assert_eq!(asks(&d.keys("K<cr>")), 1);
-    assert_eq!(d.app.unit.panel, Some(Panel::Ask));
+    assert!(d.app.pane.on_ask);
     d.keys("hh");
-    assert_eq!(d.screen(), Screen::Queue);
+    assert!(!d.in_pane());
     // From the queue: the unit view on the next unit, asking.
     d.keys("j");
     let next = d.app.selected_id().unwrap();
     assert_eq!(asks(&d.keys("K<cr>")), 1);
-    assert_eq!(d.screen(), Screen::Unit);
-    assert_eq!(d.app.unit.id, next);
-}
-
-// ---- The flagged list -----------------------------------------------------------
-
-#[test]
-fn space_f_opens_the_flagged_list_and_again_goes_back() {
-    let mut d = Driver::new(3);
-    // Nothing flagged: it says so and stays.
-    d.keys("<space>f");
-    assert_eq!(d.screen(), Screen::Queue);
-    assert!(
-        d.status().starts_with("Nothing is flagged yet"),
-        "{}",
-        d.status()
-    );
-    d.select(1);
-    d.keys("f");
-    d.keys("<space>f");
-    assert_eq!(d.screen(), Screen::Flagged);
-    assert_eq!(d.app.flagged.at, d.id_at(1));
-    d.keys("<space>f");
-    assert_eq!(d.screen(), Screen::Queue);
-    // From the unit view, back there.
-    d.keys("l<space>f");
-    assert_eq!(d.screen(), Screen::Flagged);
-    d.keys("<space>f");
-    assert_eq!(d.screen(), Screen::Unit);
+    assert!(d.in_pane());
+    assert_eq!(d.app.selected_id().unwrap(), next);
 }
 
 // ---- The old screens' keys ------------------------------------------------------
@@ -1107,28 +834,33 @@ fn the_v1_screens_keys_do_nothing_in_the_queue_or_the_unit_view() {
         let mut d = Driver::new(3);
         d.select(1);
         assert!(d.keys(keys).is_empty(), "{keys}");
-        assert_eq!(d.screen(), Screen::Queue, "{keys}");
+        assert!(!d.in_pane(), "{keys}");
         assert_eq!(d.sel(), 1, "{keys}");
         assert_eq!(*d.overlay(), Overlay::None, "{keys}");
         d.keys("l");
         assert!(d.keys(keys).is_empty(), "{keys}");
-        assert_eq!(d.screen(), Screen::Unit, "{keys}");
-        assert_eq!(d.app.unit.panel, None, "{keys}");
+        assert!(d.in_pane(), "{keys}");
+        assert!(!d.app.pane.on_ask, "{keys}");
         assert_eq!(*d.overlay(), Overlay::None, "{keys}");
         assert_eq!(d.decisions(), vec![P, P, P], "{keys}");
     }
 }
 
 #[test]
-fn space_m_opens_the_mode_picker_and_enter_takes_the_mode() {
+fn space_shift_m_sends_what_is_flagged_or_says_nothing_is() {
     let mut d = Driver::new(3);
-    assert!(d.keys("<space>m").is_empty());
-    // Every tool until a mode is named: the picker is on `all`, the last.
-    assert_eq!(*d.overlay(), Overlay::Mode { sel: 3 });
-    assert_eq!(d.keys("gg"), vec![]);
-    assert_eq!(d.keys("<cr>"), vec![Effect::Save]);
-    assert_eq!(d.app.mode, teer::mode::Mode::Review);
-    assert_eq!(*d.overlay(), Overlay::None);
+    assert!(d.keys("<space>M").is_empty());
+    assert!(
+        d.status().starts_with("Nothing is flagged"),
+        "{}",
+        d.status()
+    );
+    d.keys("f");
+    let e = d.keys("<space>M");
+    assert!(
+        matches!(e.last(), Some(Effect::ListSessions { .. })),
+        "{e:?}"
+    );
 }
 
 // ---- The keymap's modes ---------------------------------------------------------
@@ -1168,8 +900,8 @@ fn screens_receive_actions_not_keys() {
     let mut d = Driver::with(review(units(6)), keys());
     flag(&mut d, &[0, 1]);
     d.keys("l");
-    assert_eq!(d.screen(), Screen::Unit);
-    let on = d.app.unit.id.clone();
+    assert!(d.in_pane());
+    let on = d.app.selected_id().unwrap();
     d.keys("a");
     assert_eq!(d.decision_of(&on), F, "unit view: a is unbound");
     d.keys("e");
@@ -1186,18 +918,18 @@ fn prefix_waits_shows_hint_and_times_out() {
         d.app
             .keys
             .hint()
-            .contains(&("d".to_string(), Action::GotoDefinition))
+            .contains(&("f".to_string(), Action::GotoEditor))
     );
     let s = d.render(120, 30);
     assert!(
-        s.contains(Action::GotoDefinition.describe()),
+        s.contains(Action::GotoEditor.describe()),
         "the hint line lists what can follow:\n{s}"
     );
 
     assert!(d.timeout(), "the prefix is dropped");
     assert_eq!(d.app.keys.pending(), None);
     let s = d.render(120, 30);
-    assert!(!s.contains(Action::GotoDefinition.describe()), "{s}");
+    assert!(!s.contains(Action::GotoEditor.describe()), "{s}");
     // `g` alone after the timeout: `g` starts again; `gg` still works.
     d.keys("gg");
     assert_eq!(d.sel(), 0);
@@ -1208,7 +940,7 @@ fn prefix_waits_shows_hint_and_times_out() {
     d.keys("<space>");
     d.timeout();
     d.keys("n");
-    assert_eq!(*d.overlay(), Overlay::None, "not the notes view");
+    assert_eq!(*d.overlay(), Overlay::None, "nothing opens");
     assert_eq!(d.sel(), 2);
 }
 
@@ -1253,27 +985,32 @@ fn rebinding_changes_dispatch_and_help() {
     ]);
     let (keys, warnings) = Keymap::new(&over, 1000).unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
-    // Four files: `e` accepts the first and goes on to the second.
+    // Four files: `e` accepts the unit and goes on to the file's next.
     let mut d = Driver::with(review(units(12)), keys);
     d.keys("a");
     assert_eq!(d.decision(0), P);
     d.keys("e");
     assert_eq!(d.decision(0), A);
-    assert_eq!(d.sel(), 3);
+    assert_eq!(d.decision(1), P);
+    assert_eq!(d.sel(), 1);
     d.keys("<c-n>");
-    assert_eq!(d.sel(), 6);
+    assert_eq!(d.sel(), 3);
     d.keys("]n");
-    assert_eq!(d.sel(), 9);
+    assert_eq!(d.sel(), 6);
     d.keys("[f");
-    assert_eq!(d.sel(), 6, "the keys not rebound keep working");
+    assert_eq!(d.sel(), 3, "the keys not rebound keep working");
     d.keys("]f");
-    assert_eq!(d.sel(), 6, "]f is no longer bound");
+    assert_eq!(d.sel(), 3, "]f is no longer bound");
 
     // The queue's help.
     d.keys("?");
     assert_eq!(*d.overlay(), Overlay::Help);
     let help = d.render(120, 50);
-    let accept_rows: Vec<&str> = help.lines().filter(|l| l.contains("accept /")).collect();
+    // The row's keys: what is before its words (the help has columns).
+    let accept_rows: Vec<&str> = help
+        .lines()
+        .filter_map(|l| l.split_once("accept /").map(|(keys, _)| keys))
+        .collect();
     assert!(
         accept_rows
             .iter()

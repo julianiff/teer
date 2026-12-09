@@ -19,7 +19,7 @@ use teer::keymap::Keymap;
 use teer::review::dive::DiveEvent;
 use teer::review::model::SessionRef;
 use teer::review::{BuildOptions, build_review};
-use teer::session::app::{AppEvent, Screen};
+use teer::session::app::AppEvent;
 use teer::tui::app::App;
 use teer::tui::ui;
 
@@ -112,7 +112,7 @@ fn folded(out: &str, place: &str) {
 async fn the_preview_shows_only_the_code_the_statements_cite() {
     let (app, _repo) = app().await;
     assert_eq!(app.review.units.len(), 1);
-    assert_eq!(app.screen, Screen::Queue);
+    assert!(!app.in_pane());
     let out = screen(&app);
     folded(&out, "queue preview");
     // The statement is in the code, not listed above it.
@@ -127,7 +127,7 @@ async fn the_preview_shows_only_the_code_the_statements_cite() {
 async fn the_unit_view_shows_the_whole_change_with_the_statement_in_it() {
     let (mut app, _repo) = app().await;
     press(&mut app, KeyCode::Char('l'));
-    assert_eq!(app.screen, Screen::Unit);
+    assert!(app.in_pane());
     let out = screen(&app);
     // Every change shows, the one no statement cites too; only unchanged
     // lines between hunks fold.
@@ -157,11 +157,15 @@ async fn the_unit_view_shows_the_whole_change_with_the_statement_in_it() {
             kind: teer::review::model::DiveKind::Recommend,
             text: "Looks fine.".into(),
             sources: Vec::new(),
-            coverage: None,
         }));
     }
-    // The answer sits under the code: at the end of the text.
-    press(&mut app, KeyCode::Char('G'));
+    // The pane says so under the code; `K` opens the tile it is in.
+    assert!(
+        screen(&app).contains("advice · K shows it"),
+        "{}",
+        screen(&app)
+    );
+    press(&mut app, KeyCode::Char('K'));
     let out = screen(&app);
     assert!(
         out.contains("Advice") && out.contains("Looks fine."),

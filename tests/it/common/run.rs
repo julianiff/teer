@@ -30,7 +30,6 @@ use teer::config::{Config, Provider};
 use teer::keymap::{Action, Keymap, parse_keys};
 use teer::review::BuildOptions;
 use teer::review::model::{Decision, Review, SessionRef};
-use teer::review::store;
 use teer::session::Runtime;
 use teer::session::app::{AppEvent, Effect};
 use teer::start::Launch;
@@ -224,8 +223,7 @@ impl GithubPr {
 /// gh, the browser opener, the editor and the agent CLIs as scripts in one
 /// temp dir. gh records each call (`call_<k>`: its arguments one per line,
 /// `stdin_<k>`) and answers `{"id":1}`, or fails once [`Fakes::gh_fails`];
-/// `gh pr list` answers [`Fakes::pr_list`] without being recorded. The
-/// agent records its arguments (`agent.args`) and directory (`agent.cwd`),
+/// The agent records its arguments (`agent.args`) and directory (`agent.cwd`),
 /// and its last one (`agent.prompt`), then runs what [`Fakes::agent`] gave
 /// it.
 pub struct Fakes {
@@ -240,9 +238,6 @@ impl Fakes {
         script(
             &d.join("gh"),
             r#"d=$(dirname "$0")
-case "$1 $2" in
-  "pr list") cat "$d/pr_list.json" 2>/dev/null || echo '[]'; exit 0 ;;
-esac
 n=$(ls "$d" | grep -c '^call_')
 n=$((n+1))
 : > "$d/call_$n"
@@ -275,11 +270,6 @@ echo "$(basename "$0")" > "$d/agent.name""#;
         }
     }
 
-    /// What `gh pr list` answers.
-    pub fn pr_list(&self, json: &str) {
-        std::fs::write(self.dir.path().join("pr_list.json"), json).unwrap();
-    }
-
     pub fn gh_fails(&self) {
         std::fs::write(self.dir.path().join("gh_fails"), "").unwrap();
     }
@@ -295,7 +285,7 @@ echo "$(basename "$0")" > "$d/agent.name""#;
         }
     }
 
-    /// The gh calls recorded (not `gh pr list`).
+    /// The gh calls recorded.
     pub fn gh_calls(&self) -> usize {
         std::fs::read_dir(self.dir.path())
             .unwrap()
@@ -346,7 +336,7 @@ pub const DRAFT_SUBJECT: &str = "Charge the fee once";
 pub const DRAFT_BODY: &str = "Drafted by the mock model.";
 
 /// The mock model: describes every unit with one change statement citing
-/// its first new line, at high risk (┃) for the units whose symbol is in
+/// its first new line, at high risk (•) for the units whose symbol is in
 /// `high` and low risk otherwise; recommends [`RECOMMEND`]; answers every
 /// question with [`ANSWER`], streaming a step and a partial answer first;
 /// sums the change up; drafts [`DRAFT_SUBJECT`]. Anything else fails.
@@ -515,6 +505,7 @@ fn tag(ev: &AppEvent) -> &'static str {
         AppEvent::Answer { .. } => "Answer",
         AppEvent::Asking { .. } => "Asking",
         AppEvent::Tree { .. } => "Tree",
+        AppEvent::Server(_) => "Server",
         #[allow(unreachable_patterns)]
         _ => "Other",
     }
@@ -587,7 +578,6 @@ impl Session {
         let build = BuildOptions {
             base,
             languages: cfg.languages.clone(),
-            ..Default::default()
         };
         let mut app = App::new(review, cfg, keys);
         let initial = app.start(model.is_some(), note, sessions, Some(session));
@@ -637,7 +627,7 @@ impl Session {
             match e {
                 Effect::Quit => self.quit = true,
                 // Need a terminal and a person: the tests answer for them.
-                Effect::Edit { .. } | Effect::Settings | Effect::OpenApp => {}
+                Effect::Edit { .. } | Effect::Settings => {}
                 Effect::EditComment { text } => self.edited.push(text),
                 Effect::Copy { text, what } => {
                     self.copied.push(text);
@@ -674,12 +664,19 @@ impl Session {
         }
         // `tui::run` saves the review once its loop ends.
         if self.quit && !was_quit {
-            store::save(&self.app.review).unwrap();
+            teer::session::save(&self.app).unwrap();
         }
     }
 
+    /// Make the session a client of the teer server at `ep`, as
+    /// `start::begin` does for a screen.
+    pub fn attach(&mut self, ep: teer::client::Endpoint) {
+        let link = teer::session::link::Link::attach(ep, &self.app.review, self.rt.tx.clone());
+        self.app.link = Some(link);
+    }
+
     /// One tick of the run loop (every 100 ms): a key prefix past its time
-    /// is dropped, and while teer waits for copied notes' changes it looks
+    /// is dropped, and while teer waits for sent notes' changes it looks
     /// at the working tree when a look is due.
     pub fn tick(&mut self) {
         self.app.tick = self.app.tick.wrapping_add(1);
@@ -811,15 +808,15 @@ impl Session {
         assert_eq!(self.selected().as_deref(), Some(symbol));
     }
 
-    /// Type `keys` on the unit with `symbol` alone, in the unit view: the
-    /// queue's `a` and `f` decide on a unit's whole file. The cursor goes
-    /// to the unit, `l` opens it, `keys` go in, and the view closes again.
+    /// Type `keys` on the unit with `symbol`, with the focus in the pane:
+    /// the cursor goes to the unit, `l` moves the focus into the pane,
+    /// `keys` go in, and the focus goes back to the tree.
     pub fn on_unit(&mut self, symbol: &str, keys: &str) -> Vec<Effect> {
         self.go_to(symbol);
         self.keys("l");
-        assert_eq!(self.app.unit.id, self.id(symbol));
+        assert!(self.app.in_pane());
         let effects = self.keys(keys);
-        self.app.unit_click_back();
+        self.app.leave_pane();
         let saved = self.app.save_cursor(Vec::new());
         self.run(saved);
         effects

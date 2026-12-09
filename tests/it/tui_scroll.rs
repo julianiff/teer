@@ -14,10 +14,8 @@ use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
 use teer::config::Config;
 use teer::keymap::{Action, KeySpec, Keymap};
-use teer::review::model::{Cite, Coverage, CoveringTest, DiveKind, DiveResult, Review, SessionRef};
+use teer::review::model::{DiveKind, DiveResult, Review, SessionRef};
 use teer::review::{BuildOptions, build_review};
-use teer::session::app::{Overlay, Screen};
-use teer::session::unit::Panel;
 use teer::tui::app::{App, Target};
 use teer::tui::{preview, ui};
 
@@ -56,9 +54,6 @@ fn app_with(review: Review, keys: Keymap) -> App {
     app.start(false, None, Vec::new(), None);
 
     app.rebuild_order();
-    // The queue's geometry alone: the attack-surface card over it is
-    // security_queue.rs's.
-    app.security.enabled = false;
     app
 }
 
@@ -81,9 +76,10 @@ fn screen(app: &App, w: u16, h: u16) -> Vec<String> {
         .collect()
 }
 
-/// The list and the pane for a `w` x `h` terminal (header and footer off).
+/// The list and the pane for a `w` x `h` terminal (header, severity bar
+/// and footer off).
 fn layout(app: &App, w: u16, h: u16) -> (Rect, Rect) {
-    let (list, pane) = preview::layout_of(app, Rect::new(0, 1, w, h - 2));
+    let (list, pane) = preview::layout_of(app, Rect::new(0, 2, w, h - 3));
     (list, pane.unwrap().0)
 }
 
@@ -113,7 +109,7 @@ fn press(app: &mut App, code: KeyCode) {
     app.on_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
 }
 
-/// Type `k` in Neovim notation (`<c-d>`, `zz`, `<space>t`).
+/// Type `k` in Neovim notation (`<c-d>`, `zz`, `<space>e`).
 fn keys(app: &mut App, k: &str) {
     common::v2::press(app, k);
 }
@@ -353,7 +349,8 @@ fn beside_a_one_file_tree_the_code_gets_the_width() {
     // The tree is as narrow as it gets, the pane takes the rest.
     assert_eq!(list.width, 24, "{}", lines.join("\n"));
     assert_eq!((p.x, p.width), (24, 96));
-    // The file's row is the only target of the tree, right under the header.
+    // The file's row is the only target of the tree, right under the
+    // severity bar.
     let rows: Vec<(Rect, Target)> = app
         .targets
         .borrow()
@@ -361,8 +358,8 @@ fn beside_a_one_file_tree_the_code_gets_the_width() {
         .filter(|(_, t)| matches!(t, Target::Row(_)))
         .cloned()
         .collect();
-    assert_eq!(rows, [(Rect::new(0, 1, 24, 1), Target::Row(0))]);
-    let row: String = lines[1].chars().take(24).collect();
+    assert_eq!(rows, [(Rect::new(0, 2, 24, 1), Target::Row(0))]);
+    let row: String = lines[2].chars().take(24).collect();
     assert_eq!(row.trim_end(), "▌┃ calc.py");
     // The long line fits on one row instead of wrapping.
     let pane_rows = pane(&app, w, h);
@@ -385,7 +382,7 @@ fn a_wide_tree_is_capped_at_45_percent() {
     assert_eq!((list.width, p.x, p.width), (54, 54, 66));
     // Cut there, with what says so.
     let lines = screen(&app, 120, 40);
-    let row: String = lines[1].chars().take(54).collect();
+    let row: String = lines[2].chars().take(54).collect();
     assert!(
         row.starts_with("▌┃ a_file_name_long") && row.ends_with('…'),
         "{row}"
@@ -395,9 +392,9 @@ fn a_wide_tree_is_capped_at_45_percent() {
     let lines = screen(&app, 240, 40);
     assert_eq!(list.width as usize, 3 + long.len() + 1);
     assert!(
-        lines[1].starts_with(&format!("▌┃ {long} │")),
+        lines[2].starts_with(&format!("▌┃ {long} │")),
         "{}",
-        lines[1]
+        lines[2]
     );
 }
 
@@ -409,11 +406,11 @@ fn below_a_short_tree_the_pane_takes_the_free_rows() {
     let (list, p) = layout(&app, w, h);
     // The tree keeps three rows for its one file; then the pane down to
     // the footer.
-    assert_eq!((list.y, list.height), (1, 3), "{}", lines.join("\n"));
-    assert_eq!((p.y, p.height), (4, 25));
-    assert_eq!(lines[1].trim_end(), "▌┃ calc.py", "{}", lines.join("\n"));
-    assert_eq!(lines[4], "─".repeat(w as usize));
-    assert!(lines[5].starts_with("▌┃ long_one"), "{}", lines.join("\n"));
+    assert_eq!((list.y, list.height), (2, 3), "{}", lines.join("\n"));
+    assert_eq!((p.y, p.height), (5, 24));
+    assert_eq!(lines[2].trim_end(), "▌┃ calc.py", "{}", lines.join("\n"));
+    assert_eq!(lines[5], "─".repeat(w as usize));
+    assert!(lines[6].starts_with("▌┃ long_one"), "{}", lines.join("\n"));
     // Small terminals keep their rules: 80x24 still shows the tree and a pane.
     let (list, p) = layout(&app, 80, 24);
     assert!(list.height >= 3 && p.height >= 5, "{list:?} {p:?}");
@@ -422,24 +419,13 @@ fn below_a_short_tree_the_pane_takes_the_free_rows() {
 // ---- Unit view --------------------------------------------------------------
 
 /// `long_one` open in the unit view with an agent; its advice is an
-/// answer of 40 lines and its Tests answer 25 covering tests.
+/// answer of 40 lines.
 fn unit_view() -> (App, FixtureRepo) {
     let (mut app, repo) = app();
     app.has_agent = true;
     app.review.agent_session = Some(SessionRef::default());
     let answer: Vec<String> = (1..=40)
         .map(|i| format!("step {i} of the answer"))
-        .collect();
-    let covered = (1..=25)
-        .map(|i| CoveringTest {
-            name: format!("test_case_{i}"),
-            cite: Cite {
-                file: "tests/test_calc.py".into(),
-                start: i,
-                end: i,
-            },
-            checks: format!("checks result {i}"),
-        })
         .collect();
     let id = app.selected_id().unwrap();
     let u = app.review.unit_mut(&id).unwrap();
@@ -450,21 +436,13 @@ fn unit_view() -> (App, FixtureRepo) {
             ..Default::default()
         },
     );
-    u.dive.results.insert(
-        DiveKind::Tests,
-        DiveResult {
-            coverage: Some(Coverage {
-                search: None,
-                judged: true,
-                covered,
-                gaps: Vec::new(),
-            }),
-            ..Default::default()
-        },
-    );
     key(&mut app, 'l');
-    assert_eq!(app.screen, Screen::Unit);
-    assert_eq!(app.unit.id, id);
+    assert!(app.in_pane());
+    assert_eq!(app.selected_id().unwrap(), id);
+    // The ask tile beside the text (`K`), the focus back on the text.
+    assert!(!app.pane.ask);
+    keys(&mut app, "K<esc><tab>");
+    assert!(app.pane.ask && !app.pane.on_ask);
     (app, repo)
 }
 
@@ -490,7 +468,7 @@ fn a_long_recommendation_in_its_tile_scrolls_to_its_end() {
     assert!(!has(&first, "step 40 of the answer"), "{text}");
     // Its tile in focus, `^d` scrolls it half its rows; the text stays.
     keys(&mut app, "<tab>");
-    assert_eq!(app.unit.panel, Some(Panel::Ask));
+    assert!(app.pane.on_ask);
     screen(&app, w, h);
     // The ask tile scrolls as its conversation does.
     let at = |app: &App| app.ask.chat_scroll.get().unwrap_or(0);
@@ -524,71 +502,50 @@ fn the_text_and_the_tile_beside_it_scroll_apart() {
     let text_step = half(&app);
     keys(&mut app, "<c-d>");
     assert_eq!(app.detail_offset(), text_step);
-    // With a tile open (in focus), ^d scrolls the tile and the text stays.
-    keys(&mut app, "<space>t");
-    assert_eq!(app.unit.panel, Some(Panel::Tool(DiveKind::Tests)));
+    // With a tile in focus, ^d scrolls the tile and the text stays.
+    keys(&mut app, "<tab>");
+    assert!(app.pane.on_ask);
     screen(&app, w, h);
     let panel_step = half(&app);
     keys(&mut app, "<c-d>");
     screen(&app, w, h);
-    let tests = Panel::Tool(DiveKind::Tests);
-    assert_eq!(app.unit.tile_offset(tests), panel_step);
+    assert_eq!(app.ask.chat_scroll.get(), Some(panel_step));
     assert_eq!(app.detail_offset(), text_step);
-    // Closing the tile gives the keys back to the text.
-    keys(&mut app, "<space>t");
-    assert_eq!(app.unit.panel, None);
+    // Leaving the tile gives the keys back to the text.
+    keys(&mut app, "<tab>");
+    assert!(!app.pane.on_ask);
     screen(&app, w, h);
     keys(&mut app, "<c-u>");
     assert_eq!(app.detail_offset(), 0);
     // Another unit of the file: the text scrolls to where it starts.
     keys(&mut app, "<c-d>");
     keys(&mut app, "n");
-    assert_eq!(app.unit.id, "calc.py::short_one");
+    assert_eq!(app.selected_id().as_deref(), Some("calc.py::short_one"));
     screen(&app, w, h);
-    let starts = app.unit.starts.borrow().clone();
-    let start = starts.iter().find(|(id, _)| *id == app.unit.id).unwrap().1;
+    let starts = app.pane.starts.borrow().clone();
+    let start = starts.iter().find(|(pos, _)| *pos == app.sel).unwrap().1;
     assert!(start > 0, "{starts:?}");
-    assert_eq!(app.detail_offset(), start.min(app.unit.text_max.get()));
+    assert_eq!(app.detail_offset(), start.min(app.pane.text_max.get()));
 }
 
 #[test]
 fn the_wheel_scrolls_the_text_or_the_tile_beside_it() {
     let (mut app, _repo) = unit_view();
     let (w, h) = (100, 30);
-    keys(&mut app, "<space>t");
     screen(&app, w, h);
-    let tests = Panel::Tool(DiveKind::Tests);
-    let panel = target_rect(&app, Target::Panel(tests));
+    let panel = target_rect(&app, Target::Ask);
     let text = target_rect(&app, Target::Detail);
     // Over the tile: the tile, three lines.
     wheel(&mut app, true, panel.x + 5, panel.y + panel.height / 2);
-    assert_eq!(app.unit.tile_offset(tests), 3);
+    assert_eq!(app.ask.chat_scroll.get(), Some(3));
     assert_eq!(app.detail_offset(), 0);
     // Over the text beside it: the text.
     screen(&app, w, h);
     wheel(&mut app, true, text.x + 5, text.y + 1);
     assert_eq!(app.detail_offset(), 3);
-    assert_eq!(app.unit.tile_offset(tests), 3);
+    assert_eq!(app.ask.chat_scroll.get(), Some(3));
     wheel(&mut app, false, text.x + 5, text.y + 1);
     assert_eq!(app.detail_offset(), 0);
     // The wheel moves to no other unit.
-    assert_eq!(app.unit.id, "calc.py::long_one");
-}
-
-#[test]
-fn the_tests_panel_scrolls_to_its_end() {
-    let (mut app, _repo) = unit_view();
-    keys(&mut app, "<space>t");
-    assert_eq!(app.unit.panel, Some(Panel::Tool(DiveKind::Tests)));
-    let (w, h) = (100, 40);
-    let first = screen(&app, w, h);
-    assert!(has(&first, "25 tests cover it"), "{}", first.join("\n"));
-    assert!(!has(&first, "test_case_25"), "{}", first.join("\n"));
-    // Half a tile at a time, however tall the tile is.
-    for _ in 0..80 {
-        keys(&mut app, "<c-d>");
-    }
-    let end = screen(&app, w, h);
-    assert!(has(&end, "test_case_25"), "{}", end.join("\n"));
-    assert_eq!(app.overlay, Overlay::None);
+    assert_eq!(app.selected_id().as_deref(), Some("calc.py::long_one"));
 }

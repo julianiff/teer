@@ -19,7 +19,6 @@ use crate::review::model::SessionRef;
 
 const STRUCTURED_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const DIVE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 pub struct CodexAdapter {
     pub bin: String,
@@ -28,8 +27,6 @@ pub struct CodexAdapter {
     pub untrusted: bool,
     /// Model and effort for describing units.
     pub prepare: PrepareModel,
-    /// Model and effort for second opinions.
-    pub second: PrepareModel,
 }
 
 impl Default for CodexAdapter {
@@ -38,7 +35,6 @@ impl Default for CodexAdapter {
             bin: commands::CODEX_BIN.into(),
             untrusted: false,
             prepare: PrepareModel::default(),
-            second: PrepareModel::default(),
         }
     }
 }
@@ -227,25 +223,8 @@ impl AgentAdapter for CodexAdapter {
             .await
     }
 
-    async fn ask_probe(&self, s: &SessionRef, prompt: &str, schema: &Value) -> Result<Value> {
-        self.run(
-            s,
-            &PrepareModel::default(),
-            prompt,
-            schema,
-            PROBE_TIMEOUT,
-            None,
-        )
-        .await
-    }
-
     async fn ask_prepare(&self, s: &SessionRef, prompt: &str, schema: &Value) -> Result<Value> {
         self.run(s, &self.prepare, prompt, schema, STRUCTURED_TIMEOUT, None)
-            .await
-    }
-
-    async fn ask_second(&self, s: &SessionRef, prompt: &str, schema: &Value) -> Result<Value> {
-        self.run(s, &self.second, prompt, schema, STRUCTURED_TIMEOUT, None)
             .await
     }
 }

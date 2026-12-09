@@ -18,7 +18,7 @@ All paths are under `src/` unless they start with `tests/` or `docs/`. Line numb
 | `notes [URL]` | `Command::Notes`, `cli.rs:95` | `print_notes` (`cli.rs:405`) → `notes::markdown` | Reads the latest saved review of the repo or the PR. |
 | `--session <ID>` | `cli.rs:39-43` (global) | `session_by_id` (`cli.rs:245`) | Claude Code only (`cli.rs:354`). For a PR, cwd is forced to the checkout (`tui/mod.rs:97-100`). |
 | `--swipe` | `cli.rs:46` | `tui::Launch.swipe` → `App::start` (`tui/app.rs:710`) | |
-| `--json` | `cli.rs:50` | `cli.rs:537-561` | Prepares every unit (no second opinion), saves, prints the serde `Review`. |
+| `--json` | `cli.rs:50` | `cli.rs:537-561` | Prepares every unit, saves, prints the serde `Review`. |
 | `--no-agent` | `cli.rs:54` | `cli.rs:527` | The agent becomes `Err(NO_AGENT)`. |
 | `-C <DIR>`, `-V` | `cli.rs:58`, `:62` | | |
 
@@ -86,8 +86,6 @@ Overlays, text inputs, the setup screen and the PR picker match `KeyCode` litera
 | `n` | Flagged | Recommend | `dive_recommend` | **`move.next_pending`** |
 | `v` | Flagged | Visualize | `dive_visualize` | `<space>v` |
 | `v` | Post review | cycle the verdict | literal `app.rs:1649` | none |
-| `t` | Flagged | Behavior (run old and new) | `dive_behavior` | `<space>r` |
-| `x` | Flagged | Disagreement | `dive_disagree` | section in the unit view |
 | `c` | Flagged | Tests (teer's search) | `dive_tests` | `<space>t` |
 | `c` | AllDone | commit | `commit` | `:w` |
 | `c` | Notes | hand to Claude Code or Codex | literal `app.rs:2088` | `:w` |
@@ -174,20 +172,19 @@ Overlays, text inputs, the setup screen and the PR picker match `KeyCode` litera
 - Removed but still called → ▲.
 - Signature changed with callers, ≥40 changed lines, a whole file too large to describe, or no description for a changed unit → at least ◆.
 - Risk high → ▲; medium → at least ◆.
-- `$` or `⚠` → at least ◆.
+- `$` → at least ◆.
 - `Assessment.reasons` already holds plain-text reasons ("removed, 3 still call it") but is not saved.
 
 **Marks:**
 - `$`: `checks.cost`, from the agent's `undo` answer through `validate_cost` (`validate.rs:198-218`) plus a migration-folder rule (`attention.rs:62-69`).
-- `⚠`: `SecondOpinion::disagreements` (`model.rs:672-695`): a disputed statement, a missed change of medium or higher, or a risk mismatch.
 - `≠`: `checks.unmentioned` through `validate_unmentioned` (`validate.rs:231-251`), asked only when there are commits or a PR to compare against.
-- All three are drawn by `preview::check_lines` (`preview.rs:243-294`) in the list preview, the swipe card and the Flagged head. **List rows show none of them today**; a row has the level icon and `✎`.
+- Both are drawn by `preview::check_lines` (`preview.rs:243-294`) in the list preview, the swipe card and the Flagged head. **List rows show none of them today**; a row has the level icon and `✎`.
 
 **Order** (`App::rebuild_order` `app.rs:555-617`): the file's box (the highest level among its units, or the unit's own level when listed by unit), then path, then the unit's level, then story rank (`story::place` `story.rs:33-124`: callers just before their callees; `order = "line"` uses the line instead). Swipe uses the list order, sorted again by level. Flagged goes by file, then line. (Since 2026-11-23 the order is the file tree's: by path, directories first, and by line in a file. `story.rs` and `order` are gone.)
 
 ## 6. Agent integration
 
-- **Adapters.** `AgentAdapter` (`agent/mod.rs:54-101`) has `list_sessions`, `ask_structured`, `ask_dive`, `ask_live`, `ask_prepare`, `ask_probe` and `ask_second`. The implementations are Claude (`agent/claude.rs`), Codex (`agent/codex.rs`), the API (`agent/api.rs`) and `MockAdapter` (`agent/mock.rs`). For PRs, everything is wrapped in `UntrustedCode` (`pr.rs:1104-1152`), which adds the untrusted notice and turns web off. **`UntrustedCode` doesn't forward `ask_live`, so asks in PR reviews don't stream today.**
+- **Adapters.** `AgentAdapter` (`agent/mod.rs:54-101`) has `list_sessions`, `ask_structured`, `ask_dive`, `ask_live` and `ask_prepare`. The implementations are Claude (`agent/claude.rs`), Codex (`agent/codex.rs`), the API (`agent/api.rs`) and `MockAdapter` (`agent/mock.rs`). For PRs, everything is wrapped in `UntrustedCode` (`pr.rs:1104-1152`), which adds the untrusted notice and turns web off. **`UntrustedCode` doesn't forward `ask_live`, so asks in PR reviews don't stream today.**
 - **Hand-off.** Notes `c` → `notes_to_agent` (`app.rs:2116-2143`). It is refused for PRs and for the API provider. The prompt is `notes::agent_prompt`. Claude Code gets `--resume <id> --fork-session` when a session is set; Codex starts fresh. `open_agent` (`tui/mod.rs:659-684`) runs the CLI on the terminal (`with_terminal_released` `:584`) and waits for it to exit. Afterwards the status line says "Back from … r re-runs the review". **There is no automatic re-run.**
 - **Sessions.** `agent/sessions.rs::list_sessions` (`:190`) reads `~/.claude/projects/<cwd>/<id>.jsonl`, only the first 512 KB of each (`HEAD_BYTES` `:25`), and marks sessions open by recency (10 min) and by `ps`. `discover_agent` (`cli.rs:144`, `:181-183`) stores the list in `App.sessions`, **which nothing reads**. Without `--session`, teer uses a fresh session (`tui/mod.rs:93-104`). A set session is forked (`--resume <id> --fork-session --no-session-persistence`) for Flagged questions, Ask, probes and the commit draft, never for prepare or check.
 - **Re-run.** `r` → `Effect::Rerun` → `build_review` on the same base (`tui/mod.rs:298-312`; for a PR, the same checkout with no fetch) → `AppEvent::Rerun` (`app.rs:3140-3168`) → `merge_previous` → prepares only units whose `prep` is `NotRequested` or `Pending`.
@@ -244,7 +241,6 @@ Overlays, text inputs, the setup screen and the PR picker match `KeyCode` litera
 | `gt` `gT` `tab` `⇧tab` `→` `←` | `v1.next_tile` `v1.prev_tile` | `→` `←` `tab` |
 | `zz` | `v1.zoom` | `z` |
 | `<space>w` | `v1.recommend` | `n` |
-| `<space>m` | `v1.disagree` | `x` |
 | `<space>a` | `v1.interpret_tests` | `a` (Tests tile) |
 | `o` `x` | `v1.resolve_ok` `v1.resolve_fix` | `o` `f` |
 | `r` | `v1.dive_rerun` | `r` (Flagged) |
@@ -261,10 +257,8 @@ Also added: `zf` (`toggle.by_file`: the queue by level or by file, see Q3; remov
   - The session filter needs the transcript's edit tool calls, but only the first 512 KB is read today. See Q9.
 
 **Phase 3, prepare output.**
-- Touches: `attention.rs` (reasons), `model.rs` (`Unit.reasons`, `accepted_by`), `validate.rs` (cost and unmentioned become reason text), `preview.rs::check_lines`, `slim.rs` (muted box, row `⚠`), `app.rs` (`rebuild_order`, counts, `all_reviewed`), `story.rs`, `config.rs` (`auto_accept`), `cli.rs` (`--json`).
+- Touches: `attention.rs` (reasons), `model.rs` (`Unit.reasons`, `accepted_by`), `validate.rs` (cost and unmentioned become reason text), `preview.rs::check_lines`, `slim.rs` (muted box), `app.rs` (`rebuild_order`, counts, `all_reviewed`), `story.rs`, `config.rs` (`auto_accept`), `cli.rs` (`--json`).
 - Risks:
-  - "Disputed ○" can't happen today; see Q2.
-  - Today a dispute raises a unit to ◆, not ●.
   - The plan's sort order differs from today's file boxes; see Q3.
   - `--json` is the serde of `Review`, so the new fields get there for free, but the level and reasons must be stored to appear.
 
@@ -276,7 +270,7 @@ Also added: `zf` (`toggle.by_file`: the queue by level or by file, see Q3; remov
   - The bottom bar replaces today's footer buttons (`buttons_for`), which are mouse targets too.
 
 **Phase 5, the unit view.**
-- Touches: new `src/tui/unit.rs` replacing `flagged.rs` (1,134 lines), `review/dive.rs` (Recommend, Disagree), `tui/ask.rs` (merging the Ask overlay and the Chat tile into one `K` panel), `diff.rs` (hunk jumps), `graph/mod.rs` (`gd`/`gr`), `visual.rs` (`gx`), prefetch in `app.rs`, `pr.rs::UntrustedCode` (forward `ask_live` so PR asks stream).
+- Touches: new `src/tui/unit.rs` replacing `flagged.rs` (1,134 lines), `review/dive.rs` (Recommend), `tui/ask.rs` (merging the Ask overlay and the Chat tile into one `K` panel), `diff.rs` (hunk jumps), `graph/mod.rs` (`gd`/`gr`), `visual.rs` (`gx`), prefetch in `app.rs`, `pr.rs::UntrustedCode` (forward `ask_live` so PR asks stream).
 - Risks:
   - Recommend runs on the deep model (the CLI's default, Opus), so prefetching 3 units per review start costs real money.
   - The plan has no key for the agent's test interpretation (Q6), for "more light" (Q7) or for an in-review settings screen (Q8).
@@ -307,7 +301,7 @@ Also added: `zf` (`toggle.by_file`: the queue by level or by file, see Q3; remov
 
 ## 10. Open questions
 
-**Answers (2026-11-02):** Q1 (a). Q2 (a): every ○ unit is accepted for you, no model check. Q3: the plan's layout (each unit under its own level, then file) is the default, and a switch to the file boxes stays, on `zf` (`toggle.by_file`, next to `za`). (Superseded 2026-11-23: no level boxes and no `zf`; the queue is a tree of the changed files with the level's icon in front of each file, and the file's changes beside it.) Q10 (a): done, exit. Q11 (a): copy, then watch the tree. Q13 (a): keep the interactive hand-off. Q4–Q9, Q12, Q14–Q19: the defaults below. Commit each phase on its own branch, stacked; don't push. Run the phases through without the review stops.
+**Answers (2026-11-02):** Q1 (a). Every ○ unit is accepted for you, no model check. Q3: the plan's layout (each unit under its own level, then file) is the default, and a switch to the file boxes stays, on `zf` (`toggle.by_file`, next to `za`). (Superseded 2026-11-23: no level boxes and no `zf`; the queue is a tree of the changed files with the level's icon in front of each file, and the file's changes beside it.) Q10 (a): done, exit. Q11 (a): copy, then watch the tree. Q13 (a): keep the interactive hand-off. Q4–Q9, Q12, Q14–Q19: the defaults below. Commit each phase on its own branch, stacked; don't push. Run the phases through without the review stops.
 
 The plan says to stop and ask when it conflicts with the code. Each question has two options; **bold** is what I'd do.
 
@@ -316,9 +310,6 @@ The plan says to stop and ask when it conflicts with the code. Each question has
 - **Q1. When v2 keys land.** The rules test in Phase 1 can't pass with v1 keys (13 collisions), but v2 keys on the v1 screens change what `l`, `h`, `i`, `f`, `n`, `a` do before the queue exists.
   - **(a) Phase 1 ships v2 defaults. The old screens' extra actions (tiles, zoom, resolution, swipe) sit on temporary leader keys until Phase 8.**
   - (b) Phase 1 ships the layer with a v1 profile, and v2 defaults switch on in Phase 4, with the rules test enforced from then.
-- **Q2. Disputed ○.** No model ever sees a ○ unit (`prep = Skipped`), so "the second model did not dispute it" is always true. Also, a dispute raises a unit to ◆ today, not ●.
-  - **(a) Auto-accept every ○ with no model check, as today (they're already left out of the counts).**
-  - (b) Send ○ units to the second model in batches and auto-accept only the confirmed ones. That adds calls and time before the queue settles.
 - **Q3. Queue grouping.** The plan says "grouped by level, then file" and "sort by level, then callers before callees, then path", so one file can appear under ▲ and again under ●. That's today's "by unit" mode; the default is "by file" (each file in the box of its most critical unit). `f` was the switch.
   - **(a) Level, then file, with the unit's own level, as the plan says. Drop the switch.**
   - (b) Keep the file boxes as the only layout, with no switch.
@@ -387,16 +378,14 @@ Added at your request: once Phase 8 is done, every requirement below gets an int
 | S9 | The session that touched the changed files in the last 24 h is used for `K`; `--session` overrides | `v2_start::session_discovery_and_override` |
 | S10 | Help shows `--base`, `--no-agent`, `--json`; `--swipe` still works, hidden | `v2_start::visible_and_hidden_flags` |
 | P1 | Three levels shown; ○ auto-accepted (`by: auto`) and hidden | `v2_prepare::no_behavior_change_is_accepted_for_you` |
-| P2 | Auto-accept rule for disputed ○ (per Q2) | `v2_prepare::disputed_no_change_is_not_auto_accepted` |
 | P3 | `auto_accept = "none"` turns it off | `v2_prepare::auto_accept_none_keeps_units_pending` |
 | P4 | Auto-accepted units count for finishing; `u` makes one pending | `v2_prepare::auto_accepted_count_and_undo` |
-| P5 | `$` `⚠` `≠` become sentences under "Why this level" | `v2_prepare::marks_become_reasons` |
-| P6 | Queue rows show `⚠` only | `v2_prepare::queue_rows_show_only_dispute_glyph` |
+| P5 | `$` `≠` become sentences under "Why this level" | `v2_prepare::marks_become_reasons` |
 | P7 | Order: level, callers before callees, path; the first unit shown is the first pending ▲ | `v2_prepare::queue_order_and_first_unit` |
 | P8 | `--json` has `reasons` and `accepted_by` and keeps the old fields | `v2_prepare::json_has_reasons_and_old_fields` |
 | Q1 | The queue is the default screen; old screens only through `--swipe` | `v2_queue::queue_is_the_default_screen` |
 | Q2 | The header says what is reviewed plus one summary line | `v2_queue::header_says_what_is_reviewed` |
-| Q3 | Rows: glyph, path, name, state, the first 40 characters of the note, `⚠` | `v2_queue::row_contents` |
+| Q3 | Rows: glyph, path, name, state, the first 40 characters of the note | `v2_queue::row_contents` |
 | Q4 | "N units accepted for you, za shows them"; `za` toggles | `v2_queue::za_shows_auto_accepted` |
 | Q5 | The preview sits right or below by width, with today's content | `v2_queue::preview_side_or_below` |
 | Q6 | The bottom bar shows the counts and the pending prefix or mode | `v2_queue::bottom_bar_counts_and_mode` |
@@ -408,7 +397,7 @@ Added at your request: once Phase 8 is done, every requirement below gets an int
 | Q12 | `3a` accepts this unit and the next two pending | `v2_queue::count_accepts_pending_units` |
 | Q13 | Click selects, drag copies | `v2_queue::mouse_select_and_copy` |
 | Q14 | Decisions, notes, undo and the cursor are saved on every change; `q` and a crash resume | `v2_queue::resume_after_quit_and_crash` |
-| U1 | `l`/`enter` open any unit with title, why, what changed, what to do, second model; `]c` `[c` jump hunks | `v2_unit::sections_and_hunk_jumps` |
+| U1 | `l`/`enter` open any unit with title, why, what changed, what to do; `]c` `[c` jump hunks | `v2_unit::sections_and_hunk_jumps` |
 | U2 | The advice runs only on `<space>a` (or `enter` on its tile), never on open; cached per unit and hash | `v2_unit::advice_on_demand_and_cache` |
 | U3 | `--no-agent` hides sections 4 and 5 and leaves no empty section | `v2_unit::no_agent_hides_agent_sections` |
 | U4 | `K` panel: focused input, streaming, steps, links (`tab`, `enter`), follow-ups, closes on `h`/`esc`, kept per unit | `v2_unit::ask_panel_lifecycle` |

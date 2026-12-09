@@ -6,23 +6,17 @@
 pub mod answers;
 pub mod app;
 pub mod ask;
-pub mod commits;
 pub mod diff;
 pub mod finish;
-pub mod flagged_list;
-pub mod improve;
-pub mod mode;
 pub mod notes;
-pub mod pr_pick;
 pub mod preview;
 pub mod queue;
-pub mod select;
 pub mod send;
 pub mod setup;
 pub mod slim;
 pub mod theme;
+pub mod tile;
 pub mod ui;
-pub mod unit;
 
 use std::io::stdout;
 use std::time::Duration;
@@ -38,7 +32,6 @@ use crossterm::terminal::{
 };
 use futures::StreamExt;
 
-use crate::review::model::Review;
 use crate::review::store;
 use crate::session::runtime::agent_program;
 use crate::session::{Effect, Runtime};
@@ -65,14 +58,12 @@ pub async fn run(l: crate::start::Launch) -> Result<()> {
         runtime: mut rt,
         events: mut rx,
         initial,
-        lock,
-    } = crate::start::begin(l, "teer in a terminal")?;
+    } = crate::start::begin(l, crate::session::link::endpoint())?;
     let mut app = App::wrap(core);
 
     let mut terminal = ratatui::init();
     ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
     execute!(stdout(), EnableMouseCapture, EnableBracketedPaste)?;
-    let mut open_app = false;
     let result = async {
         let mut quit = false;
         for e in initial {
@@ -95,7 +86,7 @@ pub async fn run(l: crate::start::Launch) -> Result<()> {
                     app.tick = app.tick.wrapping_add(1);
                     // A key prefix waiting past `timeoutlen` is dropped.
                     app.keys.tick(std::time::Instant::now());
-                    // Waiting for copied notes' changes: look at the tree.
+                    // Waiting for sent notes' changes: look at the tree.
                     rt.watch(&mut app, std::time::Instant::now());
                     Vec::new()
                 }
@@ -155,10 +146,6 @@ pub async fn run(l: crate::start::Launch) -> Result<()> {
                         quit |= rt.exec(&mut app, follow);
                     }
                     events = EventStream::new();
-                } else if let Effect::OpenApp = e {
-                    // The app opens it once this terminal has let go of it.
-                    open_app = true;
-                    quit = true;
                 } else if let Effect::Settings = e {
                     // The setup screen draws on this terminal and reads its own keys.
                     drop(events);
@@ -173,38 +160,16 @@ pub async fn run(l: crate::start::Launch) -> Result<()> {
     }
     .await;
     restore_terminal();
-    let _ = store::save(&app.review);
-    drop(lock);
-    if open_app {
-        let (repo, pr) = app_target(&app.review);
-        let url = crate::app_link::url(&repo, pr.as_deref(), None);
-        match crate::app_link::open(&url) {
-            Ok(()) => println!("teer: the review is open in Teer.app"),
-            Err(e) => eprintln!("teer: couldn't open Teer.app: {e}"),
-        }
+    let _ = crate::session::save(&app);
+    // What the server was still to be told goes out before teer ends.
+    if let Some(link) = app.link.take() {
+        link.close().await;
     }
     // What `:w` did (a commit, a post), once the terminal is the shell's again.
     if let Some(line) = &app.finish.exit_line {
         println!("{line}");
     }
     result
-}
-
-/// What Teer.app is asked to open for `review`: the repository it was
-/// started in, and the pull request it is of.
-fn app_target(review: &Review) -> (std::path::PathBuf, Option<String>) {
-    match &review.pr {
-        Some(pr) => (
-            pr.repo_dir
-                .clone()
-                .unwrap_or_else(|| review.repo_root.clone()),
-            Some(format!(
-                "https://{}/{}/{}/pull/{}",
-                pr.host, pr.owner, pr.repo, pr.number
-            )),
-        ),
-        None => (review.repo_root.clone(), None),
-    }
 }
 
 /// Run the commit with the terminal handed to git. When it fails, wait for

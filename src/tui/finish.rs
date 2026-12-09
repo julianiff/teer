@@ -13,12 +13,12 @@ use super::app::App;
 use super::ui::{self, fixed};
 use crate::approve;
 use crate::commit::{self, Branch};
-use crate::config::Provider;
 use crate::keymap::Action;
 use crate::review::model::{Decision, Side, Unit};
 use crate::session::app::{DraftState, Overlay};
-use crate::session::finish::Step;
+use crate::session::finish::{Step, proposal_line};
 use crate::util::{sanitize, truncate, wrap};
+use unicode_width::UnicodeWidthStr;
 
 /// Most file rows listed for a commit before "and N more".
 const FILES_SHOWN: usize = 8;
@@ -44,8 +44,8 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
 }
 
 /// The sheet over the screen: what is left and the steps on top, the
-/// selected step's details and the notes below them (scrolling), the keys
-/// or the pending question at the bottom.
+/// selected step's details and the units with a note below them
+/// (scrolling), the keys or the pending question at the bottom.
 pub fn draw(f: &mut Frame, app: &App) {
     let Overlay::Finish { sel } = app.overlay else {
         return;
@@ -84,6 +84,9 @@ pub fn draw(f: &mut Frame, app: &App) {
         Line::styled(format!("All {} accepted.", units(accepted)), t.ok())
     };
     head.push(what);
+    if let Some(hint) = app.finish_hint() {
+        head.push(Line::styled(truncate(&hint, w), t.accent()));
+    }
     // Never claim more than was seen: the files teer couldn't show.
     let name = |f: &crate::git::SkippedFile| {
         f.path
@@ -111,10 +114,12 @@ pub fn draw(f: &mut Frame, app: &App) {
 
     let mut body: Vec<Line> = vec![Line::default()];
     body.extend(details(app, step, w));
-    body.push(Line::default());
-    body.extend(notes(app, w));
+    let notes = notes(app, w);
+    if !notes.is_empty() {
+        body.push(Line::default());
+        body.extend(notes);
+    }
 
-    let api = app.cfg.provider() == Provider::Api;
     let (foot, plain) = if let Some(asked) = app.finish.confirm {
         let label = capitalized(&app.step_label(asked));
         let anyway = if label.ends_with("anyway") {
@@ -146,7 +151,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         let k = |a: Action| app.keys.label(a);
         let mut keys = Vec::new();
         if let Some(s) = step {
-            keys.push(ui::hint(fixed::ENTER, s.verb(api)));
+            keys.push(ui::hint(fixed::ENTER, s.verb()));
         }
         if steps.len() > 1 {
             keys.push(ui::hint(
@@ -161,12 +166,6 @@ pub fn draw(f: &mut Frame, app: &App) {
             }
             _ => {}
         }
-        let copy = if app.waits_for_fixes() {
-            "copy notes, wait"
-        } else {
-            "copy notes"
-        };
-        keys.push(ui::hint(k(Action::FinishYank), copy));
         if pending > 0 {
             keys.push(ui::hint(k(Action::MoveNextPending), "first pending"));
         }
@@ -216,7 +215,6 @@ pub fn draw(f: &mut Frame, app: &App) {
     y += rows as u16;
     let foot_area = Rect::new(inner.x, y, inner.width, foot_h.min(inner.height));
     f.render_widget(Paragraph::new(foot).wrap(Wrap { trim: true }), foot_area);
-    ui::text_area(app, inner, 0);
     ui::click_hints(f, app, foot_area, &plain);
 }
 
@@ -455,19 +453,19 @@ fn posted(app: &App, text: &str, w: usize, first: &str, indent: &str) -> Vec<Lin
         .collect()
 }
 
-/// The notes overview: every flagged or noted unit, or one with a proposed
-/// change not put in yet, its level and place, and its note.
+/// The notes overview: every unit with a note, its level and place, and
+/// the note. Nothing when no unit has one: the flagged units without a
+/// note are counted in the sheet's first line only.
 fn notes(app: &App, w: usize) -> Vec<Line<'static>> {
-    let t = &app.theme;
-    let listed = crate::notes::listed(&app.review);
-    if listed.is_empty() {
-        return vec![Line::styled("No notes.", t.muted())];
+    let noted = crate::notes::noted(&app.review);
+    if noted.is_empty() {
+        return Vec::new();
     }
     let mut out = vec![Line::styled(
-        format!("Notes · {}", crate::notes::count(&listed)),
-        t.accent(),
+        format!("Notes · {}", noted.len()),
+        app.theme.accent(),
     )];
-    for u in listed {
+    for u in noted {
         out.extend(note_lines(app, u, w));
     }
     out
@@ -489,23 +487,18 @@ fn note_lines(app: &App, u: &Unit, w: usize) -> Vec<Line<'static>> {
     let name_w = w.saturating_sub(4 + place.chars().count().min(w / 2) + state.len() + 4);
     let mut out = vec![Line::from(vec![
         Span::styled(
-            format!("{} ", level.icon()),
+            format!("{} ", level.bar()),
             super::slim::level_style(app, level),
         ),
         Span::styled(truncate(&sanitize(&u.symbol), name_w), t.bold()),
         Span::styled(format!("  {}", truncate(&place, w / 2)), t.muted()),
         Span::styled(format!(" · {state}"), t.muted()),
     ])];
-    let note = u.dive.note.trim();
-    if note.is_empty() {
-        out.push(Line::styled("    no note", t.muted()));
-    } else {
-        for l in wrap(&sanitize(note), w.saturating_sub(4)) {
-            out.push(Line::from(vec![
-                Span::raw("    "),
-                Span::styled(l, t.text()),
-            ]));
-        }
+    for l in wrap(&sanitize(u.dive.note.trim()), w.saturating_sub(4)) {
+        out.push(Line::from(vec![
+            Span::raw("    "),
+            Span::styled(l, t.text()),
+        ]));
     }
     if u.note_is_stale() {
         out.push(Line::styled(
@@ -513,18 +506,27 @@ fn note_lines(app: &App, u: &Unit, w: usize) -> Vec<Line<'static>> {
             t.muted(),
         ));
     }
-    // What goes with the notes about its security, and its proposed change.
-    if u.decision == Decision::Investigate
-        && let Some(mut line) = super::flagged_list::security(app, u, w.saturating_sub(3))
-    {
-        line.spans.insert(0, Span::raw("   "));
-        out.push(line);
-    }
-    if let Some(mut line) = super::flagged_list::proposed(app, u, w.saturating_sub(3)) {
+    // What goes with the notes about its proposed change.
+    if let Some(mut line) = proposed(app, u, w.saturating_sub(3)) {
         line.spans.insert(0, Span::raw("   "));
         out.push(line);
     }
     out
+}
+
+/// What `u`'s proposed change says on one line of `w` cells (see
+/// [`crate::session::finish::proposal_line`]): `▎ change proposed:
+/// 2 hunks`. `None` when it has no hunk left to put in.
+fn proposed(app: &App, u: &Unit, w: usize) -> Option<Line<'static>> {
+    let text = proposal_line(u)?;
+    let lead = " ▎ ";
+    Some(Line::from(vec![
+        Span::styled(lead, app.theme.accent()),
+        Span::styled(
+            truncate(&text, w.saturating_sub(lead.width())),
+            app.theme.text(),
+        ),
+    ]))
 }
 
 #[cfg(test)]
@@ -562,6 +564,7 @@ mod tests {
             callees: Vec::new(),
             decision: d,
             summary: None,
+            explain: None,
             nbc_reason: None,
             dive: Default::default(),
             accepted_by: None,
@@ -613,7 +616,8 @@ mod tests {
             history: Default::default(),
             branch: None,
             cursor: None,
-            mode: None,
+            severity: None,
+            flow: Default::default(),
         };
         App::new(review, Config::default(), Keymap::default())
     }
@@ -660,12 +664,12 @@ mod tests {
     fn each_case_has_one_default_and_its_alternatives() {
         use Step::*;
         let cases = [
-            (changes(&[Acc, Flag]), vec![SendNotes, Yank, Commit]),
-            (changes(&[Acc, Acc]), vec![Commit, Yank]),
-            (branch(&[Acc, Flag]), vec![SendNotes, Yank]),
-            (branch(&[Acc, Acc]), vec![Done, Yank]),
-            (pull(&[Acc, Flag]), vec![RequestChanges, CommentOnly, Yank]),
-            (pull(&[Acc, Acc]), vec![Approve, ApproveWithComment, Yank]),
+            (changes(&[Acc, Flag]), vec![SendFlagged, Done, Commit]),
+            (changes(&[Acc, Acc]), vec![Commit]),
+            (branch(&[Acc, Flag]), vec![SendFlagged, Done]),
+            (branch(&[Acc, Acc]), vec![Done]),
+            (pull(&[Acc, Flag]), vec![RequestChanges, CommentOnly]),
+            (pull(&[Acc, Acc]), vec![Approve, ApproveWithComment]),
         ];
         for (mut a, want) in cases {
             assert_eq!(a.finish_steps(), want);
@@ -678,38 +682,97 @@ mod tests {
     }
 
     #[test]
-    fn commit_anyway_and_the_api_say_what_they_do() {
-        let mut a = changes(&[Acc, Flag]);
+    fn commit_anyway_says_what_it_does() {
+        let a = changes(&[Acc, Flag]);
         assert_eq!(a.step_label(Step::Commit), "commit anyway");
-        assert_eq!(
-            a.step_label(Step::SendNotes),
-            "send the notes to Claude Code"
-        );
-        a.cfg.provider = Some(Provider::Api);
-        assert_eq!(
-            a.step_label(Step::SendNotes),
-            "copy the notes for your agent and wait for the changes"
-        );
-        assert_eq!(
-            a.step_label(Step::Yank),
-            "yank the notes and wait for the changes"
-        );
         assert_eq!(changes(&[Acc]).step_label(Step::Commit), "commit");
-        // Nothing flagged: the notes aren't for fixing, nothing waits.
-        assert_eq!(changes(&[Acc]).step_label(Step::Yank), "yank the notes");
+    }
+
+    #[test]
+    fn with_units_flagged_sending_them_is_the_first_step() {
+        let mut a = changes(&[Flag, Acc, Flag]);
+        open(&mut a);
+        assert_eq!(a.finish_step(), Some(Step::SendFlagged));
+        let screen = render(&a, 90, 30);
+        assert!(
+            screen.contains("▌ send 2 flagged units to your agent"),
+            "{screen}"
+        );
+        // The step says it: no line beside it does.
+        assert!(!screen.contains("sends what is flagged"), "{screen}");
+        // ⏎ does what the key does from the queue: the sheet closes, and
+        // what is flagged goes out.
+        let sent = |e: &[Effect]| match e.last() {
+            Some(Effect::ListSessions { text, what }) if what == "what is flagged" => text.clone(),
+            _ => panic!("{e:?}"),
+        };
+        let by_step = sent(&press(&mut a, "<cr>"));
+        assert_eq!(a.overlay, Overlay::None);
+        assert!(by_step.contains("2 findings on"), "{by_step}");
+        let mut b = changes(&[Flag, Acc, Flag]);
+        assert_eq!(sent(&press(&mut b, "<space>M")), by_step);
+        // The key still works from the sheet.
+        open(&mut b);
+        assert_eq!(sent(&press(&mut b, "<space>M")), by_step);
+        assert_eq!(b.overlay, Overlay::None);
+    }
+
+    #[test]
+    fn sending_is_not_offered_where_nothing_would_go_out() {
+        use Step::*;
+        // After the last round the sheet says that instead.
+        let mut a = changes(&[Acc, Flag]);
+        a.review.flow.round = a.cfg.flow.max_rounds;
+        assert_eq!(a.finish_steps(), vec![Done, Commit]);
+        assert_eq!(
+            a.finish_hint().as_deref(),
+            Some("3 fix rounds are done: what is flagged is left to you")
+        );
+        open(&mut a);
+        assert!(render(&a, 90, 30).contains("3 fix rounds are done"));
+        // While the agent has a round.
+        let mut b = changes(&[Acc, Flag]);
+        b.review.flow.fixing = true;
+        assert_eq!(b.finish_steps(), vec![Done, Commit]);
+        assert_eq!(b.finish_hint(), None);
+        // Nothing flagged, or a pull request.
+        assert_eq!(changes(&[Acc, Acc]).finish_steps(), vec![Commit]);
+        assert_eq!(changes(&[Acc, Acc]).finish_hint(), None);
+        assert_eq!(pull(&[Acc, Flag]).finish_hint(), None);
+        let mut c = changes(&[Acc]);
+        open(&mut c);
+        assert!(!render(&c, 90, 30).contains("to your agent"));
+    }
+
+    #[test]
+    fn sending_does_not_ask_first_while_units_are_pending() {
+        let mut a = branch(&[Flag, Pending]);
+        open(&mut a);
+        assert_eq!(a.finish_step(), Some(Step::KeepReviewing));
+        press(&mut a, "j");
+        assert_eq!(a.finish_step(), Some(Step::SendFlagged));
+        let e = press(&mut a, "<cr>");
+        assert_eq!(a.finish.confirm, None);
+        assert_eq!(a.overlay, Overlay::None);
+        assert!(
+            matches!(e.last(), Some(Effect::ListSessions { .. })),
+            "{e:?}"
+        );
     }
 
     #[test]
     fn j_and_k_pick_a_step_and_esc_or_q_close_without_doing_anything() {
         let mut a = changes(&[Acc, Flag]);
         assert!(open(&mut a).is_empty());
-        assert_eq!(a.finish_step(), Some(Step::SendNotes));
+        assert_eq!(a.finish_step(), Some(Step::SendFlagged));
         press(&mut a, "j");
-        assert_eq!(a.finish_step(), Some(Step::Yank));
+        assert_eq!(a.finish_step(), Some(Step::Done));
+        press(&mut a, "j");
+        assert_eq!(a.finish_step(), Some(Step::Commit));
         press(&mut a, "jj");
         assert_eq!(a.finish_step(), Some(Step::Commit));
         press(&mut a, "k");
-        assert_eq!(a.finish_step(), Some(Step::Yank));
+        assert_eq!(a.finish_step(), Some(Step::Done));
         for close in ["<esc>", "q", "h", ":q<cr>"] {
             open(&mut a);
             assert!(press(&mut a, close).is_empty(), "{close}");
@@ -738,18 +801,17 @@ mod tests {
 
     #[test]
     fn other_steps_ask_first_while_units_are_pending() {
-        let mut a = changes(&[Flag, Pending]);
+        let mut a = branch(&[Flag, Pending]);
         a.review.units[0].dive.note = "why?".into();
         open(&mut a);
         press(&mut a, "jj");
-        assert_eq!(a.finish_step(), Some(Step::Yank));
+        assert_eq!(a.finish_step(), Some(Step::Done));
         // No: nothing happens, the sheet stays.
         assert!(press(&mut a, "<cr>").is_empty());
-        assert_eq!(a.finish.confirm, Some(Step::Yank));
+        assert_eq!(a.finish.confirm, Some(Step::Done));
         let screen = render(&a, 90, 30);
         assert!(
-            screen
-                .contains("1 unit still pending. Yank the notes and wait for the changes anyway?"),
+            screen.contains("1 unit still pending. Done anyway?"),
             "{screen}"
         );
         assert!(press(&mut a, "x").is_empty());
@@ -757,61 +819,8 @@ mod tests {
         assert!(matches!(a.overlay, Overlay::Finish { .. }));
         // Yes: it runs.
         press(&mut a, "<cr>");
-        let e = press(&mut a, "y");
-        assert!(matches!(&e[..], [Effect::Copy { .. }]), "{e:?}");
+        assert_eq!(press(&mut a, "y"), vec![Effect::Save, Effect::Quit]);
         assert_eq!(a.overlay, Overlay::None);
-    }
-
-    #[test]
-    fn y_copies_every_note_as_markdown() {
-        let mut a = changes(&[Flag, Acc, Flag]);
-        a.review.units[0].dive.note = "why 2?".into();
-        a.review.units[1].dive.note = "fine, but rename".into();
-        open(&mut a);
-        let e = press(&mut a, "y");
-        let [Effect::Copy { text, what }] = &e[..] else {
-            panic!("{e:?}");
-        };
-        assert_eq!(*text, crate::notes::markdown(&a.review));
-        assert_eq!(what, "2 notes and 1 flagged unit without one as Markdown");
-        // Notes to fix: the sheet closes and teer waits for the changes.
-        assert_eq!(a.overlay, Overlay::None);
-        assert_eq!(a.waiting.as_ref().map(|w| w.notes), Some(3));
-        // Nothing flagged: `y` copies and leaves the sheet open.
-        let mut c = changes(&[Acc]);
-        c.review.units[0].dive.note = "nice".into();
-        open(&mut c);
-        assert!(matches!(&press(&mut c, "y")[..], [Effect::Copy { .. }]));
-        assert!(matches!(c.overlay, Overlay::Finish { .. }));
-        assert!(c.waiting.is_none());
-        // Nothing to copy says so.
-        let mut b = changes(&[Acc]);
-        open(&mut b);
-        assert!(press(&mut b, "y").is_empty());
-        assert_eq!(b.status, "No notes to copy yet.");
-    }
-
-    #[test]
-    fn sending_hands_the_notes_to_the_cli_or_copies_them_for_the_api() {
-        let mut a = changes(&[Flag, Acc]);
-        a.review.units[0].dive.note = "check the bound".into();
-        open(&mut a);
-        let e = press(&mut a, "<cr>");
-        let [Effect::OpenAgent { cli, prompt, .. }] = &e[..] else {
-            panic!("{e:?}");
-        };
-        assert_eq!(*cli, Provider::Claude);
-        assert_eq!(*prompt, crate::notes::agent_prompt(&a.review));
-        assert_eq!(a.overlay, Overlay::None);
-
-        a.cfg.provider = Some(Provider::Api);
-        open(&mut a);
-        let e = press(&mut a, "<cr>");
-        let [Effect::Copy { text, what }] = &e[..] else {
-            panic!("{e:?}");
-        };
-        assert_eq!(*text, crate::notes::agent_prompt(&a.review));
-        assert!(what.contains("can't hand them to the model API"), "{what}");
     }
 
     #[test]
@@ -866,6 +875,7 @@ mod tests {
         // Steps with nothing to write say so.
         let mut b = changes(&[Flag]);
         open(&mut b);
+        assert_eq!(b.finish_step(), Some(Step::SendFlagged));
         assert!(press(&mut b, "i").is_empty());
         assert!(b.status.starts_with("Nothing to write"), "{}", b.status);
     }
@@ -996,7 +1006,7 @@ mod tests {
 
     #[test]
     fn the_sheet_lists_the_notes_and_fits_any_screen() {
-        let mut a = changes(&[Flag, Pending, Acc]);
+        let mut a = changes(&[Flag, Pending, Acc, Flag]);
         a.review.units[0].dive.note = "a long note ".repeat(30);
         a.review.units[2].dive.note = "rename it".into();
         open(&mut a);
@@ -1007,13 +1017,28 @@ mod tests {
         for want in [
             "Finish · your changes",
             "keep reviewing",
-            "send the notes to Claude Code",
+            "send 2 flagged units to your agent",
             "commit anyway",
-            "Notes · 2 notes",
+            "Notes · 2 ",
+            "s0  f0.rs · flagged",
             "s2  f2.rs · accepted",
             "rename it",
         ] {
             assert!(screen.contains(want), "{want}:\n{screen}");
         }
+        // A flagged unit without a note is counted, not listed.
+        assert!(!screen.contains("s3  f3.rs"), "{screen}");
+        assert!(!screen.contains("no note"), "{screen}");
+    }
+
+    #[test]
+    fn with_no_note_the_sheet_lists_none_and_counts_what_is_flagged() {
+        let mut a = changes(&[Flag, Flag, Flag, Flag, Acc]);
+        open(&mut a);
+        let screen = render(&a, 80, 24);
+        assert!(screen.contains("4 flagged · 1 accepted"), "{screen}");
+        assert!(!screen.contains("Notes"), "{screen}");
+        assert!(!screen.contains("no note"), "{screen}");
+        assert!(!screen.contains("· flagged"), "{screen}");
     }
 }

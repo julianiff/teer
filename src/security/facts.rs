@@ -21,7 +21,7 @@ use std::rc::Rc;
 
 use super::catalog::{self, Catalog, SinkKind};
 use super::config::SecurityConfig;
-use super::model::{Class, Fact, Origin, Weight};
+use super::model::{Class, Fact, Weight};
 use crate::graph::SymbolNode;
 use crate::review::model::{Range, Review, Side, Unit, UnitKind, UnitStatus};
 use crate::units::lang::Lang;
@@ -441,7 +441,6 @@ impl<'a> Reach<'a> {
                     side: Side::Old,
                     lines: Some(Range::new(line, line)),
                     subject: name.clone(),
-                    origin: Origin::Teer,
                 });
                 found = true;
             }
@@ -829,7 +828,6 @@ fn fact_at(class: Class, weight: Weight, text: String, line: Option<u32>, subjec
         side: Side::New,
         lines: line.map(|l| Range::new(l, l)),
         subject: subject.to_string(),
-        origin: Origin::Teer,
     }
 }
 

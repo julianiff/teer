@@ -20,12 +20,12 @@ use common::v2::{Driver, review, unit};
 use common::{FixtureRepo, isolate_env};
 use teer::approve::{EditOutcome, Tools, Verdict};
 use teer::commit::{self, Io, Outcome};
-use teer::config::{Config, Provider};
+use teer::config::Config;
 use teer::git::{ChangedFile, FileStatus};
 use teer::review::model::{BranchNames, Decision, PrInfo, Range, Review, Unit};
 use teer::review::{BuildOptions, build_review};
 use teer::session::Runtime;
-use teer::session::app::{AppEvent, Effect, Overlay, Screen};
+use teer::session::app::{AppEvent, Effect, Overlay};
 
 use Decision::{Accepted as A, Investigate as F, Pending as P};
 
@@ -63,22 +63,6 @@ fn post_of(effects: &[Effect]) -> Option<(Verdict, String, usize)> {
             inline,
             ..
         } => Some((*verdict, body.clone(), inline.len())),
-        _ => None,
-    })
-}
-
-/// What `effects` put on the clipboard.
-fn copied(effects: &[Effect]) -> Option<String> {
-    effects.iter().find_map(|e| match e {
-        Effect::Copy { text, .. } => Some(text.clone()),
-        _ => None,
-    })
-}
-
-/// The agent CLI `effects` hand the notes to, and its first message.
-fn handed_over(effects: &[Effect]) -> Option<(Provider, String)> {
-    effects.iter().find_map(|e| match e {
-        Effect::OpenAgent { cli, prompt, .. } => Some((*cli, prompt.clone())),
         _ => None,
     })
 }
@@ -457,7 +441,6 @@ async fn post_through_runtime(d: &mut Driver, fk: &Fakes, effects: Vec<Effect>) 
         build: BuildOptions {
             base: None,
             languages: None,
-            ..Default::default()
         },
         tools: fk.tools.clone(),
     };
@@ -495,7 +478,7 @@ fn enter_runs_the_default_step() {
     // `:w` works from the unit view too.
     let mut d = accepted_work(&repo, false);
     d.keys("l");
-    assert_eq!(d.screen(), Screen::Unit);
+    assert!(d.in_pane());
     d.keys(":w<cr>");
     assert!(sheet_open(&d), "{:?}", d.overlay());
 }
@@ -505,36 +488,24 @@ fn enter_runs_the_default_step() {
 #[test]
 fn default_and_alternatives_your_changes_flagged() {
     let repo = work_repo();
-    // Default: the notes go to your agent (Claude Code here).
+    // Default: what is flagged goes to the agent, as `<space>M` sends it.
     let mut d = flagged_work(&repo);
     let effects = run_step(&mut d, 0);
-    let (cli, prompt) = handed_over(&effects).expect("handed over");
-    assert_eq!(cli, Provider::Claude);
-    assert_eq!(prompt, teer::notes::agent_prompt(&d.app.review));
-    assert!(prompt.contains("charges the fee twice"));
-    // Yank the notes.
+    assert!(!sheet_open(&d));
+    assert!(
+        matches!(effects.last(), Some(Effect::ListSessions { what, .. }) if what == "what is flagged"),
+        "{effects:?}"
+    );
+    // Done, with the review saved and nothing committed.
     let mut d = flagged_work(&repo);
     let effects = run_step(&mut d, 1);
-    assert_eq!(copied(&effects), Some(teer::notes::markdown(&d.app.review)));
+    assert!(effects.contains(&Effect::Quit), "{effects:?}");
+    assert_eq!(commit_of(&effects), None);
     // Commit anyway.
     let mut d = flagged_work(&repo);
     let effects = run_step(&mut d, 2);
     let (paths, _) = commit_of(&effects).expect("commits anyway");
     assert_eq!(paths, [PathBuf::from("calc.py")]);
-}
-
-#[test]
-fn with_the_model_api_the_notes_are_copied() {
-    // Q11: no agent CLI to send them to.
-    let repo = work_repo();
-    let mut d = flagged_work(&repo);
-    d.app.cfg.provider = Some(Provider::Api);
-    let effects = run_step(&mut d, 0);
-    assert_eq!(handed_over(&effects), None);
-    // What the agent would have been sent: its instructions, then the notes.
-    let copied = copied(&effects).expect("the notes are copied");
-    assert_eq!(copied, teer::notes::agent_prompt(&d.app.review));
-    assert!(copied.ends_with(&teer::notes::markdown(&d.app.review)));
 }
 
 #[test]
@@ -545,10 +516,6 @@ fn default_and_alternatives_your_changes_all_accepted() {
     let (paths, message) = commit_of(&effects).expect("commits");
     assert_eq!(paths, [PathBuf::from("calc.py")]);
     assert!(!message.trim().is_empty());
-    let mut d = accepted_work(&repo, false);
-    let effects = run_step(&mut d, 1);
-    assert_eq!(copied(&effects), Some(teer::notes::markdown(&d.app.review)));
-    assert_eq!(commit_of(&effects), None);
 }
 
 #[test]
@@ -559,10 +526,6 @@ fn default_and_alternatives_branch_all_accepted() {
     assert!(effects.contains(&Effect::Quit), "{effects:?}");
     assert_eq!(commit_of(&effects), None);
     assert_eq!(post_of(&effects), None);
-    let mut d = accepted_branch();
-    let effects = run_step(&mut d, 1);
-    assert_eq!(copied(&effects), Some(teer::notes::markdown(&d.app.review)));
-    assert!(!effects.contains(&Effect::Quit));
 }
 
 #[test]
@@ -578,13 +541,6 @@ fn default_and_alternatives_pr_flagged() {
     let mut d = flagged_pr();
     let effects = run_step(&mut d, 1);
     assert_eq!(post_of(&effects).map(|p| p.0), Some(Verdict::Comment));
-    // Yank the notes.
-    let mut d = flagged_pr();
-    let effects = run_step(&mut d, 2);
-    assert_eq!(copied(&effects), Some(teer::notes::markdown(&d.app.review)));
-    assert_eq!(post_of(&effects), None);
-    // Never handed to an agent: a PR's code is untrusted.
-    assert_eq!(handed_over(&d.effects), None);
 }
 
 #[test]
@@ -602,10 +558,6 @@ fn default_and_alternatives_pr_all_accepted() {
     let (verdict, body, _) = post_of(&effects).expect("approves");
     assert_eq!(verdict, Verdict::Approve);
     assert!(!body.trim().is_empty(), "with a comment");
-    let mut d = accepted_pr();
-    let effects = run_step(&mut d, 2);
-    assert_eq!(copied(&effects), Some(teer::notes::markdown(&d.app.review)));
-    assert_eq!(post_of(&effects), None);
 }
 
 // ---- F3 and the "pending warning" acceptance -----------------------------------
@@ -630,7 +582,7 @@ fn pending_warning() {
     assert!(screen.contains(&units_pending(4)), "{screen}");
     d.keys("n");
     assert!(!sheet_open(&d));
-    assert_eq!(d.screen(), Screen::Queue);
+    assert!(!d.in_pane());
     assert_eq!(d.selected().as_deref(), Some("u2"));
 
     // The default is to keep reviewing: nothing happens.
@@ -640,12 +592,21 @@ fn pending_warning() {
     assert!(!sheet_open(&d));
     assert_eq!(counts(&d), (4, 1, 1));
 
-    // Every other step asks first.
+    // Sending what is flagged ends nothing: it does not ask.
     let mut d = half_done();
     let effects = run_step(&mut d, 1);
+    assert!(!sheet_open(&d));
+    assert!(
+        matches!(effects.last(), Some(Effect::ListSessions { .. })),
+        "{effects:?}"
+    );
+
+    // Every step that ends the review asks first.
+    let mut d = half_done();
+    let effects = run_step(&mut d, 2);
     assert_eq!(outward(&effects), Vec::new(), "asks before it does it");
     let effects = confirm(&mut d);
-    assert!(handed_over(&effects).is_some(), "{effects:?}");
+    assert!(effects.contains(&Effect::Quit), "{effects:?}");
 }
 
 // ---- F4 ---------------------------------------------------------------------------
@@ -672,26 +633,6 @@ fn sheet_lists_notes() {
     ] {
         assert!(screen.contains(text), "{text}:\n{screen}");
     }
-}
-
-// ---- F5 ---------------------------------------------------------------------------
-
-#[test]
-fn yank_format() {
-    let repo = work_repo();
-    let mut d = flagged_work(&repo);
-    finish(&mut d);
-    let effects = d.keys("y");
-    let text = copied(&effects).expect("copied");
-    assert_eq!(text, teer::notes::markdown(&d.app.review));
-    assert!(text.starts_with("# Review notes"), "{text}");
-    assert!(text.contains("## calc.py:"), "{text}");
-    assert!(
-        text.contains("```diff\n"),
-        "each note with its diff: {text}"
-    );
-    assert!(text.contains("+    return a + b + fee(a)"), "{text}");
-    assert!(text.contains("> charges the fee twice"), "{text}");
 }
 
 // ---- F6 ---------------------------------------------------------------------------
@@ -748,7 +689,7 @@ fn close_does_nothing() {
         let effects = d.keys(keys);
         assert_eq!(outward(&effects), Vec::new(), "{keys}");
         assert!(!sheet_open(&d), "{keys}");
-        assert_eq!(d.screen(), Screen::Queue, "{keys}");
+        assert!(!d.in_pane(), "{keys}");
         assert_eq!(counts(&d), (0, 1, 1), "{keys}");
         assert_eq!(teer::notes::markdown(&d.app.review), notes, "{keys}");
     }
@@ -906,7 +847,7 @@ async fn pr_request_changes() {
     d.keys("icheck the limit<cr>");
     d.select_id("a.py::g");
     d.keys("iand this one<cr>");
-    d.keys("f");
+    d.keys("Vf");
     assert_eq!(counts(&d), (0, 2, 0));
     finish(&mut d);
     let effects = d.keys("<cr>");

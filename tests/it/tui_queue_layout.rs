@@ -20,7 +20,7 @@ use teer::config::Config;
 use teer::keymap::{Action, Keymap};
 use teer::review::model::{Decision, Review, SessionRef};
 use teer::review::{BuildOptions, build_review};
-use teer::session::app::{Effect, Overlay, Screen};
+use teer::session::app::{Effect, Overlay};
 use teer::tui::app::{App, Target};
 use teer::tui::preview::Pane;
 use teer::tui::ui;
@@ -76,12 +76,9 @@ async fn app() -> (App, FixtureRepo) {
     review.agent_session = Some(session());
     let mut app = App::new(review, Config::default(), Keymap::default());
     app.start(true, None, Vec::new(), Some(session()));
-    assert_eq!(app.screen, Screen::Queue);
+    assert!(!app.in_pane());
 
     app.rebuild_order();
-    // The queue's geometry alone: the attack-surface card over it is
-    // security_queue.rs's.
-    app.security.enabled = false;
     (app, repo)
 }
 
@@ -109,10 +106,10 @@ fn list_x_w(app: &App) -> (u16, u16) {
     (r.x, r.width)
 }
 
-/// The pane rect the layout gives a `w` x `h` terminal (header and footer
-/// excluded; no banner).
+/// The pane rect the layout gives a `w` x `h` terminal (header, severity
+/// bar and footer excluded; no banner).
 fn pane_rect(app: &App, w: u16, h: u16) -> Option<(Rect, Pane)> {
-    teer::tui::preview::layout_of(app, Rect::new(0, 1, w, h - 2)).1
+    teer::tui::preview::layout_of(app, Rect::new(0, 2, w, h - 3)).1
 }
 
 /// Where the pane is, read from the rendered frame: a rule down the
@@ -121,7 +118,7 @@ fn pane_at(app: &App, g: &[Vec<String>]) -> Option<Pane> {
     let h = g.len();
     let (lx, lw) = list_x_w(app);
     let col = (lx + lw) as usize;
-    if col + 1 < g[0].len() && (1..h - 1).all(|y| g[y][col] == "│") {
+    if col + 1 < g[0].len() && (2..h - 1).all(|y| g[y][col] == "│") {
         return Some(Pane::Side);
     }
     if g.iter().any(|r| r.iter().all(|c| c == "─")) {
@@ -204,13 +201,13 @@ async fn the_tree_never_spills_into_the_pane() {
             }
             let g = grid(&app, w, h);
             let (lx, lw) = list_x_w(&app);
-            let row = g[1][lx as usize..(lx + lw) as usize].concat();
+            let row = g[2][lx as usize..(lx + lw) as usize].concat();
             let want = match decision {
-                Decision::Investigate => "▌┃ checkout.py ⚑",
+                Decision::Investigate => "▌┃ checkout.py flagged",
                 _ => "▌┃ checkout.py",
             };
             assert_eq!(row.trim_end(), want, "{w}x{h}\n{}", text(&g));
-            for glyph in ["✓", "+", "~", "−", "│"] {
+            for glyph in ["accepted", "+", "~", "−", "│"] {
                 assert!(!row.contains(glyph), "{w}x{h} {glyph} in {row:?}");
             }
             let footer = g.last().unwrap().concat();
@@ -277,10 +274,10 @@ async fn the_pane_starts_at_the_files_first_unit_or_at_the_unit_a_jump_went_to()
         // Back from the unit view on a unit that isn't the first: at it.
         jump(&mut app, "old_helper");
         key(&mut app, 'l');
-        assert_eq!(app.screen, Screen::Unit);
+        assert!(app.in_pane());
         grid(&app, w, h);
         key(&mut app, 'h');
-        assert_eq!(app.screen, Screen::Queue);
+        assert!(!app.in_pane());
         let pane = pane_text(&app, &grid(&app, w, h), w, h);
         let lines: Vec<&str> = pane.lines().map(str::trim_end).collect();
         assert!(
@@ -300,9 +297,9 @@ async fn help_lists_the_queue_keys_and_the_legend() {
         // Every key from the keymap, with what it does.
         for want in [
             // Cut at 80 columns.
-            "a f  accept / flag the f",
+            "a f  accept / flag the u",
             "n N  next / previous pen",
-            "l/⏎  look closer or open",
+            "l/⏎  into the code, or fold",
         ] {
             assert!(s.contains(want), "{w}x{h} missing {want:?}\n{s}");
         }
@@ -313,24 +310,52 @@ async fn help_lists_the_queue_keys_and_the_legend() {
             "toggle preview",
             "open / close",
             "list by file",
-            // One file and no directory: nothing to fold, no file to go to.
-            "fold",
-            "next / previous file",
         ] {
             assert!(!s.contains(gone), "{w}x{h} still lists {gone:?}\n{s}");
         }
     }
+    // One file and no directory: nothing to fold, no file to go to. The
+    // help hides both at first, and its last line says how many keys.
+    let (mut wide, _r) = app().await;
+    wide.on_action(Action::HelpOpen);
+    let s = text(&grid(&wide, 200, 50));
+    assert!(!s.contains("Not now"), "{s}");
+    assert!(!s.contains("nothing to fold"), "{s}");
+    let hidden = {
+        use teer::session::help::{NOT_NOW, help_groups, screen_actions};
+        let groups = help_groups(&wide, screen_actions(&wide));
+        let (_, rows) = groups.iter().find(|(g, _)| *g == NOT_NOW).unwrap();
+        rows.iter().map(|r| r.each.len()).sum::<usize>()
+    };
+    let more = format!("? again: {hidden} keys that do nothing now");
+    assert!(s.contains(&more), "{more}\n{s}");
+    // `?` again lists them last, each with why, and the line goes.
+    common::v2::press(&mut wide, "?");
+    assert_eq!(wide.overlay, Overlay::Help);
+    let s = text(&grid(&wide, 200, 50));
+    assert!(!s.contains("? again"), "{s}");
+    for want in [
+        "Not now",
+        "fold or go up · nothing to fold",
+        "next / previous file · one file only",
+    ] {
+        assert!(s.contains(want), "200x50 missing {want:?}\n{s}");
+    }
+    // `?` once more closes, as any other key does; the next help hides
+    // them again.
+    common::v2::press(&mut wide, "?");
+    assert_eq!(wide.overlay, Overlay::None);
+    common::v2::press(&mut wide, "?");
+    assert!(!text(&grid(&wide, 200, 50)).contains("Not now"));
+    common::v2::press(&mut wide, "j");
+    assert_eq!(wide.overlay, Overlay::None);
     // The legend goes under the keys when there is room for it: the
-    // levels' icons and what a row can end with.
+    // levels' bars, in words.
     let (mut app, _r) = app().await;
     app.on_action(Action::HelpOpen);
     let s = text(&grid(&app, 120, 40));
-    for want in [
-        "legend  ┃ close look  ┃ worth a look  ┃ routine  ○ accepted for you",
-        "⚑ flagged  ⚠ disputed  ↻ changed  ✓ accepted",
-    ] {
-        assert!(s.contains(want), "120x40 missing {want:?}\n{s}");
-    }
+    let want = "legend  ┃ close look  ┃ worth a look  ┃ routine  │ accepted for you";
+    assert!(s.contains(want), "120x40 missing {want:?}\n{s}");
     for gone in ["needs fix", "has a note", "pending  accepted"] {
         assert!(!s.contains(gone), "120x40: {gone}\n{s}");
     }
@@ -371,9 +396,9 @@ async fn clicking_the_pane_does_nothing() {
         let g = grid(&app, w, h);
         let (lx, lw) = list_x_w(&app);
         let pts: Vec<(u16, u16)> = match pane_at(&app, &g).expect("a pane") {
-            Pane::Side => (1..h - 1)
+            Pane::Side => (2..h - 1)
                 .map(|y| (lx + lw + 2, y))
-                .chain([(w - 1, 2), (lx + lw, 1)])
+                .chain([(w - 1, 2), (lx + lw, 2)])
                 .collect(),
             Pane::Bottom => {
                 let y0 = pane_rect(&app, w, h).unwrap().0.y;

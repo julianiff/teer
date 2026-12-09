@@ -12,10 +12,10 @@ use serde::Deserialize;
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct SecurityConfig {
-    /// The lens on or off: facts, the attack-surface card, the Security tile.
+    /// The facts on or off.
     pub enabled: bool,
-    /// What the agent leaves out by default that it should check too:
-    /// `dos`, `rate_limit`, `resource`, `validation`, `open_redirect`.
+    /// What the facts leave out by default that they should find too:
+    /// `open_redirect`.
     pub include: Vec<String>,
     /// The project's own names, per language (`php`, `typescript`, `go`,
     /// `javascript`, `python`, `rust`): see [`Extra`].

@@ -227,7 +227,7 @@ fn the_sheet_offers_commit_for_a_local_worktree_review() {
     let r = fixture();
     let mut a = done_app(&r);
     open(&mut a);
-    assert_eq!(a.finish_steps(), [Step::Commit, Step::Yank]);
+    assert_eq!(a.finish_steps(), [Step::Commit]);
     let t = draw(&a, 100, 30);
     assert!(t.contains(" units accepted."), "{t}");
     assert!(t.contains("⏎ commit"), "{t}");
@@ -261,7 +261,6 @@ fn the_sheet_does_not_offer_commit_for_prs_or_base_reviews() {
     let opts = BuildOptions {
         base: Some("HEAD~1".into()),
         languages: None,
-        ..Default::default()
     };
     let mut rv = build_review(&r2.path(), &opts).unwrap();
     assert!(!rv.files.is_empty());
@@ -269,7 +268,7 @@ fn the_sheet_does_not_offer_commit_for_prs_or_base_reviews() {
     let mut b = app_of(rv);
     assert!(!b.can_commit());
     common::v2::press(&mut b, ":w<cr>");
-    assert_eq!(b.finish_steps(), [Step::Done, Step::Yank]);
+    assert_eq!(b.finish_steps(), [Step::Done]);
     assert!(!draw(&b, 100, 30).contains("⏎ commit"));
     assert_eq!(enter(&mut b), vec![Effect::Save, Effect::Quit]);
     assert_eq!(head_count(&r2), 2);
@@ -280,11 +279,14 @@ fn with_something_flagged_committing_is_the_alternative_commit_anyway() {
     let r = fixture();
     let mut a = done_app(&r);
     a.review.units[0].decision = Decision::Investigate;
-    // The strict check refuses; the sheet's default sends the notes.
+    // The strict check refuses; the sheet's default sends what is
+    // flagged, and the next step leaves teer.
     assert_eq!(commit::check(&a.review), Err(commit::Refusal::NotReviewed));
     common::v2::press(&mut a, ":w<cr>");
-    assert_eq!(a.finish_step(), Some(Step::SendNotes));
-    common::v2::press(&mut a, "jj");
+    assert_eq!(a.finish_step(), Some(Step::SendFlagged));
+    common::v2::press(&mut a, "j");
+    assert_eq!(a.finish_step(), Some(Step::Done));
+    common::v2::press(&mut a, "j");
     assert_eq!(a.finish_step(), Some(Step::Commit));
     assert!(draw(&a, 100, 40).contains("commit anyway"));
     // Chosen: only the files are checked, and they still hold.
@@ -402,7 +404,7 @@ fn esc_cancels_and_stray_keys_do_nothing() {
     let mut a = done_app(&r);
     open(&mut a);
     let before = a.overlay.clone();
-    // `i` edits the message, `y` copies the notes, `q` closes; these are stray.
+    // `i` edits the message, `q` closes; these are stray.
     for c in ['x', 'n', 'c', 'a', 'f', 'R', 'e', ' '] {
         assert!(key(&mut a, c).is_empty(), "{c}");
         assert_eq!(a.overlay, before, "{c}");
@@ -557,7 +559,6 @@ fn runtime(
             build: BuildOptions {
                 base: None,
                 languages: None,
-                ..Default::default()
             },
             tools: Default::default(),
         },

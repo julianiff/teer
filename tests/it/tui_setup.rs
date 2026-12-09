@@ -1,12 +1,13 @@
-//! The setup screen: picking an agent, its models, the test answer, and
-//! what is drawn on the way.
+//! The setup screen: picking an agent, its models, the test answer, the
+//! agent hooks, and what is drawn on the way.
 
 use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use teer::config::{ApiFormat, Config, Provider};
+use teer::config::{Config, Provider};
+use teer::hooks::{Hook, State};
 use teer::keymap::{Keymap, parse_keys};
 use teer::setup::{Found, PRESETS, Tool};
 use teer::tui::setup::{Effect, Opened, Reply, Setup, Step, draw};
@@ -35,7 +36,12 @@ fn typed(s: &mut Setup, text: &str) {
 }
 
 fn screen(s: &Setup) -> String {
-    let mut t = Terminal::new(TestBackend::new(100, 22)).unwrap();
+    screen_of(s, 22)
+}
+
+/// The screen on a terminal `rows` high.
+fn screen_of(s: &Setup, rows: u16) -> String {
+    let mut t = Terminal::new(TestBackend::new(100, rows)).unwrap();
     t.draw(|f| draw(f, s)).unwrap();
     let buf = t.backend().buffer().clone();
     (0..buf.area.height)
@@ -54,10 +60,8 @@ fn found(s: &mut Setup) {
     let f = PRESETS
         .iter()
         .map(|p| match p.provider {
-            Provider::Claude => Some(true),
-            Provider::Codex => Some(false),
-            Provider::Api if p.key_env.is_empty() => None,
-            Provider::Api => Some(p.key_env == "ANTHROPIC_API_KEY"),
+            Provider::Claude => true,
+            Provider::Codex => false,
         })
         .collect();
     s.apply(Reply::Found(f));
@@ -86,12 +90,6 @@ fn found(s: &mut Setup) {
             Found::Missing("not installed".into()),
             "`gf` opens a unit in it",
         ),
-        tool(
-            "sandbox-exec",
-            false,
-            Found::Ready("found".into()),
-            "Behavior runs code in it",
-        ),
     ]));
 }
 
@@ -104,7 +102,7 @@ fn models(s: &mut Setup, list: &[&str]) {
 }
 
 #[test]
-fn claude_code_with_its_suggested_models() {
+fn claude_code_with_its_suggested_model() {
     let mut s = setup(Config::default(), Opened::First);
     found(&mut s);
     let first = screen(&s);
@@ -112,10 +110,9 @@ fn claude_code_with_its_suggested_models() {
     assert!(first.contains("▌ Claude Code"), "{first}");
     assert!(first.contains("found"), "{first}");
     assert!(first.contains("not installed"), "{first}");
-    assert!(first.contains("ANTHROPIC_API_KEY is set"), "{first}");
     assert!(first.contains("Also used"), "{first}");
     assert!(
-        first.contains("gh              not logged in") && first.contains("run `gh auth login`"),
+        first.contains("gh            not logged in") && first.contains("run `gh auth login`"),
         "{first}"
     );
     assert!(
@@ -139,15 +136,6 @@ fn claude_code_with_its_suggested_models() {
         "{fast}"
     );
 
-    assert_eq!(press(&mut s, KeyCode::Enter), None);
-    assert_eq!(s.step, Step::Second);
-    let second = screen(&s);
-    assert!(second.contains("▌ sonnet"), "{second}");
-    assert!(
-        second.contains("none") && second.contains("no second opinion"),
-        "{second}"
-    );
-
     assert_eq!(press(&mut s, KeyCode::Enter), Some(Effect::Check));
     assert!(screen(&s).contains("asking haiku for a test answer"));
     // Saving waits for the test answer.
@@ -155,58 +143,43 @@ fn claude_code_with_its_suggested_models() {
     let n = s.asked;
     s.apply(Reply::Checked(n, Ok(Duration::from_millis(6200))));
     let ready = screen(&s);
-    assert!(ready.contains("✓ haiku answered in 6.2s"), "{ready}");
+    assert!(ready.contains("ok: haiku answered in 6.2s"), "{ready}");
+    assert!(ready.contains("Next: the agent hooks."), "{ready}");
     assert_eq!(press(&mut s, KeyCode::Enter), Some(Effect::Save));
-    let c = s.choice(s.second_choice());
-    assert_eq!(
-        (c.provider, c.fast.as_str(), c.second.as_deref()),
-        (Provider::Claude, "haiku", Some("sonnet"))
-    );
+    let c = s.choice();
+    assert_eq!((c.provider, c.fast.as_str()), (Provider::Claude, "haiku"));
+    assert_eq!(s.step, Step::Hooks, "saved: on to the hooks");
 }
 
 #[test]
-fn an_api_with_a_typed_model_and_no_second_opinion() {
+fn a_typed_model() {
     let mut s = setup(Config::default(), Opened::Command);
-    let at = PRESETS.iter().position(|p| p.name == "OpenRouter").unwrap();
+    let at = PRESETS.iter().position(|p| p.name == "Codex").unwrap();
     for _ in 0..at {
         press(&mut s, KeyCode::Down);
     }
-    assert_eq!(press(&mut s, KeyCode::Enter), None);
-    assert_eq!(s.step, Step::Api);
-    let api = screen(&s);
-    assert!(api.contains("https://openrouter.ai/api/v1"), "{api}");
-    assert!(api.contains("OPENROUTER_API_KEY"), "{api}");
-    assert!(api.contains("2/5"), "{api}");
     assert_eq!(press(&mut s, KeyCode::Enter), Some(Effect::Models));
+    assert_eq!(s.step, Step::Fast);
+    assert!(screen(&s).contains("2/4"));
     let n = s.asked;
-    s.apply(Reply::Models(
-        n,
-        Err("$OPENROUTER_API_KEY isn't set".into()),
-    ));
+    s.apply(Reply::Models(n, Err("codex isn't on your PATH".into())));
     let failed = screen(&s);
     assert!(
-        failed.contains("couldn't list the models: $OPENROUTER_API_KEY isn't set"),
+        failed.contains("couldn't list the models: codex isn't on your PATH"),
         "{failed}"
     );
     // No list: what is typed is the model.
     typed(&mut s, "vendor/small:free");
     assert!(screen(&s).contains("as typed"));
-    press(&mut s, KeyCode::Enter);
-    assert_eq!(s.step, Step::Second);
-    // `none` ends the list.
-    press(&mut s, KeyCode::Down);
     assert_eq!(press(&mut s, KeyCode::Enter), Some(Effect::Check));
     let n = s.asked;
-    s.apply(Reply::Checked(n, Err("401: invalid key".into())));
+    s.apply(Reply::Checked(n, Err("401: not logged in".into())));
     let check = screen(&s);
-    assert!(check.contains("✗ the test answer failed"), "{check}");
+    assert!(check.contains("the test answer failed"), "{check}");
     assert!(check.contains("save anyway"), "{check}");
-    let c = s.choice(s.second_choice());
-    assert_eq!(c.provider, Provider::Api);
-    assert_eq!(c.api.format, ApiFormat::Openai);
-    assert_eq!(c.api.base_url, "https://openrouter.ai/api/v1");
-    assert_eq!(c.api.key_env, "OPENROUTER_API_KEY");
-    assert_eq!((c.fast.as_str(), c.second), ("vendor/small:free", None));
+    let c = s.choice();
+    assert_eq!(c.provider, Provider::Codex);
+    assert_eq!(c.fast, "vendor/small:free");
 }
 
 #[test]
@@ -237,7 +210,7 @@ fn filtering_back_and_leaving() {
 fn programs_show_while_looking() {
     let s = setup(Config::default(), Opened::Command);
     let looking = screen(&s);
-    for name in ["git", "gh", "nvim", "sandbox-exec"] {
+    for name in ["git", "gh", "nvim"] {
         assert!(looking.contains(&format!("    {name}")), "{looking}");
     }
     // The editor is the one the config names.
@@ -262,16 +235,13 @@ fn an_answer_to_an_older_request_is_dropped() {
 
 #[test]
 fn it_starts_on_what_the_config_has() {
-    let cfg: Config = toml::from_str(
-        "provider = \"api\"\nprepare_model = \"qwen3:8b\"\n[api]\nformat = \"openai\"\nbase_url = \"http://localhost:11434/v1\"\nkey_env = \"\"\n",
-    )
-    .unwrap();
+    let cfg: Config =
+        toml::from_str("provider = \"codex\"\nprepare_model = \"small-2\"\n").unwrap();
     let mut s = setup(cfg, Opened::Command);
-    assert_eq!(s.chosen().name, "Ollama");
+    assert_eq!(s.chosen().name, "Codex");
     press(&mut s, KeyCode::Enter);
-    press(&mut s, KeyCode::Enter);
-    models(&mut s, &["llama3", "qwen3:8b"]);
-    assert!(screen(&s).contains("▌ qwen3:8b"), "{}", screen(&s));
+    models(&mut s, &["big-1", "small-2"]);
+    assert!(screen(&s).contains("▌ small-2"), "{}", screen(&s));
 }
 
 #[test]
@@ -286,8 +256,8 @@ fn the_agents_move_with_the_keymap() {
     assert_eq!(s.preset, 0);
     keys(&mut s, "G");
     assert_eq!(s.preset, last);
-    keys(&mut s, "gg2j");
-    assert_eq!(s.preset, 2);
+    keys(&mut s, "gg3j");
+    assert_eq!(s.preset, 1, "a count moves that many rows, around");
     keys(&mut s, "<home><down>");
     assert_eq!(s.preset, 1);
     // `l` picks, as enter does.
@@ -323,7 +293,6 @@ fn h_leaves_the_first_step_and_q_the_last() {
     assert_eq!(keys(&mut s, "q"), Some(Effect::Leave));
     keys(&mut s, "<cr>");
     models(&mut s, &["haiku", "sonnet"]);
-    keys(&mut s, "<cr>");
     assert_eq!(keys(&mut s, "<cr>"), Some(Effect::Check));
     let n = s.asked;
     s.apply(Reply::Checked(n, Ok(Duration::from_millis(900))));
@@ -332,7 +301,7 @@ fn h_leaves_the_first_step_and_q_the_last() {
     assert!(check.contains("l/⏎ saves it to "), "{check}");
     // `h` goes back a step; `q` leaves without saving.
     keys(&mut s, "h");
-    assert_eq!(s.step, Step::Second);
+    assert_eq!(s.step, Step::Fast);
     assert_eq!(keys(&mut s, "<cr>"), Some(Effect::Check));
     assert_eq!(keys(&mut s, "l"), None, "saving waits for the test answer");
     s.apply(Reply::Checked(n, Ok(Duration::from_millis(900))));
@@ -367,4 +336,223 @@ fn rebound_keys_work_and_are_shown() {
     assert_eq!(s.preset, 1);
     assert_eq!(keys(&mut s, "<cr>"), None, "enter no longer picks");
     assert_eq!(keys(&mut s, "o"), Some(Effect::Models));
+}
+
+/// Through the agent, the model and the test answer, to the hooks step.
+fn to_hooks(s: &mut Setup) {
+    assert_eq!(keys(s, "<cr>"), Some(Effect::Models));
+    models(s, &["haiku", "sonnet"]);
+    assert_eq!(keys(s, "<cr>"), Some(Effect::Check));
+    let n = s.asked;
+    s.apply(Reply::Checked(n, Ok(Duration::from_millis(900))));
+    assert_eq!(keys(s, "<cr>"), Some(Effect::Save));
+    assert_eq!(s.step, Step::Hooks);
+}
+
+fn hook(agent: &'static str, file: &str, text: &str, state: State) -> Hook {
+    Hook {
+        agent,
+        file: file.into(),
+        text: text.into(),
+        state,
+    }
+}
+
+/// Claude Code without the hook, a Codex with a notify program of its own,
+/// no pi.
+fn found_hooks(claude: State) -> Vec<Hook> {
+    let entry = "{\n  \"hooks\": {\n    \"Stop\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"teer notify --agent claude --wait 20\",\n            \"timeout\": 30\n          }\n        ]\n      }\n    ]\n  }\n}";
+    vec![
+        hook("claude", "/home/u/.claude/settings.json", entry, claude),
+        hook(
+            "codex",
+            "/home/u/.codex/config.toml",
+            "notify = [\"teer\", \"notify\", \"--agent\", \"codex\"]",
+            State::Conflict(
+                "/home/u/.codex/config.toml has `notify = [\"say\"]`; teer does not change it.\nCodex runs one notify program: call teer from yours."
+                    .into(),
+            ),
+        ),
+        hook(
+            "pi",
+            "/home/u/.pi/agent/extensions/teer-inbox.ts",
+            "teer's pi extension",
+            State::NotFound,
+        ),
+    ]
+}
+
+#[test]
+fn the_hooks_are_shown_before_any_is_written() {
+    let mut s = setup(Config::default(), Opened::Command);
+    to_hooks(&mut s);
+    let looking = screen(&s);
+    assert!(looking.contains("looking for the agents"), "{looking}");
+    assert!(looking.contains("4/4"), "{looking}");
+    assert_eq!(keys(&mut s, "<cr>"), Some(Effect::Done), "none to write");
+
+    s.apply(Reply::Hooks(found_hooks(State::NotInstalled)));
+    let first = screen(&s);
+    assert!(
+        first.contains("▌ Claude Code   not installed   add"),
+        "{first}"
+    );
+    assert!(
+        first.contains("add to /home/u/.claude/settings.json:"),
+        "{first}"
+    );
+    assert!(
+        first.contains("\"command\": \"teer notify --agent claude --wait 20\","),
+        "{first}"
+    );
+    assert!(
+        first.contains("l/⏎ write   a skip   j/k move   h/esc write nothing"),
+        "{first}"
+    );
+    insta::assert_snapshot!("hooks", first);
+    // With the room, the whole entry.
+    insta::assert_snapshot!("hooks_tall", screen_of(&s, 30));
+    assert_eq!(s.planned(), found_hooks(State::NotInstalled)[..1]);
+
+    // Each agent can be skipped; with none left, nothing is written.
+    assert_eq!(keys(&mut s, "a"), None);
+    let skipped = screen(&s);
+    assert!(
+        skipped.contains("▌ Claude Code   not installed   skip"),
+        "{skipped}"
+    );
+    assert!(skipped.contains("l/⏎ done   a add   j/k move"), "{skipped}");
+    assert!(!skipped.contains("write"), "{skipped}");
+    assert!(s.planned().is_empty());
+    assert_eq!(keys(&mut s, "<cr>"), Some(Effect::Done));
+    assert_eq!(keys(&mut s, "a"), None);
+
+    // A conflict and an agent that is not there can't be marked.
+    keys(&mut s, "j");
+    let conflict = screen(&s);
+    assert!(
+        conflict.contains("▌ Codex         conflict        not changed"),
+        "{conflict}"
+    );
+    assert!(
+        conflict.contains("has `notify = [\"say\"]`; teer does not change it."),
+        "{conflict}"
+    );
+    assert!(
+        conflict.contains("to add by hand, in /home/u/.codex/config.toml:"),
+        "{conflict}"
+    );
+    assert!(
+        !conflict.contains(" a skip") && !conflict.contains(" a add"),
+        "{conflict}"
+    );
+    keys(&mut s, "ad");
+    keys(&mut s, "G");
+    assert!(screen(&s).contains("pi is not on this machine"));
+    keys(&mut s, "ad");
+    assert_eq!(s.planned(), found_hooks(State::NotInstalled)[..1]);
+
+    // Only ⏎ writes; every other way out writes nothing.
+    assert_eq!(keys(&mut s, "h"), Some(Effect::Done));
+    assert_eq!(keys(&mut s, "q"), Some(Effect::Done));
+    assert_eq!(keys(&mut s, "l"), Some(Effect::Hooks));
+}
+
+#[test]
+fn setup_again_shows_an_installed_hook_and_offers_to_remove_it() {
+    let mut s = setup(Config::default(), Opened::Command);
+    s.apply(Reply::Hooks(found_hooks(State::Installed)));
+    to_hooks(&mut s);
+    let first = screen(&s);
+    assert!(
+        first.contains("▌ Claude Code   installed       keep"),
+        "{first}"
+    );
+    assert!(
+        first.contains("in /home/u/.claude/settings.json:"),
+        "{first}"
+    );
+    assert!(first.contains("l/⏎ done   d remove   j/k move"), "{first}");
+    assert!(s.planned().is_empty(), "kept unless asked");
+    assert_eq!(keys(&mut s, "a"), None, "`a` adds; it removes nothing");
+    assert!(s.planned().is_empty());
+
+    keys(&mut s, "d");
+    let marked = screen(&s);
+    assert!(
+        marked.contains("▌ Claude Code   installed       remove"),
+        "{marked}"
+    );
+    assert!(
+        marked.contains("l/⏎ write   d keep   j/k move   h/esc write nothing"),
+        "{marked}"
+    );
+    assert_eq!(keys(&mut s, "<cr>"), Some(Effect::Hooks));
+    assert_eq!(s.planned(), found_hooks(State::Installed)[..1]);
+
+    // What the write did, and the hooks as they are now; nothing is marked.
+    s.apply(Reply::Changed(
+        vec![Ok(
+            "Claude Code: removed from /home/u/.claude/settings.json".into(),
+        )],
+        found_hooks(State::NotInstalled),
+    ));
+    let after = screen(&s);
+    insta::assert_snapshot!("hooks_changed", after);
+    assert!(
+        after.contains("▌ Claude Code   not installed   skip"),
+        "{after}"
+    );
+    assert!(s.planned().is_empty());
+    assert_eq!(keys(&mut s, "<cr>"), Some(Effect::Done));
+
+    s.apply(Reply::Changed(
+        vec![Err(
+            "Codex's hook: can't write /home/u/.codex/config.toml".into()
+        )],
+        found_hooks(State::NotInstalled),
+    ));
+    assert!(screen(&s).contains("Codex's hook: can't write /home/u/.codex/config.toml"));
+}
+
+#[test]
+fn nothing_is_written_before_the_hooks_step_says_so() {
+    let w = crate::hooks::world();
+    let settings = "{\n  \"model\": \"opus\"\n}\n";
+    w.put("claude/settings.json", settings);
+    w.put("codex/config.toml", "model = \"o\"\n");
+    let before = w.files();
+    let mut s = setup(Config::default(), Opened::First);
+    s.apply(Reply::Hooks(teer::hooks::hooks_in(&w.places)));
+    to_hooks(&mut s);
+    screen(&s);
+    // Skip Codex; move about; leave: still nothing.
+    keys(&mut s, "jakgg");
+    assert_eq!(keys(&mut s, "<esc>"), Some(Effect::Done));
+    assert_eq!(w.files(), before);
+    assert_eq!(w.read("claude/settings.json"), settings);
+
+    // ⏎: what the screen's loop then does with the marked ones.
+    assert_eq!(keys(&mut s, "<cr>"), Some(Effect::Hooks));
+    let done = teer::setup::change_hooks(&s.planned());
+    let file = w.places.dirs.claude.join("settings.json");
+    assert_eq!(
+        done,
+        [Ok(format!("Claude Code: added to {}", file.display()))]
+    );
+    assert!(
+        w.read("claude/settings.json")
+            .contains("teer notify --agent claude --wait 20")
+    );
+    assert_eq!(w.read("codex/config.toml"), "model = \"o\"\n", "skipped");
+
+    // Removal, the same way, puts the file back.
+    s.apply(Reply::Changed(done, teer::hooks::hooks_in(&w.places)));
+    assert_eq!(keys(&mut s, "d<cr>"), Some(Effect::Hooks));
+    let done = teer::setup::change_hooks(&s.planned());
+    assert_eq!(
+        done,
+        [Ok(format!("Claude Code: removed from {}", file.display()))]
+    );
+    assert_eq!(w.read("claude/settings.json"), settings);
 }

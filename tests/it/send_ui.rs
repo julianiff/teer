@@ -1,7 +1,7 @@
 //! Sending a tile's result to an agent session: send_ui (see FEATURES.md).
 //!
 //! `s` on a tile in the unit view builds a plain-text message from what
-//! the tile says (the advice, the findings that stand, the tests' gaps,
+//! the tile says (the advice, the tests' gaps,
 //! the cases that surprised, the last answer) and asks for the sessions
 //! running in the repository; the picker chooses the session that wrote
 //! the change, else the one chosen last, and sends on `enter`. No real
@@ -14,14 +14,11 @@ use std::path::PathBuf;
 use common::v2::{Driver, review, unit};
 use teer::keymap::Keymap;
 use teer::review::model::{
-    Answer, Cite, Coverage, DiveKind, DiveResult, Gap, PrInfo, Question, Range, Risk, SessionRef,
-    Shown, Side, Unit,
+    Answer, Cite, DiveKind, DiveResult, PrInfo, Question, Range, SessionRef, Shown, Unit,
 };
-use teer::security::{Audit, Class, Fact, Finding, Hop, Origin, Proof, SecondCheck, Weight};
 use teer::send::{Agent, PiState, Target};
 use teer::session::app::{AppEvent, Effect, Overlay};
 use teer::session::send::{CLOSING, MESSAGE_MAX, PI_ROW};
-use teer::session::unit::Panel;
 
 const HEAD: &str = "teer, reviewing your changes: charge (src/pay.rs:10-24)";
 
@@ -144,8 +141,8 @@ fn sent_to(effects: &[Effect]) -> Option<(Target, String)> {
 #[test]
 fn the_advice_goes_with_its_sources_between_the_head_and_what_to_do() {
     let mut d = driver(advised());
-    d.keys("l<tab>");
-    assert_eq!(d.app.unit.panel, Some(Panel::Ask));
+    d.keys("lK<esc>");
+    assert!(d.app.pane.on_ask);
     let effects = d.keys("s");
     let (text, what) = listed(&effects);
     assert_eq!(what, "the advice");
@@ -163,173 +160,6 @@ fn the_advice_goes_with_its_sources_between_the_head_and_what_to_do() {
         &Overlay::None,
         "the picker waits for the sessions"
     );
-}
-
-fn finding(title: &str, severity: Risk) -> Finding {
-    Finding {
-        class: Class::Injection,
-        severity,
-        confidence: Risk::High,
-        title: title.into(),
-        source: cite("src/routes.php", 4, 4),
-        path: vec![Hop {
-            symbol: "AssetRepository::byId".into(),
-            cite: cite("src/repo.php", 3, 6),
-        }],
-        sink: cite("src/repo.php", 4, 4),
-        missing: "the id is never cast to an int".into(),
-        exploit: "GET /assets?id=1 OR 1=1 reads every asset".into(),
-        path_verified: true,
-        second: None,
-        proof: None,
-    }
-}
-
-fn fact(text: &str) -> Fact {
-    Fact {
-        class: Class::EntryPoint,
-        weight: Weight::Look,
-        text: text.into(),
-        side: Side::New,
-        lines: Some(Range::new(12, 12)),
-        subject: "POST /charge".into(),
-        origin: Origin::Teer,
-    }
-}
-
-fn audited(findings: Vec<Finding>, facts: Vec<Fact>) -> Unit {
-    let mut u = charge();
-    u.security = facts;
-    let r = DiveResult {
-        text: "One way in.".into(),
-        audit: Some(Audit {
-            findings,
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    with(u, DiveKind::Security, r)
-}
-
-#[test]
-fn security_sends_only_the_findings_that_stand_with_their_path() {
-    let mut proven = finding("SQL injection through the asset id", Risk::High);
-    proven.proof = Some(Proof::Proven {
-        case: "id = 1 OR 1=1".into(),
-        before: "1 row".into(),
-        after: "12 rows".into(),
-    });
-    let mut unverified = finding("Path traversal in the export", Risk::High);
-    unverified.path_verified = false;
-    let mut disputed = finding("Open redirect after login", Risk::Medium);
-    disputed.second = Some(SecondCheck {
-        agree: false,
-        why: "the target is checked".into(),
-        evidence: None,
-    });
-    let low = finding("Verbose error page", Risk::Low);
-    let u = audited(
-        vec![low, unverified, disputed, proven],
-        vec![fact("a new route")],
-    );
-    let mut d = driver(u);
-    d.keys("l<space>x");
-    assert_eq!(d.app.unit.panel, Some(Panel::Tool(DiveKind::Security)));
-    let (text, what) = listed(&d.keys("s"));
-    assert_eq!(what, "the security findings");
-    assert!(
-        text.starts_with(&format!("{HEAD}\n\nSecurity findings that stand")),
-        "{text}"
-    );
-    assert!(text.ends_with(&format!("\n\n{CLOSING}")), "{text}");
-    let body = "1. SQL injection through the asset id (high severity, injection)\n   \
-                path: src/routes.php:4 → AssetRepository::byId (src/repo.php:3-6) → src/repo.php:4\n   \
-                missing: the id is never cast to an int\n   \
-                exploit: GET /assets?id=1 OR 1=1 reads every asset\n   \
-                proven old against new: id = 1 OR 1=1 (before: 1 row, after: 12 rows)\n\
-                2. Verbose error page (low severity, injection)";
-    assert!(text.contains(body), "{text}");
-    for gone in ["Path traversal", "Open redirect", "a new route"] {
-        assert!(!text.contains(gone), "{gone} doesn't stand:\n{text}");
-    }
-}
-
-#[test]
-fn with_no_finding_standing_teers_facts_go_and_with_neither_nothing() {
-    let mut disputed = finding("Open redirect after login", Risk::Medium);
-    disputed.second = Some(SecondCheck {
-        agree: false,
-        why: "the target is checked".into(),
-        evidence: None,
-    });
-    let mut d = driver(audited(vec![disputed], vec![fact("a new route")]));
-    d.keys("l<space>x");
-    let (text, what) = listed(&d.keys("s"));
-    assert_eq!(what, "the security facts");
-    assert!(
-        text.contains(
-            "Security facts teer found in the change:\n\
-             - a new route (entry points, POST /charge, src/pay.rs:12)\n\n"
-        ),
-        "{text}"
-    );
-
-    let mut d = driver(audited(Vec::new(), Vec::new()));
-    d.keys("l<space>x");
-    let effects = d.keys("s");
-    assert!(!lists(&effects), "{effects:?}");
-    assert_eq!(
-        d.status(),
-        "Security has nothing to send: no finding stands, and teer found nothing."
-    );
-}
-
-#[test]
-fn tests_send_the_dangerous_cases_no_test_covers() {
-    let gap = |case: &str, risk: Risk| Gap {
-        case: case.into(),
-        danger: "the customer is charged twice".into(),
-        risk,
-        evidence: vec![cite("src/pay.rs", 12, 14)],
-    };
-    let r = DiveResult {
-        coverage: Some(Coverage {
-            search: None,
-            judged: true,
-            covered: Vec::new(),
-            gaps: vec![
-                gap("the retry times out", Risk::Medium),
-                gap("the card is declined twice", Risk::High),
-            ],
-        }),
-        ..Default::default()
-    };
-    let mut d = driver(with(charge(), DiveKind::Tests, r));
-    d.keys("l<space>t");
-    assert_eq!(d.app.unit.panel, Some(Panel::Tool(DiveKind::Tests)));
-    let (text, what) = listed(&d.keys("s"));
-    assert_eq!(what, "the missing tests");
-    assert_eq!(
-        text,
-        format!(
-            "{HEAD}\n\nDangerous cases no test covers. Add tests that cover these:\n\
-             - the card is declined twice (high risk): the customer is charged twice (src/pay.rs:12-14)\n\
-             - the retry times out (medium risk): the customer is charged twice (src/pay.rs:12-14)\n\n\
-             {CLOSING}"
-        )
-    );
-}
-
-#[test]
-fn tests_found_but_not_read_by_the_agent_have_nothing_to_send_yet() {
-    let r = DiveResult {
-        coverage: Some(Coverage::found(Default::default())),
-        ..Default::default()
-    };
-    let mut d = driver(with(charge(), DiveKind::Tests, r));
-    d.keys("l<space>t");
-    assert!(!lists(&d.keys("s")));
-    assert_eq!(d.status(), "Tests has nothing to send yet.");
 }
 
 #[test]
@@ -367,8 +197,8 @@ fn ask_sends_the_last_answer_with_its_question() {
         q("Still on its way?", None),
     ];
     d.keys("lK<esc>");
-    assert_eq!(d.app.unit.panel, Some(Panel::Ask));
-    assert!(!d.app.unit.typing);
+    assert!(d.app.pane.on_ask);
+    assert!(!d.app.pane.typing);
     let (text, what) = listed(&d.keys("s"));
     assert_eq!(what, "the answer");
     assert_eq!(
@@ -386,7 +216,7 @@ fn ask_sends_the_last_answer_with_its_question() {
 fn typing_a_question_s_is_a_letter() {
     let mut d = driver(charge());
     d.keys("lK");
-    assert!(d.app.unit.typing);
+    assert!(d.app.pane.typing);
     assert!(!lists(&d.keys("s")));
     assert_eq!(d.app.ask.draft, "s");
 }
@@ -395,7 +225,7 @@ fn typing_a_question_s_is_a_letter() {
 fn a_long_result_is_cut_short_and_still_says_what_to_do() {
     let long = "This is a line of advice that goes on.\n".repeat(400);
     let mut d = driver(with(charge(), DiveKind::Recommend, result(&long)));
-    d.keys("l<tab>");
+    d.keys("lK<esc>");
     let (text, _) = listed(&d.keys("s"));
     assert!(text.chars().count() <= MESSAGE_MAX, "{}", text.len());
     assert!(text.starts_with(HEAD));
@@ -409,8 +239,8 @@ fn a_long_result_is_cut_short_and_still_says_what_to_do() {
 fn a_tile_without_a_result_or_still_waiting_has_nothing_to_send_yet() {
     // The advice, not asked yet.
     let mut d = driver(charge());
-    d.keys("l<tab>");
-    assert_eq!(d.app.unit.panel, Some(Panel::Ask));
+    d.keys("lK<esc>");
+    assert!(d.app.pane.on_ask);
     assert!(!lists(&d.keys("s")));
     assert_eq!(d.status(), "Ask has nothing to send yet.");
 
@@ -418,18 +248,9 @@ fn a_tile_without_a_result_or_still_waiting_has_nothing_to_send_yet() {
     let mut u = advised();
     u.dive_pending.insert(DiveKind::Recommend);
     let mut d = driver(u);
-    d.keys("l<tab>");
+    d.keys("lK<esc>");
     assert!(!lists(&d.keys("s")));
     assert_eq!(d.status(), "Ask has nothing to send yet.");
-
-    // Visualize is a picture.
-    let mut u = charge();
-    u.dive.results.insert(DiveKind::Security, result("a claim"));
-    let mut d = driver(u);
-    d.keys("l<space>x");
-    assert_eq!(d.app.unit.panel, Some(Panel::Tool(DiveKind::Security)));
-    assert!(!lists(&d.keys("s")));
-    assert_eq!(d.status(), "Security has nothing to send yet.");
 
     // Asked nothing yet.
     let mut d = driver(charge());
@@ -439,29 +260,23 @@ fn a_tile_without_a_result_or_still_waiting_has_nothing_to_send_yet() {
 }
 
 #[test]
-fn with_the_text_focused_s_asks_for_a_tile() {
-    let mut d = driver(advised());
-    d.keys("l");
-    assert_eq!(d.app.unit.panel, None);
-    assert!(!lists(&d.keys("s")));
-    assert_eq!(d.status(), "Focus a tile (tab) to send its result.");
-}
-
-#[test]
-fn in_the_queue_s_says_to_open_a_unit() {
-    let mut d = driver(advised());
-    assert!(!lists(&d.keys("s")));
-    assert_eq!(
-        d.status(),
-        "Open a unit and focus a tile to send its result."
-    );
+fn without_the_ask_tile_in_focus_s_says_to_open_it() {
+    for keys in ["", "l", "lK<esc><tab>"] {
+        let mut d = driver(advised());
+        if !keys.is_empty() {
+            d.keys(keys);
+        }
+        assert!(!d.app.pane.on_ask);
+        assert!(!lists(&d.keys("s")), "{keys}");
+        assert_eq!(d.status(), "Open the ask tile (K) to send its result.");
+    }
 }
 
 #[test]
 fn on_a_pull_request_nothing_is_sent() {
     let mut d = driver(advised());
     d.app.review.pr = Some(PrInfo::default());
-    d.keys("l<tab>");
+    d.keys("lK<esc>");
     assert!(!lists(&d.keys("s")));
     assert_eq!(
         d.status(),
@@ -536,14 +351,15 @@ fn j_and_k_move_enter_sends_and_esc_or_h_cancel() {
 }
 
 #[test]
-fn a_click_selects_a_row_and_its_send_button_sends() {
+fn a_click_selects_a_row_and_enter_sends_to_it() {
     let mut d = driver(advised());
     found(&mut d, targets(), PiState::NotFound);
     d.app.pick(0);
     assert_eq!(sel(&d), 0);
     d.app.pick(9);
     assert_eq!(sel(&d), 2, "past the last row, the last");
-    let effects = d.app.send_pick(1);
+    d.app.pick(1);
+    let effects = d.keys("<cr>");
     let (t, _) = sent_to(&effects).expect("sent");
     assert_eq!(t.id, "other");
     assert_eq!(d.overlay(), &Overlay::None);
@@ -728,58 +544,16 @@ fn a_click_on_esc_cancel_closes_the_picker() {
 #[test]
 fn a_focused_tile_with_something_to_send_says_s_send_on_its_edge() {
     let mut d = driver(advised());
-    d.keys("l<tab>");
+    d.keys("lK<esc>");
     let screen = d.render(140, 40);
     assert!(
-        screen.contains(" s send · K type · tab next · h close "),
+        screen.contains(" s send · K type · tab code · h close "),
         "{screen}"
     );
 
     // Nothing to send: no hint.
     let mut d = driver(charge());
-    d.keys("l<tab>");
+    d.keys("lK<esc>");
     let screen = d.render(140, 40);
     assert!(!screen.contains("s send ·"), "{screen}");
-}
-
-// ---- The window's view ----------------------------------------------------------
-
-#[test]
-fn the_window_gets_the_sessions_where_each_runs_and_which_wrote_the_change() {
-    use teer::session::view::{OverlayView, snapshot};
-    let mut d = driver(advised());
-    let mut ts = targets();
-    ts[1].cwd = PathBuf::from("/v2/repo/web");
-    found(&mut d, ts, PiState::NoExtension);
-    let OverlayView::SendTo {
-        what,
-        targets,
-        sel,
-        text,
-        inside,
-        wrote,
-        pi_install,
-        confirm,
-    } = snapshot(&d.app, None).overlay
-    else {
-        panic!("no picker");
-    };
-    assert_eq!(what, "the advice");
-    assert_eq!(targets.len(), 3);
-    assert_eq!((sel, wrote), (2, Some(2)));
-    assert!(text.starts_with(HEAD));
-    assert_eq!(inside, vec!["", "web", ""]);
-    assert!(pi_install);
-    assert_eq!(confirm, None);
-    // The pi row asks first.
-    d.app.send_pick(3);
-    let OverlayView::SendTo { confirm, .. } = snapshot(&d.app, None).overlay else {
-        panic!("no picker");
-    };
-    assert_eq!(confirm.as_deref(), Some(teer::session::send::PI_QUESTION));
-    // Serialized as the window reads it.
-    let json = serde_json::to_value(snapshot(&d.app, None).overlay).unwrap();
-    assert_eq!(json["kind"], "SendTo");
-    assert_eq!(json["targets"][0]["agent"], "Codex");
-    assert_eq!(json["targets"][2]["agent"], "ClaudeCode");
 }

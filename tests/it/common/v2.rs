@@ -11,7 +11,7 @@ use ratatui::backend::TestBackend;
 use teer::config::Config;
 use teer::keymap::{Keymap, parse_keys};
 use teer::review::model::{Decision, Prep, Review, SessionRef, Unit, UnitKind, UnitStatus};
-use teer::session::app::{Effect, Overlay, Screen};
+use teer::session::app::{Effect, Overlay};
 use teer::tui::app::App;
 use teer::tui::ui;
 
@@ -35,6 +35,7 @@ pub fn unit(i: usize, file: &str) -> Unit {
         callees: Vec::new(),
         decision: Decision::Pending,
         summary: None,
+        explain: None,
         nbc_reason: None,
         dive: Default::default(),
         accepted_by: None,
@@ -80,7 +81,8 @@ pub fn review(units: Vec<Unit>) -> Review {
         history: Default::default(),
         branch: None,
         cursor: None,
-        mode: None,
+        severity: None,
+        flow: Default::default(),
     }
 }
 
@@ -93,18 +95,32 @@ pub fn press(app: &mut App, keys: &str) -> Vec<Effect> {
         .collect()
 }
 
-/// Type `keys` on unit `id` alone, in the unit view: the queue's `a` and
-/// `f` decide on a unit's whole file. The cursor goes to the unit, `l`
-/// opens it, `keys` go in, and the view closes again.
+/// Type `keys` on unit `id`, with the focus in the pane: the cursor goes
+/// to the unit, `l` moves the focus into the pane, `keys` go in, and the
+/// focus goes back to the tree.
 pub fn in_unit_view(app: &mut App, id: &str, keys: &str) -> Vec<Effect> {
     let units = &app.review.units;
     let pos = (app.order.iter().position(|&i| units[i].id == id))
         .unwrap_or_else(|| panic!("{id} is listed"));
     app.move_sel(pos);
     let mut effects = press(app, "l");
-    assert_eq!((app.screen, app.unit.id.as_str()), (Screen::Unit, id));
+    assert!(app.in_pane());
+    assert_eq!(app.selected_id().as_deref(), Some(id));
     effects.extend(press(app, keys));
-    app.unit_click_back();
+    app.leave_pane();
+    effects
+}
+
+/// Put the cursor on unit `id` and move the focus into the pane (`l`);
+/// what that asked for.
+pub fn open_unit(app: &mut App, id: &str) -> Vec<Effect> {
+    let units = &app.review.units;
+    let pos = (app.order.iter().position(|&i| units[i].id == id))
+        .unwrap_or_else(|| panic!("{id} is listed"));
+    let mut effects = app.move_sel(pos);
+    effects.extend(press(app, "l"));
+    assert!(app.in_pane());
+    assert_eq!(app.selected_id().as_deref(), Some(id));
     effects
 }
 
@@ -149,14 +165,14 @@ impl Driver {
     pub fn with(review: Review, keys: Keymap) -> Driver {
         super::isolate_env();
         let app = App::new(review, Config::default(), keys);
-        assert_eq!(app.screen, Screen::Queue);
+        assert!(!app.in_pane());
         Driver {
             app,
             effects: Vec::new(),
         }
     }
 
-    /// Type `keys` (Neovim notation: `3a`, `]f`, `<space>n`, `:w<cr>`); the
+    /// Type `keys` (Neovim notation: `3a`, `]f`, `<space>e`, `:w<cr>`); the
     /// effects of these keys (also added to [`Driver::effects`]).
     pub fn keys(&mut self, keys: &str) -> Vec<Effect> {
         let out = press(&mut self.app, keys);
@@ -238,8 +254,9 @@ impl Driver {
         &self.app.overlay
     }
 
-    pub fn screen(&self) -> Screen {
-        self.app.screen
+    /// Is the focus in the code pane (after `l`), not on the tree?
+    pub fn in_pane(&self) -> bool {
+        self.app.in_pane()
     }
 
     pub fn status(&self) -> &str {

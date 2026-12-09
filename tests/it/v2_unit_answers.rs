@@ -19,8 +19,7 @@ use teer::review::model::{
     UnitStatus,
 };
 use teer::review::{BuildOptions, build_review, store};
-use teer::session::app::{AppEvent, Effect, NOTE_MAX, Overlay, Screen};
-use teer::session::unit::Panel;
+use teer::session::app::{AppEvent, Effect, NOTE_MAX, Overlay};
 use teer::tui::app::App;
 
 /// Unit `u{i}`, a described function `func_{i}` in `src/f{i}.rs`, pending.
@@ -42,6 +41,7 @@ fn unit(i: usize) -> Unit {
         callees: Vec::new(),
         decision: Decision::Pending,
         summary: Some("Changes how the thing is computed".into()),
+        explain: None,
         nbc_reason: None,
         dive: Default::default(),
         accepted_by: None,
@@ -75,17 +75,9 @@ fn open(app: &mut App, id: &str) -> Vec<Effect> {
         .position(|&i| app.review.units[i].id == id)
         .unwrap();
     let effects = press(app, "l");
-    assert_eq!(app.screen, Screen::Unit);
-    assert_eq!(app.unit.id, id);
+    assert!(app.in_pane());
+    assert_eq!(app.selected_id().unwrap(), id);
     effects
-}
-
-fn ask(id: &str, kind: DiveKind, web: bool) -> Effect {
-    Effect::Dive {
-        unit_id: id.into(),
-        kind,
-        web,
-    }
 }
 
 /// The questions about units `effects` sends out: (unit, kind, web).
@@ -103,8 +95,6 @@ fn result(text: &str) -> DiveResult {
     DiveResult {
         text: text.into(),
         sources: Vec::new(),
-        coverage: None,
-        audit: None,
         proposal: None,
     }
 }
@@ -139,11 +129,15 @@ fn the_advice_shows_with_its_sources_and_who_wrote_it() {
     // Opening asks nothing.
     let effects = open(&mut a, "u0");
     assert!(asked(&effects).is_empty(), "{effects:?}");
+    // Nor does `K`, which opens the ask tile.
+    assert!(!a.pane.ask);
+    let effects = press(&mut a, "K");
+    assert!(asked(&effects).is_empty(), "{effects:?}");
     let out = screen(&a, 120, 40);
     let at = |s: &str| out.find(s).unwrap_or_else(|| panic!("{s} missing:\n{out}"));
-    // In the ask tile, open from the start, under its heading; questions
-    // about a unit run on Claude Code's own model, which the heading names.
-    assert_eq!(a.unit.tiles, [Panel::Ask]);
+    // In the ask tile, under its heading; questions about a unit run on
+    // Claude Code's own model, which the heading names.
+    assert!(a.pane.ask);
     assert!(at("Advice  agent (Claude Code's default model)") < at("It rounds"));
     assert!(at("It rounds the total before tax.") < at("Sources"));
     assert!(out.contains("example.com/rounding"), "{out}");
@@ -152,7 +146,7 @@ fn the_advice_shows_with_its_sources_and_who_wrote_it() {
 #[test]
 fn what_is_on_its_way_says_so() {
     let mut a = app(2);
-    // Opening asks nothing; `<space>a` does, and its tile waits for it.
+    // Opening asks nothing; `K` and `enter` do, and its tile waits for it.
     let effects = open(&mut a, "u0");
     assert!(asked(&effects).is_empty(), "{effects:?}");
     let effects = press(&mut a, "K<cr>");
@@ -204,8 +198,8 @@ fn tiny_sizes_never_panic() {
         (90, 10),
         (40, 3),
     ];
-    // No tile, the picture's, the ask tile, and three tiles at once.
-    for panel in [None, Some("<space>x"), Some("K"), Some("<space>x<space>tK")] {
+    // No tile, then the ask tile.
+    for panel in [None, Some("K")] {
         if let Some(keys) = panel {
             press(&mut a, keys);
         }
@@ -215,7 +209,6 @@ fn tiny_sizes_never_panic() {
                 Overlay::Note {
                     id: "u0".into(),
                     text: "hello".into(),
-                    back: None,
                 },
                 Overlay::ConfirmWeb,
                 Overlay::Help,
@@ -225,22 +218,23 @@ fn tiny_sizes_never_panic() {
             }
             a.overlay = Overlay::None;
         }
-        // esc stops typing, then closes one tile at a time, down to what
-        // to do about it, open from the start.
-        for _ in 0..4 {
-            if a.unit.tiles == [Panel::Ask] {
+        // esc stops typing, then closes the tile; the focus stays in the
+        // pane.
+        for _ in 0..2 {
+            if !a.pane.ask {
                 break;
             }
             press(&mut a, "<esc>");
         }
-        assert_eq!(a.screen, Screen::Unit);
+        assert!(a.in_pane() && !a.pane.ask);
     }
     // Nothing left to show.
     a.review.units.clear();
+    a.order.clear();
     for (w, h) in [(1, 1), (60, 20)] {
         let out = screen(&a, w, h);
         if w > 1 {
-            assert!(out.contains("Nothing to show."), "{out}");
+            assert!(out.contains("Nothing to review in these changes."), "{out}");
         }
     }
 }
@@ -252,7 +246,6 @@ fn the_note_line_and_the_web_question_draw_in_the_unit_view() {
     a.overlay = Overlay::Note {
         id: "u0".into(),
         text: "remember to check rounding".into(),
-        back: None,
     };
     let out = screen(&a, 80, 24);
     let bar = out.lines().last().unwrap();
@@ -265,7 +258,6 @@ fn the_note_line_and_the_web_question_draw_in_the_unit_view() {
     a.overlay = Overlay::Note {
         id: "u0".into(),
         text: format!("{}end", "x".repeat(300)),
-        back: None,
     };
     let out = screen(&a, 40, 12);
     let bar = out.lines().last().unwrap();
@@ -282,25 +274,16 @@ fn the_note_line_and_the_web_question_draw_in_the_unit_view() {
 fn a_failed_answer_clears_the_spinner_and_can_be_asked_again() {
     let mut a = app(2);
     open(&mut a, "u0");
-    press(&mut a, "K<cr><space>x");
-    for kind in [DiveKind::Security, DiveKind::Recommend] {
-        let fingerprint = a.review.unit("u0").unwrap().fingerprint.clone();
-        let fx = a.on_app_event(AppEvent::Dive(DiveEvent::Failed {
-            id: "u0".into(),
-            fingerprint,
-            kind,
-            error: "boom".into(),
-        }));
-        assert_eq!(fx, vec![Effect::Save]);
-        assert!(a.status.contains("boom"), "{}", a.status);
-    }
-    assert!(
-        !a.review
-            .unit("u0")
-            .unwrap()
-            .dive_pending
-            .contains(&DiveKind::Security)
-    );
+    press(&mut a, "K<cr>");
+    let fingerprint = a.review.unit("u0").unwrap().fingerprint.clone();
+    let fx = a.on_app_event(AppEvent::Dive(DiveEvent::Failed {
+        id: "u0".into(),
+        fingerprint,
+        kind: DiveKind::Recommend,
+        error: "boom".into(),
+    }));
+    assert_eq!(fx, vec![Effect::Save]);
+    assert!(a.status.contains("boom"), "{}", a.status);
     assert!(
         !a.review
             .unit("u0")
@@ -310,20 +293,11 @@ fn a_failed_answer_clears_the_spinner_and_can_be_asked_again() {
     );
     let out = screen(&a, 120, 50);
     assert!(
-        out.contains("␣x asks the agent how this change can be abused."),
-        "{out}"
-    );
-    assert!(
         out.contains("1 What should I do about this change"),
         "{out}"
     );
     assert!(!out.contains("asking the agent"), "{out}");
-    // The tool's key asks again, and so does the advice's.
-    assert_eq!(
-        press(&mut a, "<space>x"),
-        [ask("u0", DiveKind::Security, false)]
-    );
-    press(&mut a, "<esc>h");
+    // The advice's key asks again.
     assert_eq!(
         asked(&press(&mut a, "K<cr>")),
         [("u0".into(), DiveKind::Recommend, false)]
@@ -341,7 +315,7 @@ fn the_web_goes_to_the_advice_once_allowed_and_never_to_the_tools() {
     assert_eq!(a.overlay, Overlay::ConfirmWeb);
     press(&mut a, "y");
     assert!(a.web_allowed());
-    // Then the advice uses it; the picture never does.
+    // Then the advice uses it.
     press(&mut a, "<esc>");
     let effects = press(&mut a, "nK<cr>");
     let recommend: Vec<_> = asked(&effects)
@@ -350,11 +324,6 @@ fn the_web_goes_to_the_advice_once_allowed_and_never_to_the_tools() {
         .collect();
     assert!(!recommend.is_empty(), "{effects:?}");
     assert!(recommend.iter().all(|(_, _, web)| *web), "{effects:?}");
-    let effects = press(&mut a, "<space>x");
-    assert!(
-        asked(&effects).iter().all(|(_, _, web)| !web),
-        "{effects:?}"
-    );
 
     // `dive_web = false`: never asked, never used.
     let cfg = Config {
@@ -413,13 +382,16 @@ fn the_note_line_types_edits_saves_and_cancels() {
     assert_eq!(code(&mut a, KeyCode::Enter), vec![Effect::Save]);
     assert_eq!(a.overlay, Overlay::None);
     assert_eq!(a.review.unit("u0").unwrap().dive.note, "hixq");
-    assert_eq!((a.screen, a.unit.id.as_str()), (Screen::Unit, "u0"));
+    assert_eq!(
+        (a.in_pane(), a.selected_id().as_deref()),
+        (true, Some("u0"))
+    );
     // Esc cancels without changing the note.
     press(&mut a, "iz");
     assert!(code(&mut a, KeyCode::Esc).is_empty());
     assert_eq!(a.overlay, Overlay::None);
     assert_eq!(a.review.unit("u0").unwrap().dive.note, "hixq");
-    assert_eq!(a.screen, Screen::Unit, "esc only closed the note line");
+    assert!(a.in_pane(), "esc only closed the note line");
 }
 
 #[test]
@@ -445,11 +417,11 @@ fn any_key_closes_the_help_and_q_leaves_the_unit_view_then_quits() {
     assert_eq!(a.overlay, Overlay::Help);
     press(&mut a, "a");
     assert_eq!(a.overlay, Overlay::None);
-    assert_eq!(a.screen, Screen::Unit, "the key only closed the help");
+    assert!(a.in_pane(), "the key only closed the help");
     assert_eq!(a.review.unit("u0").unwrap().decision, Decision::Pending);
     // `q` closes the unit view; in the queue it quits.
     assert!(!press(&mut a, "q").contains(&Effect::Quit));
-    assert_eq!(a.screen, Screen::Queue);
+    assert!(!a.in_pane());
     assert_eq!(press(&mut a, "q"), vec![Effect::Save, Effect::Quit]);
 }
 
@@ -488,7 +460,7 @@ fn answered(id: &str, fp: &str) -> Unit {
         },
     );
     u.dive.results.insert(
-        DiveKind::Tests,
+        DiveKind::Fix,
         DiveResult {
             sources: vec!["https://owasp.org".into()],
             ..result("OWASP says so")

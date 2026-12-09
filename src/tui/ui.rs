@@ -2,6 +2,7 @@
 
 use crate::session::names;
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -9,23 +10,20 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
 
 use super::app::{App, Target};
-use super::select;
 use super::slim;
 use crate::keymap::{Action, Trigger};
 use crate::review::attention::Level;
-use crate::session::app::{JumpKind, Overlay, Screen};
-use crate::session::help::{HelpRow, help_groups, help_panel, screen_actions, screen_name};
+use crate::session::app::Overlay;
+use crate::session::fix;
+use crate::session::help::{
+    HelpRow, help_groups, help_panel, help_shown, more_line, screen_actions, screen_name,
+};
 use crate::util::{sanitize, truncate, wrap};
 
 pub fn draw(f: &mut Frame, app: &App) {
     app.targets.borrow_mut().clear();
-    app.text_areas.borrow_mut().clear();
     // Nothing to scroll unless a detail area says so.
     app.detail_max_scroll.set(0);
-    // Back on the queue, its pane shows the selected unit again.
-    if app.screen != Screen::Queue {
-        app.pane_unit.take();
-    }
     let [header, body, footer] = Layout::vertical([
         Constraint::Length(header_rows(app, f.area().width as usize)),
         Constraint::Min(1),
@@ -33,27 +31,14 @@ pub fn draw(f: &mut Frame, app: &App) {
     ])
     .areas(f.area());
     draw_header(f, app, header);
-    text_area(app, header, 0);
-    text_area(app, footer, 0);
-    match app.screen {
-        Screen::Queue => super::queue::draw(f, app, body),
-        Screen::Unit => super::unit::draw(f, app, body),
-        Screen::Flagged => super::flagged_list::draw(f, app, body),
-    }
+    super::queue::draw(f, app, body);
     draw_bar(f, app, footer);
-    // Over an overlay a drag selects only what the overlay says it holds.
-    if app.overlay != Overlay::None {
-        app.text_areas.borrow_mut().clear();
-    }
     match &app.overlay {
         Overlay::ConfirmReset => draw_confirm_reset(f, app),
         Overlay::Help => draw_help(f, app),
-        // A note is typed in the bottom bar, except from the notes view.
-        Overlay::Note { .. } if typed_note(app).is_some() => {}
-        Overlay::Note { id, text, .. } => crate::tui::notes::draw_editor(f, app, id, text),
-        Overlay::Notes { sel } => crate::tui::notes::draw_view(f, app, *sel),
-        Overlay::ConfirmDeleteNote { id, sel } => {
-            crate::tui::notes::draw_view(f, app, *sel);
+        // A note is typed in the bottom bar.
+        Overlay::Note { .. } => {}
+        Overlay::ConfirmDeleteNote { id } => {
             let name = app
                 .review
                 .unit(id)
@@ -67,36 +52,18 @@ pub fn draw(f: &mut Frame, app: &App) {
             "Web search sends generic queries (never your code) to external services. Continue?"
                 .into(),
         ),
-        Overlay::ConfirmApply { id, hunks, kind } => {
-            draw_confirm(f, app, app.apply_question(id, hunks, *kind))
-        }
-        Overlay::ConfirmCheck { question } => draw_confirm(f, app, question.clone()),
+        Overlay::ConfirmApply { id, hunks } => draw_confirm(f, app, app.apply_question(id, hunks)),
         Overlay::Finish { .. } => super::finish::draw(f, app),
-        Overlay::Jump { kind, query, sel } => draw_jump(f, app, kind, query, *sel),
+        Overlay::Jump { query, sel } => draw_jump(f, app, query, *sel),
         Overlay::SendTo {
             targets, sel, what, ..
         } => super::send::draw(f, app, targets, *sel, what),
-        Overlay::Commits { sel, unit } => super::commits::draw_commits(f, app, *sel, *unit),
-        Overlay::Mode { sel } => super::mode::draw(f, app, *sel),
         Overlay::None => {}
-    }
-    // What is on the screen, to copy from; then the selection marked on it.
-    app.shown.borrow_mut().clone_from(f.buffer_mut());
-    if let Some(s) = app.selection.filter(|s| s.moved()) {
-        select::paint(f.buffer_mut(), &s);
     }
 }
 
 fn target(app: &App, r: Rect, t: Target) {
     app.targets.borrow_mut().push((r, t));
-}
-
-/// Let a mouse selection run in `r`, leaving out `gutter` columns at its
-/// left (see [`select::Area`]).
-pub(super) fn text_area(app: &App, r: Rect, gutter: u16) {
-    app.text_areas
-        .borrow_mut()
-        .push(select::Area::new(r, gutter));
 }
 
 /// How the keys of the modes with fixed keys are shown: sheets
@@ -125,7 +92,7 @@ pub(super) mod fixed {
 
 /// What a click on a hint naming `label` does: press the key it names
 /// (`⏎`, `esc`, `^d`, `y` for `y/⏎`), or run the action whose key it is
-/// when that is a sequence or a command (`gg`, `␣t`, `:w`).
+/// when that is a sequence or a command (`gg`, `␣x`, `:w`).
 fn hint_target(app: &App, label: &str) -> Option<Target> {
     // `/` is a key of its own; elsewhere it separates two keys.
     let first = match label.split('/').next() {
@@ -157,10 +124,49 @@ pub(super) fn click_hints(f: &mut Frame, app: &App, area: Rect, hints: &str) {
         if one_key || (first.chars().count() <= 2 && hint_target(app, first).is_some()) {
             continue;
         }
-        if let Some(r) = select::find(f.buffer_mut(), area, hint) {
+        if let Some(r) = find(f.buffer_mut(), area, hint) {
             target(app, r, t);
         }
     }
+}
+
+/// The cells of row `y` from `x0` to `x1`, each with its column; a wide
+/// character once, without the cell it hides.
+fn cells(buf: &Buffer, y: u16, x0: u16, x1: u16) -> Vec<(u16, &str)> {
+    let mut out = Vec::new();
+    let mut x = x0;
+    while x <= x1 {
+        let Some(cell) = buf.cell((x, y)) else { break };
+        let s = cell.symbol();
+        out.push((x, s));
+        x += s.width().max(1) as u16;
+    }
+    out
+}
+
+/// Where `text` is first drawn inside `area`, on one row.
+pub(super) fn find(buf: &Buffer, area: Rect, text: &str) -> Option<Rect> {
+    if text.is_empty() {
+        return None;
+    }
+    for y in area.top()..area.bottom() {
+        let row = cells(buf, y, area.left(), area.right().saturating_sub(1));
+        let mut joined = String::new();
+        let mut at = Vec::with_capacity(row.len());
+        for (x, s) in &row {
+            at.push((joined.len(), *x));
+            joined.push_str(s);
+        }
+        if let Some(i) = joined.find(text) {
+            let x = at
+                .iter()
+                .rev()
+                .find(|(b, _)| *b <= i)
+                .map_or(area.x, |p| p.1);
+            return Some(Rect::new(x, y, text.width() as u16, 1));
+        }
+    }
+    None
 }
 
 /// A `(key, what)` pair for [`hint_line`].
@@ -213,7 +219,7 @@ fn fit(spans: Vec<Span<'static>>, w: usize) -> Vec<Span<'static>> {
 fn summary_line(app: &App) -> Option<String> {
     let s = app.review.intent.summary.as_deref()?;
     let s = sanitize(s).split_whitespace().collect::<Vec<_>>().join(" ");
-    (app.screen == Screen::Queue && !s.is_empty()).then_some(s)
+    (!s.is_empty()).then_some(s)
 }
 
 /// The most rows the change's summary takes in the header.
@@ -243,7 +249,7 @@ fn header_rows(app: &App, w: usize) -> u16 {
     1 + summary_rows(app, w).len() as u16
 }
 
-/// The header: the mode's icon and what the change is called (the pull
+/// The header: what the change is called (the pull
 /// request's title, the branch's name, `your changes`), with what teer is
 /// doing on the right; on the queue, the summary of the change under it.
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
@@ -262,8 +268,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     }
     let area = Rect::new(area.x, area.y, area.width, area.height.min(1));
     let r = &app.review;
-    // What the change is called, and for a titled pull request its number:
-    // the commits view (`␣c`) has the rest.
+    // What the change is called, and for a titled pull request its number.
     let title = r.title();
     let number = match &r.pr {
         Some(pr) if title != format!("PR #{}", pr.number) => format!(" #{}", pr.number),
@@ -283,20 +288,6 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     // The status on the right is never cut and keeps a gap before it.
     let rw: usize = right.iter().map(|s| s.content.width()).sum();
     let budget = (area.width as usize).saturating_sub(if rw > 0 { rw + 2 } else { 0 });
-    // The mode's icon leads (a click on it changes the mode); with every
-    // tool there is none.
-    let icon = app.mode.icon();
-    let mode = if icon.is_empty() || icon.width() + 1 > budget {
-        String::new()
-    } else {
-        format!(" {icon}")
-    };
-    let lead = mode.width();
-    if lead > 0 {
-        let at = Rect::new(area.x, area.y, (lead as u16).min(area.width), 1);
-        target(app, at, Target::Action(Action::ToolMode));
-    }
-    let budget = budget.saturating_sub(lead);
     let title = truncate(&format!(" {title}"), budget);
     // The number only when all of it fits.
     let number = if title.width() + number.width() <= budget {
@@ -304,9 +295,8 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     } else {
         String::new()
     };
-    let pad = (area.width as usize).saturating_sub(lead + title.width() + number.width() + rw);
+    let pad = (area.width as usize).saturating_sub(title.width() + number.width() + rw);
     let mut line = vec![
-        Span::raw(mode),
         Span::styled(title, t.bold()),
         Span::styled(number, t.muted()),
         Span::raw(" ".repeat(pad)),
@@ -327,8 +317,8 @@ fn visual_buttons(app: &App) -> Vec<(Target, String, &'static str)> {
 }
 
 /// What was typed of a sequence or count, then each key that can follow
-/// and what it does; the tile keys only in the unit view, the one place
-/// they do anything.
+/// and what it does; the tile keys only with the focus in the pane, the
+/// one place they do anything.
 fn pending_spans(app: &App, typed: &str) -> Vec<Span<'static>> {
     let t = &app.theme;
     let mut spans = vec![Span::styled(
@@ -340,12 +330,12 @@ fn pending_spans(app: &App, typed: &str) -> Vec<Span<'static>> {
         Action::MovePrevTile,
         Action::ToggleZoom,
     ];
-    let unit = app.screen == Screen::Unit && help_panel(app).is_none();
+    let unit = app.in_pane() && help_panel(app).is_none();
     let follow = app
         .keys
         .hint()
         .into_iter()
-        .filter(|(_, a)| app.allows(*a) && (unit || !TILES.contains(a)));
+        .filter(|(_, a)| unit || !TILES.contains(a));
     for (i, (rest, a)) in follow.enumerate() {
         spans.push(Span::styled(if i == 0 { "  " } else { " · " }, t.muted()));
         spans.push(Span::styled(rest, t.accent()));
@@ -382,32 +372,52 @@ fn spans_width(spans: &[Span]) -> usize {
     spans.iter().map(|s| s.content.width()).sum()
 }
 
-/// What the bar says first: `4 pending · 1 flagged · 37 accepted`
-/// (units accepted for you are accepted; a count of none is left out), or
+/// What the bar says first: `4 pending · 1 flagged · 37 accepted · 2
+/// proposed` (units accepted for you are accepted; proposed: the units
+/// with a proposed change not put in yet; a count of none is left out), or
 /// once nothing is pending `Nothing pending. :w to finish` and what is
-/// flagged and accepted. With it, which span names the finish key, to
-/// click.
-fn count_spans(app: &App) -> (Vec<Span<'static>>, Option<usize>) {
-    if app.mode.improves() && app.screen == Screen::Queue {
-        return super::improve::count_spans(app);
-    }
+/// flagged and accepted. Flagged units are open work: while `<space>M`
+/// would send them, `Nothing pending · 4 flagged: ␣M sends them`. With it,
+/// which span names the key of the next step and its action, to click.
+fn count_spans(app: &App) -> (Vec<Span<'static>>, Option<(usize, Action)>) {
     let t = &app.theme;
     let (accepted, flagged, pending) = app.decision_counts();
     let sep = || Span::styled(" · ", t.muted());
-    let (mut spans, finish) = if pending > 0 {
+    let to_send = if flagged > 0 {
+        app.flagged_to_send()
+    } else {
+        0
+    };
+    let (mut spans, next) = if pending > 0 {
         (
             vec![Span::styled(format!("{pending} pending"), t.bold())],
             None,
         )
+    } else if to_send > 0 {
+        let spans = vec![
+            Span::styled("Nothing pending", t.bold()),
+            sep(),
+            Span::styled(format!("{flagged} flagged: "), t.bad()),
+            Span::styled(app.keys.label(Action::SendFlagged), t.accent()),
+            Span::styled(
+                if to_send == flagged {
+                    " sends them".to_string()
+                } else {
+                    format!(" sends {to_send}")
+                },
+                t.bold(),
+            ),
+        ];
+        (spans, Some((3, Action::SendFlagged)))
     } else {
         let spans = vec![
             Span::styled("Nothing pending. ", t.bold()),
             Span::styled(app.keys.label(Action::FinishOpen), t.accent()),
             Span::styled(" to finish", t.bold()),
         ];
-        (spans, Some(1))
+        (spans, Some((1, Action::FinishOpen)))
     };
-    if flagged > 0 {
+    if flagged > 0 && (pending > 0 || to_send == 0) {
         spans.extend([sep(), Span::styled(format!("{flagged} flagged"), t.bad())]);
     }
     if accepted > 0 {
@@ -416,29 +426,125 @@ fn count_spans(app: &App) -> (Vec<Span<'static>>, Option<usize>) {
             Span::styled(format!("{accepted} accepted"), t.muted()),
         ]);
     }
-    (spans, finish)
+    let proposed = app.proposed_count();
+    if proposed > 0 {
+        spans.extend([
+            sep(),
+            Span::styled(format!("{proposed} proposed"), t.accent()),
+        ]);
+    }
+    (spans, next)
+}
+
+/// The keys that matter for what has the focus, each with the click that
+/// presses it, its label in the keymap and a word, most useful first. The
+/// ask tile: the key that closes it (typing or on its links, the one that
+/// ends that; its other keys are on its edge). Else what answers the unit
+/// under the cursor: `p put in` (`suggest` on a pull request) when a
+/// proposed hunk waits (as the pane shows it: not on a unit you
+/// accepted), `a accept`, `f flag`, `i note`; then `l open` on the tree,
+/// `K ask` with an agent, `h back` in the pane, and there on a unit with
+/// findings `+ useful`, `- not useful`. A key that isn't bound is
+/// left out.
+fn guide(app: &App) -> Vec<(Target, String, &'static str)> {
+    let mut items = Vec::new();
+    let mut add = |a: Action, what: &'static str| {
+        let key = app.keys.label(a);
+        if !key.is_empty() {
+            items.push((Target::Action(a), key, what));
+        }
+    };
+    let pane = app.in_pane();
+    if pane && app.pane.ask && app.pane.on_ask {
+        if !app.ask_has_keys() {
+            add(Action::ViewBack, "close");
+        } else if let Some([esc]) = crate::keymap::parse_label(fixed::ESC).as_deref() {
+            items.push((Target::Key(esc.event()), fixed::ESC.to_string(), "done"));
+        }
+        return items;
+    }
+    let Some(u) = app.selected() else {
+        return items;
+    };
+    if app.hunks_to_put().is_some() && fix::awaits_answer(u) {
+        let put = if app.review.pr.is_some() {
+            "suggest"
+        } else {
+            "put in"
+        };
+        add(Action::FixApply, put);
+    }
+    add(Action::DecideAccept, "accept");
+    add(Action::DecideFlag, "flag");
+    add(Action::NoteEdit, "note");
+    if !pane {
+        add(Action::ViewOpen, "open");
+    }
+    if app.can_ask() {
+        add(Action::AskOpen, "ask");
+    }
+    if pane {
+        add(Action::ViewBack, "back");
+        // In the code, where the findings are read: were they worth it?
+        // Last, so a narrow bar leaves these out first.
+        if !crate::review::comments::comments(u).is_empty() {
+            add(Action::MarkUseful, "useful");
+            add(Action::MarkNotUseful, "not useful");
+        }
+    }
+    items
+}
+
+/// Cells between the counts and the first key of [`guide`].
+const GUIDE_GAP: usize = 3;
+
+/// As many of `items` ([`guide`]) as fit in `room` cells, from the first:
+/// `key word · key word`, muted, after [`GUIDE_GAP`] blanks. With each
+/// item shown, the cell it starts at and how many it takes.
+fn guide_spans(
+    app: &App,
+    items: &[(Target, String, &'static str)],
+    room: usize,
+) -> (Vec<Span<'static>>, Vec<(usize, usize)>) {
+    let t = &app.theme;
+    let sep = " · ";
+    let mut spans = Vec::new();
+    let mut at = Vec::new();
+    let mut used = GUIDE_GAP;
+    for (i, (_, key, what)) in items.iter().enumerate() {
+        let text = format!("{key} {what}");
+        let lead = if i == 0 { 0 } else { sep.width() };
+        if used + lead + text.width() > room {
+            break;
+        }
+        spans.push(Span::raw(if i == 0 {
+            " ".repeat(GUIDE_GAP)
+        } else {
+            sep.to_string()
+        }));
+        at.push((used + lead, text.width()));
+        used += lead + text.width();
+        spans.push(Span::raw(text));
+    }
+    let spans = spans.into_iter().map(|s| s.style(t.muted())).collect();
+    (spans, at)
 }
 
 /// The note being typed in the bar: the unit's id and the text so far.
-/// `None` when no note is typed, and from the notes view (which keeps its
-/// editor).
+/// `None` when no note is typed.
 fn typed_note(app: &App) -> Option<(&str, &str)> {
     match &app.overlay {
-        Overlay::Note {
-            id,
-            text,
-            back: None,
-            ..
-        } => Some((id, text)),
+        Overlay::Note { id, text } => Some((id, text)),
         _ => None,
     }
 }
 
-/// The bottom bar of the screens (the queue, the unit view, and under
-/// the `:w` sheet): the counts ([`count_spans`]), then the sequence or
+/// The bottom bar (of the queue, and under the `:w` sheet): the counts ([`count_spans`]), then the sequence or
 /// count that waits and what can follow, the command being typed, or
-/// `-- VISUAL --` and what applies to the selection; the status on the
-/// right, or where the keys are. While a note is typed, the note line.
+/// `-- VISUAL --` and what applies to the selection; with none of these
+/// and nothing over the screen, the keys that matter now ([`guide`]), as
+/// many as fit; the status on the right, or where the keys are. While a
+/// note is typed, the note line.
 fn draw_bar(f: &mut Frame, app: &App, area: Rect) {
     let t = &app.theme;
     let w = area.width as usize;
@@ -464,7 +570,7 @@ fn draw_bar(f: &mut Frame, app: &App, area: Rect) {
     let with_counts = mode.is_empty() || 1 + counts_w + 2 + essential <= w;
     let mut left = vec![Span::raw(" ")];
     let finish = if with_counts {
-        let at = finish.map(|i| left.len() + i);
+        let at = finish.map(|(i, a)| (left.len() + i, a));
         left.extend(counts);
         if !mode.is_empty() {
             left.push(Span::raw("  "));
@@ -496,8 +602,7 @@ fn draw_bar(f: &mut Frame, app: &App, area: Rect) {
         return;
     }
     // On the right the status, which is never cut for the rest; with none,
-    // in normal mode, the key that lists the keys. Before it, in improve
-    // mode, that the agent looks for inserts.
+    // in normal mode, the key that lists the keys.
     let mut help = false;
     let tail: Vec<Span> = if waiting {
         Vec::new()
@@ -510,31 +615,29 @@ fn draw_bar(f: &mut Frame, app: &App, area: Rect) {
             Span::styled(" keys ", t.muted()),
         ]
     };
-    let busy: Vec<Span> = match finding_inserts(app) {
-        Some(text) if !waiting => vec![Span::styled(format!("{text}  "), t.muted())],
-        _ => Vec::new(),
-    };
-    let fits = |right: usize| 1 + counts_w + 2 + right <= w;
     let tail_w = spans_width(&tail).min(w.saturating_sub(2));
-    let busy_w = spans_width(&busy);
-    // The key hint gives way to the counts, then what the agent does.
-    let (tail, tail_w) = if help && !fits(busy_w + tail_w) {
+    // The key hint gives way to the counts.
+    let (right, right_w) = if help && 1 + counts_w + 2 + tail_w > w {
         (Vec::new(), 0)
     } else {
         (fit(tail, tail_w), tail_w)
     };
-    let (busy, busy_w) = if fits(busy_w + tail_w) {
-        (busy, busy_w)
-    } else {
-        (Vec::new(), 0)
-    };
-    let help_w = if help { tail_w } else { 0 };
-    let right_w = busy_w + tail_w;
-    let mut right = busy;
-    right.extend(tail);
-    let left = fit(left, w.saturating_sub(right_w + usize::from(right_w > 0)));
-    let left_w = spans_width(&left);
+    let help_w = if help { right_w } else { 0 };
+    let mut left = fit(left, w.saturating_sub(right_w + usize::from(right_w > 0)));
     finish_target(app, area, &left, finish);
+    // What the keys do now, in the room the counts and the right leave.
+    if !waiting && app.overlay == Overlay::None {
+        let at = spans_width(&left);
+        let room = w.saturating_sub(at + right_w + 2 * usize::from(right_w > 0));
+        let items = guide(app);
+        let (spans, cells) = guide_spans(app, &items, room);
+        for ((tgt, ..), (x, cw)) in items.into_iter().zip(cells) {
+            let r = Rect::new(area.x + (at + x) as u16, area.y, cw as u16, 1);
+            target(app, r, tgt);
+        }
+        left.extend(spans);
+    }
+    let left_w = spans_width(&left);
     if help_w > 0 {
         let r = Rect::new(area.x + (w - help_w) as u16, area.y, help_w as u16, 1);
         target(app, r, Target::Action(Action::HelpOpen));
@@ -545,25 +648,16 @@ fn draw_bar(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-/// Improve mode, while the agent looks for inserts: a spinner and how many
-/// units it has answered about, for the right of the bar.
-fn finding_inserts(app: &App) -> Option<String> {
-    if !app.mode.improves() {
-        return None;
-    }
-    let (done, total) = app.improve_progress();
-    (done < total).then(|| format!("{} finding inserts {done}/{total}", app.spinner()))
-}
-
-/// Make the finish key that `left[i]` names, drawn from the left of
-/// `area`, a click target, unless it was cut.
-fn finish_target(app: &App, area: Rect, left: &[Span], i: Option<usize>) {
-    let Some(i) = i else { return };
-    let key = app.keys.label(Action::FinishOpen);
+/// Make the key of the next step that `left[i]` names (`:w`, or `␣M`
+/// while units are flagged), drawn from the left of `area`, a click
+/// target, unless it was cut.
+fn finish_target(app: &App, area: Rect, left: &[Span], next: Option<(usize, Action)>) {
+    let Some((i, a)) = next else { return };
+    let key = app.keys.label(a);
     if left.get(i).is_some_and(|s| s.content == key) {
         let x = area.x + spans_width(&left[..i]) as u16;
         let r = Rect::new(x, area.y, key.width() as u16, 1);
-        target(app, r, Target::Action(Action::FinishOpen));
+        target(app, r, Target::Action(a));
     }
 }
 
@@ -718,13 +812,22 @@ pub(super) fn banner(f: &mut Frame, app: &App, area: Rect) -> Rect {
 /// changed (files teer can't show, units accepted for you), or that there
 /// is nothing to review.
 pub(super) fn draw_empty(f: &mut Frame, app: &App, area: Rect) {
-    text_area(app, area, 0);
     let rows = slim::build_queue(app, area.width);
     if !rows.lines.is_empty() {
         f.render_widget(Paragraph::new(rows.lines), area);
         return;
     }
     let msg = "Nothing to review in these changes.";
+    f.render_widget(
+        Paragraph::new(Line::styled(msg, app.theme.muted())).wrap(Wrap { trim: true }),
+        pad(area, 1, 1),
+    );
+}
+
+/// The queue with only the flagged units listed (`zf`) and none of them:
+/// one muted line that says so and names the key that lists every unit
+/// again.
+pub(super) fn draw_nothing(f: &mut Frame, app: &App, area: Rect, msg: String) {
     f.render_widget(
         Paragraph::new(Line::styled(msg, app.theme.muted())).wrap(Wrap { trim: true }),
         pad(area, 1, 1),
@@ -778,8 +881,6 @@ pub(super) fn draw_rows(
         }
     }
     f.render_widget(Paragraph::new(visible), list);
-    // Without the cursor's bar, and inside a box's borders.
-    text_area(app, pad(list, 1, 0), 0);
 }
 
 fn centered(area: Rect, w: u16, h: u16) -> Rect {
@@ -817,14 +918,14 @@ fn draw_confirm_reset(f: &mut Frame, app: &App) {
     );
     lines.push(keys);
     let rows = lines.len() as u16;
-    let inner = modal(f, app, Paragraph::new(lines), 60, rows, t.accent());
+    let inner = modal(f, Paragraph::new(lines), 60, rows, t.accent());
     click_hints(f, app, inner, &plain);
 }
 
 /// `p` in a box `w` wide and `rows` high inside its border and padding,
-/// centred on a cleared area, its rounded border in `border`; a mouse
-/// selection runs inside it. Where its text is.
-fn modal(f: &mut Frame, app: &App, p: Paragraph, w: u16, rows: u16, border: Style) -> Rect {
+/// centred on a cleared area, its rounded border in `border`. Where its
+/// text is.
+fn modal(f: &mut Frame, p: Paragraph, w: u16, rows: u16, border: Style) -> Rect {
     let r = centered(f.area(), w, rows + 4);
     f.render_widget(Clear, r);
     let block = Block::new()
@@ -834,7 +935,6 @@ fn modal(f: &mut Frame, app: &App, p: Paragraph, w: u16, rows: u16, border: Styl
         .padding(ratatui::widgets::Padding::new(2, 2, 1, 1));
     let inner = block.inner(r);
     f.render_widget(p.block(block), r);
-    text_area(app, inner, 0);
     inner
 }
 
@@ -886,7 +986,10 @@ fn help_columns<'a>(
 fn draw_help(f: &mut Frame, app: &App) {
     let t = &app.theme;
     let area = f.area();
-    let groups = help_groups(app, screen_actions(app));
+    let (groups, hidden) = help_shown(app, help_groups(app, screen_actions(app)));
+    // The last line, after a blank one: how many keys `?` again lists.
+    let more = (hidden > 0).then(|| more_line(app, hidden));
+    let more_h = if more.is_some() { 2 } else { 0 };
     let key_w = groups
         .iter()
         .flat_map(|(_, rows)| rows)
@@ -903,7 +1006,7 @@ fn draw_help(f: &mut Frame, app: &App) {
     let natural = key_w + 2 + what_w;
     // Borders and a column of padding on each side.
     let room_w = (area.width as usize).saturating_sub(2 + 4);
-    let room_h = (area.height as usize).saturating_sub(2);
+    let room_h = (area.height as usize).saturating_sub(2 + more_h);
     let col_w = |n: usize| natural.min(room_w.saturating_sub((n - 1) * HELP_GAP) / n);
     let fits = |n: usize| n == 1 || col_w(n) >= HELP_COL_MIN;
     // The legend of the list's rows under the columns of a screen's keys,
@@ -946,11 +1049,15 @@ fn draw_help(f: &mut Frame, app: &App) {
     let cw = col_w(n);
     let col_h = cols.iter().map(Vec::len).max().unwrap_or(0);
     let with_legend = !legend.is_empty() && col_h + 1 + legend.len() <= room_h;
-    let inner_h = col_h + if with_legend { 1 + legend.len() } else { 0 };
+    let legend_h = if with_legend { 1 + legend.len() } else { 0 };
+    let inner_h = col_h + legend_h + more_h;
     let legend_w = legend.iter().map(Line::width).max().unwrap_or(0);
     let mut inner_w = n * cw + (n - 1) * HELP_GAP;
     if with_legend {
         inner_w = inner_w.max(legend_w.min(room_w));
+    }
+    if let Some(more) = &more {
+        inner_w = inner_w.max(more.width().min(room_w));
     }
     let r = centered(area, (inner_w + 4) as u16, (inner_h + 2) as u16);
     f.render_widget(Clear, r);
@@ -963,7 +1070,6 @@ fn draw_help(f: &mut Frame, app: &App) {
         .title_bottom(Line::styled(" any key closes ", t.muted()).right_aligned());
     let inner = block.inner(r);
     f.render_widget(block, r);
-    text_area(app, inner, 0);
     for (i, col) in cols.iter().enumerate() {
         let x = inner.x + (i * (cw + HELP_GAP)) as u16;
         let rect = Rect::new(x, inner.y, (cw as u16).min(inner.width), inner.height);
@@ -994,6 +1100,21 @@ fn draw_help(f: &mut Frame, app: &App) {
     if let Some([esc]) = crate::keymap::parse_label(fixed::ESC).as_deref() {
         target(app, area, Target::Key(esc.event()));
     }
+    // But `?` again, or a click on the line that says so.
+    if let Some(more) = more {
+        let y = inner.y + (col_h + legend_h + 1) as u16;
+        if y < inner.y + inner.height {
+            let rect = Rect::new(inner.x, y, inner.width, 1);
+            let key = app.keys.label(Action::HelpOpen);
+            let rest = more[key.len()..].to_string();
+            let line = Line::from(vec![
+                Span::styled(key, t.accent()),
+                Span::styled(rest, t.muted()),
+            ]);
+            f.render_widget(Paragraph::new(line), rect);
+            target(app, rect, Target::Action(Action::HelpOpen));
+        }
+    }
 }
 
 /// Widest the help's key column gets; longer keys push their text.
@@ -1015,44 +1136,33 @@ fn help_line(app: &App, l: &HelpLine, key_w: usize, w: usize) -> Line<'static> {
             let keys = format!("{:>key_w$}  ", r.keys);
             let room = w.saturating_sub(keys.width());
             let what = truncate(&r.what, room);
+            if r.off {
+                return Line::styled(format!("{keys}{what}"), t.muted());
+            }
             Line::from(vec![Span::styled(keys, t.accent()), Span::raw(what)])
         }
     }
 }
 
-/// What the queue's glyphs and the states at the end of its rows mean, for
-/// the help (the unit view's title shows the same).
+/// What the bars in front of the queue's rows mean, for the help: each in
+/// its colour, with its words.
 fn help_legend(app: &App) -> Vec<Line<'static>> {
     let t = &app.theme;
     let level = |l: Level, what: &'static str| {
         [
-            Span::styled(l.icon(), slim::level_style(app, l)),
+            Span::styled(l.bar(), slim::level_style(app, l)),
             Span::raw(format!(" {what}  ")),
         ]
     };
-    vec![
-        Line::from(
-            [Span::styled("legend  ", t.muted())]
-                .into_iter()
-                .chain(level(Level::Attention, "close look"))
-                .chain(level(Level::Look, "worth a look"))
-                .chain(level(Level::Routine, "routine"))
-                .chain(level(Level::Same, "accepted for you"))
-                .collect::<Vec<_>>(),
-        ),
-        // What a row of the tree and a unit's head line can end with.
-        Line::from(vec![
-            Span::raw(" ".repeat(8)),
-            Span::styled("⚑", t.badge_investigate()),
-            Span::raw(" flagged  "),
-            Span::styled("⚠", t.risk(crate::review::model::Risk::Medium)),
-            Span::raw(" disputed  "),
-            Span::styled("↻", t.accent()),
-            Span::raw(" changed  "),
-            Span::styled("✓", t.muted()),
-            Span::raw(" accepted"),
-        ]),
-    ]
+    vec![Line::from(
+        [Span::styled("legend  ", t.muted())]
+            .into_iter()
+            .chain(level(Level::Attention, "close look"))
+            .chain(level(Level::Look, "worth a look"))
+            .chain(level(Level::Routine, "routine"))
+            .chain(level(Level::Same, "accepted for you"))
+            .collect::<Vec<_>>(),
+    )]
 }
 
 /// A yes/no question, wrapped to at most three rows, and its keys: `y` or
@@ -1076,48 +1186,26 @@ fn draw_confirm(f: &mut Frame, app: &App, text: String) {
     lines.push(Line::default());
     lines.push(keys);
     let rows = lines.len() as u16;
-    let inner = modal(f, app, Paragraph::new(lines), 60, rows, t.accent());
+    let inner = modal(f, Paragraph::new(lines), 60, rows, t.accent());
     click_hints(f, app, inner, &plain);
 }
 
-/// The jump list (`/`, `gd`, `gr`): its title, the query being typed when
-/// finding, the units it lists with the selected one marked, and its keys.
-fn draw_jump(f: &mut Frame, app: &App, kind: &JumpKind, query: &str, sel: usize) {
+/// The jump list (`/`): its title, the query being typed, the units it
+/// lists with the selected one marked, and its keys.
+fn draw_jump(f: &mut Frame, app: &App, query: &str, sel: usize) {
     let t = &app.theme;
     let area = f.area();
     let items = app.jump_items();
-    let name = |id: &str| {
-        app.review
-            .unit(id)
-            .map(|u| sanitize(&u.symbol))
-            .unwrap_or_else(|| sanitize(id))
-    };
-    let (title, finding) = match kind {
-        JumpKind::Find => ("Find a unit".to_string(), true),
-        JumpKind::Definition { of } => (format!("What {} calls", name(of)), false),
-        JumpKind::Callers { of } => (format!("What calls {}", name(of)), false),
-    };
-    let k = |a: Action| app.keys.label(a);
-    let keys = if finding {
-        vec![
-            hint(format!("{} {}", fixed::ARROW_UP, fixed::ARROW_DOWN), "move"),
-            hint(fixed::ENTER, "go"),
-            hint(fixed::ESC, "close"),
-        ]
-    } else {
-        vec![
-            hint(
-                format!("{} {}", k(Action::MoveDown), k(Action::MoveUp)),
-                "move",
-            ),
-            hint(k(Action::ViewOpen), "go"),
-            hint(k(Action::ViewClose), "close"),
-        ]
-    };
+    let title = "Find a unit";
+    let keys = vec![
+        hint(format!("{} {}", fixed::ARROW_UP, fixed::ARROW_DOWN), "move"),
+        hint(fixed::ENTER, "go"),
+        hint(fixed::ESC, "close"),
+    ];
     let box_w = area.width.saturating_sub(4).min(80);
-    // The query and a rule above the list when finding; a blank and the
-    // keys below it; the borders.
-    let head = if finding { 2 } else { 0 };
+    // The query and a rule above the list; a blank and the keys below it;
+    // the borders.
+    let head = 2;
     let want = head + items.len().max(1) + 2 + 2;
     let box_h = (want as u16).min(area.height.saturating_sub(2));
     if box_w < 20 || box_h < (head + 5) as u16 {
@@ -1132,7 +1220,7 @@ fn draw_jump(f: &mut Frame, app: &App, kind: &JumpKind, query: &str, sel: usize)
         .border_style(t.accent())
         .padding(ratatui::widgets::Padding::horizontal(1))
         .title(Span::styled(
-            format!(" {} ", truncate(&title, box_w.saturating_sub(6) as usize)),
+            format!(" {} ", truncate(title, box_w.saturating_sub(6) as usize)),
             t.bold(),
         ));
     let inner = block.inner(r);
@@ -1145,28 +1233,26 @@ fn draw_jump(f: &mut Frame, app: &App, kind: &JumpKind, query: &str, sel: usize)
         Constraint::Length(1),
     ])
     .areas(inner);
-    if finding {
-        // The end of the query stays in view, the cursor after it.
-        let typed = sanitize(query);
-        let room = w.saturating_sub(3);
-        let skip = typed.width().saturating_sub(room);
-        let shown: String = typed.chars().skip(skip).collect();
-        let lines = vec![
-            Line::from(vec![
-                Span::styled("/ ", t.accent()),
-                Span::raw(shown),
-                Span::styled(" ", Style::new().add_modifier(Modifier::REVERSED)),
-            ]),
-            Line::styled("─".repeat(w), t.muted()),
-        ];
-        f.render_widget(Paragraph::new(lines), top);
-    }
+    // The end of the query stays in view, the cursor after it.
+    let typed = sanitize(query);
+    let room = w.saturating_sub(3);
+    let skip = typed.width().saturating_sub(room);
+    let shown: String = typed.chars().skip(skip).collect();
+    let head_lines = vec![
+        Line::from(vec![
+            Span::styled("/ ", t.accent()),
+            Span::raw(shown),
+            Span::styled(" ", Style::new().add_modifier(Modifier::REVERSED)),
+        ]),
+        Line::styled("─".repeat(w), t.muted()),
+    ];
+    f.render_widget(Paragraph::new(head_lines), top);
     let rows = list.height as usize;
     let lines: Vec<Line> = if items.is_empty() {
-        let empty = match kind {
-            JumpKind::Find if query.is_empty() => "No units to find.".to_string(),
-            JumpKind::Find => format!("Nothing matches \"{}\".", sanitize(query)),
-            _ => "Nothing to list.".to_string(),
+        let empty = if query.is_empty() {
+            "No units to find.".to_string()
+        } else {
+            format!("Nothing matches \"{}\".", sanitize(query))
         };
         vec![Line::styled(truncate(&empty, w), t.muted())]
     } else {
@@ -1183,12 +1269,11 @@ fn draw_jump(f: &mut Frame, app: &App, kind: &JumpKind, query: &str, sel: usize)
     f.render_widget(Paragraph::new(lines), list);
     let (keys, plain) = hint_line(app, &keys);
     f.render_widget(Paragraph::new(keys), keys_row);
-    text_area(app, inner, 0);
     click_hints(f, app, keys_row, &plain);
 }
 
 /// A unit in the jump list, `w` cells: the bar when `selected`, its
-/// level's icon, its name and, muted, its file.
+/// level's bar, its name and, muted, its file.
 fn jump_row(app: &App, u: &crate::review::model::Unit, selected: bool, w: usize) -> Line<'static> {
     let t = &app.theme;
     let level = app.assessment(&u.id).map_or(Level::Routine, |a| a.level);
@@ -1203,7 +1288,7 @@ fn jump_row(app: &App, u: &crate::review::model::Unit, selected: bool, w: usize)
     };
     let mut spans = vec![
         Span::styled(if selected { "▌" } else { " " }, t.accent()),
-        Span::styled(format!("{} ", level.icon()), slim::level_style(app, level)),
+        Span::styled(format!("{} ", level.bar()), slim::level_style(app, level)),
         Span::raw(" "),
         Span::styled(truncate(&name, name_w), style),
     ];
@@ -1219,13 +1304,162 @@ fn jump_row(app: &App, u: &crate::review::model::Unit, selected: bool, w: usize)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keymap::{Edit, Keymap, Sheet, parse_label};
+    use crate::config::Config;
+    use crate::keymap::{Edit, KeySpec, Keymap, Sheet, parse_keys, parse_label};
+    use crate::review::model::{Decision, SessionRef};
+    use std::collections::HashMap;
+
+    /// Four pending units with an agent, the keys rebound as `over` says.
+    fn app(over: &[(&str, &str)]) -> App {
+        let over: HashMap<String, KeySpec> = over
+            .iter()
+            .map(|(id, key)| (id.to_string(), KeySpec::One(key.to_string())))
+            .collect();
+        let (keys, _) = Keymap::new(&over, 1000).unwrap();
+        let core = crate::session::app::tests::app(4);
+        let mut a = App::new(core.review, Config::default(), keys);
+        a.has_agent = true;
+        a.review.agent_session = Some(SessionRef::default());
+        a.sel = 0;
+        a
+    }
+
+    fn press(a: &mut App, keys: &str) {
+        for k in parse_keys(keys).unwrap() {
+            a.on_key(k.event());
+        }
+    }
+
+    /// The bottom bar of `a` drawn `w` cells wide.
+    fn bar(a: &App, w: u16) -> String {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut term = Terminal::new(TestBackend::new(w, 20)).unwrap();
+        term.draw(|f| draw(f, a)).unwrap();
+        let buf = term.backend().buffer();
+        (0..w).map(|x| buf[(x, 19)].symbol()).collect()
+    }
+
+    #[test]
+    fn the_bar_names_the_keys_that_matter_on_the_tree_and_in_the_pane() {
+        let mut a = app(&[]);
+        let queue = bar(&a, 110);
+        assert!(
+            queue.starts_with(" 4 pending   a accept · f flag · i note · l open · K ask  "),
+            "{queue}"
+        );
+        assert!(queue.ends_with("  ? keys "), "{queue}");
+        // The focus in the pane: no key opens, one goes back.
+        press(&mut a, "l");
+        let unit = bar(&a, 110);
+        assert!(
+            unit.starts_with(" 4 pending   a accept · f flag · i note · K ask · h back  "),
+            "{unit}"
+        );
+        // The ask tile, typing: the key that ends it; then the one that
+        // closes the tile. Its other keys are on its edge.
+        press(&mut a, "K");
+        let typing = bar(&a, 110);
+        assert!(typing.starts_with(" 4 pending   esc done  "), "{typing}");
+        press(&mut a, "<esc>");
+        let tile = bar(&a, 110);
+        assert!(tile.starts_with(" 4 pending   h close  "), "{tile}");
+        press(&mut a, "h");
+        assert_eq!(bar(&a, 110), unit);
+        // Without an agent no key asks.
+        a.has_agent = false;
+        assert!(!bar(&a, 110).contains("ask"), "{}", bar(&a, 110));
+    }
+
+    #[test]
+    fn the_bar_shows_the_keys_as_they_are_bound() {
+        let mut a = app(&[("decide.accept", "e"), ("ask.open", "Q")]);
+        let queue = bar(&a, 110);
+        assert!(
+            queue.contains("  e accept · f flag · i note · l open · Q ask  "),
+            "{queue}"
+        );
+        press(&mut a, "l");
+        let unit = bar(&a, 110);
+        assert!(
+            unit.contains("  e accept · f flag · i note · Q ask · h back  "),
+            "{unit}"
+        );
+    }
+
+    #[test]
+    fn a_narrow_bar_drops_keys_from_the_right_and_keeps_the_counts_and_the_help() {
+        let mut a = app(&[]);
+        // Room for two keys between the counts and `? keys`.
+        assert_eq!(bar(&a, 40), " 4 pending   a accept · f flag   ? keys ");
+        // For one: a key is shown whole or not at all.
+        assert_eq!(bar(&a, 31), " 4 pending   a accept   ? keys ");
+        assert_eq!(bar(&a, 29), " 4 pending            ? keys ");
+        // A status takes the right, as before; the keys what is left.
+        a.status = "No more hunks above.".into();
+        assert_eq!(
+            bar(&a, 60),
+            " 4 pending   a accept · f flag          No more hunks above."
+        );
+        // A sequence that waits, or a sheet over the screen: no keys.
+        a.status.clear();
+        press(&mut a, "g");
+        assert!(!bar(&a, 110).contains("accept"), "{}", bar(&a, 110));
+        press(&mut a, "<esc>");
+        a.overlay = Overlay::ConfirmReset;
+        assert!(!bar(&a, 110).contains("accept"), "{}", bar(&a, 110));
+        // Every width draws.
+        a.overlay = Overlay::None;
+        for w in 1..=120 {
+            assert_eq!(bar(&a, w).width(), w as usize, "{w}");
+        }
+    }
+
+    #[test]
+    fn a_click_on_a_key_in_the_bar_presses_it() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let mut a = app(&[]);
+        let x = bar(&a, 110).find("f flag").unwrap() as u16;
+        a.on_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: x + 2,
+            row: 19,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(a.review.units[0].decision, Decision::Investigate);
+        // The blank between two keys is no key.
+        let mut a = app(&[]);
+        let x = bar(&a, 110).find("a accept").unwrap() as u16;
+        a.on_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: x + 8,
+            row: 19,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(
+            a.review
+                .units
+                .iter()
+                .all(|u| u.decision == Decision::Pending)
+        );
+    }
 
     fn key(label: &str) -> crate::keymap::Key {
         match parse_label(label).as_deref() {
             Some([k]) => *k,
             other => panic!("{label} is not one key: {other:?}"),
         }
+    }
+
+    #[test]
+    fn find_gives_where_text_is_drawn() {
+        let rows = ["╭─────╮", "│ ⏎ go to · esc close"];
+        let mut b = Buffer::empty(Rect::new(0, 0, 30, rows.len() as u16));
+        for (y, r) in rows.iter().enumerate() {
+            b.set_line(0, y as u16, &Line::raw(*r), 30);
+        }
+        assert_eq!(find(&b, b.area, "esc close"), Some(Rect::new(12, 1, 9, 1)));
+        assert_eq!(find(&b, b.area, "⏎ go to"), Some(Rect::new(2, 1, 7, 1)));
+        assert_eq!(find(&b, Rect::new(0, 0, 30, 1), "esc"), None);
     }
 
     #[test]

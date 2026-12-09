@@ -131,11 +131,6 @@ impl Theme {
         }
     }
 
-    /// Text of a row the user already accepted: pushed back, never hidden.
-    pub fn accepted_row(&self) -> Style {
-        self.muted()
-    }
-
     pub fn text(&self) -> Style {
         Style::new().fg(self.text)
     }
@@ -248,7 +243,7 @@ impl Theme {
         }
     }
 
-    /// Behind the flagged unit the flagged list has selected: the bar's
+    /// Behind the entry a list has selected: the bar's
     /// colour; nothing without colour, where its `▌` marks it.
     pub fn selected_entry(&self) -> Style {
         if self.mono() {
@@ -264,16 +259,7 @@ impl Theme {
         self.button()
     }
 
-    /// Name of an Investigate-flagged row in the list: a style, not a glyph.
-    pub fn flagged_row(&self) -> Style {
-        if self.mono() {
-            Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
-        } else {
-            Style::new().fg(self.removed).add_modifier(Modifier::BOLD)
-        }
-    }
-
-    /// `⚑` badge.
+    /// `flagged`, after a name.
     pub fn badge_investigate(&self) -> Style {
         if self.mono() {
             Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED)
@@ -282,7 +268,7 @@ impl Theme {
         }
     }
 
-    /// Something good: accepted, resolved as fine (`●`), committed.
+    /// Something good: accepted, resolved as fine, committed.
     pub fn ok(&self) -> Style {
         Style::new().fg(self.added).add_modifier(Modifier::BOLD)
     }
@@ -292,7 +278,7 @@ impl Theme {
         Style::new().fg(self.removed).add_modifier(Modifier::BOLD)
     }
 
-    /// `✗` glyph: a flagged unit that needs a fix.
+    /// What went wrong: a flagged unit that needs a fix, a failed answer.
     pub fn needs_fix(&self) -> Style {
         if self.mono() {
             self.bad().add_modifier(Modifier::UNDERLINED)

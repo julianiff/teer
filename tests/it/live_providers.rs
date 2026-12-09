@@ -1,26 +1,18 @@
-//! Live checks of the providers other than Claude Code. Ignored by default;
+//! Live checks of the provider other than Claude Code. Ignored by default;
 //! they cost tokens.
 //!
 //! ```sh
 //! # Codex, logged in (models from `codex debug models`):
-//! TEER_LIVE_CODEX_FAST=gpt-6.1-terra TEER_LIVE_CODEX_SECOND=gpt-6.1-sol \
+//! TEER_LIVE_CODEX_FAST=gpt-6.1-terra \
 //!   cargo test --test it live_providers::codex -- --ignored --nocapture
-//! # A model API:
-//! TEER_LIVE_API_FORMAT=anthropic TEER_LIVE_API_KEY_ENV=ANTHROPIC_API_KEY \
-//!   TEER_LIVE_API_FAST=claude-haiku-5-5 TEER_LIVE_API_SECOND=claude-sonnet-5-5 \
-//!   cargo test --test it live_providers::api -- --ignored --nocapture
 //! ```
-//! `TEER_LIVE_API_URL` points at another server (OpenRouter, Ollama, ...).
 
 use std::sync::Arc;
 
-use teer::agent::api::ApiAdapter;
 use teer::agent::codex::CodexAdapter;
 use teer::agent::{AgentAdapter, PrepareModel};
-use teer::config::{ApiConfig, ApiFormat};
 use teer::review::dive::{DiveEvent, run_dive};
 use teer::review::model::{DiveKind, Review, SessionRef, UnitStatus};
-use teer::review::prepare::{PrepareEvent, second_opinions};
 use teer::review::{BuildOptions, build_review};
 
 fn env(k: &str) -> Option<String> {
@@ -86,18 +78,6 @@ async fn round_trip(adapter: Arc<dyn AgentAdapter>, name: &str) {
 
     let t = std::time::Instant::now();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let units = changed.iter().map(|u| (u.clone(), file.clone())).collect();
-    second_opinions(adapter.clone(), session.clone(), units, tx).await;
-    while let Ok(ev) = rx.try_recv() {
-        if let PrepareEvent::Second { id, opinion, .. } = ev {
-            println!("second opinion on {id}: {opinion:?}");
-            assert!(opinion.is_ok(), "{opinion:?}");
-        }
-    }
-    println!("checked in {:.1}s", t.elapsed().as_secs_f64());
-
-    let t = std::time::Instant::now();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let unit = changed
         .iter()
         .find(|u| u.symbol == "total")
@@ -115,42 +95,12 @@ async fn round_trip(adapter: Arc<dyn AgentAdapter>, name: &str) {
 
 #[tokio::test]
 #[ignore]
-async fn codex_describes_checks_and_answers() {
+async fn codex_describes_and_answers() {
     let adapter = CodexAdapter {
         prepare: model(env("TEER_LIVE_CODEX_FAST"), "low"),
-        second: model(env("TEER_LIVE_CODEX_SECOND"), "low"),
         ..CodexAdapter::default()
     };
     round_trip(Arc::new(adapter), "codex").await;
-}
-
-#[tokio::test]
-#[ignore]
-async fn api_describes_checks_and_answers() {
-    let Some(format) = env("TEER_LIVE_API_FORMAT") else {
-        return;
-    };
-    let api = ApiConfig {
-        format: if format == "openai" {
-            ApiFormat::Openai
-        } else {
-            ApiFormat::Anthropic
-        },
-        base_url: env("TEER_LIVE_API_URL").unwrap_or_default(),
-        key_env: env("TEER_LIVE_API_KEY_ENV").unwrap_or_default(),
-    };
-    let key = api.key().unwrap();
-    let second = env("TEER_LIVE_API_SECOND");
-    let adapter = ApiAdapter::new(
-        api.format,
-        &api.url(),
-        key,
-        model(env("TEER_LIVE_API_FAST"), ""),
-        model(second.clone(), ""),
-        model(second, ""),
-    )
-    .unwrap();
-    round_trip(Arc::new(adapter), "api").await;
 }
 
 /// Codex's strict mode takes every schema teer asks with, made strict.
@@ -161,10 +111,8 @@ async fn codex_takes_every_schema() {
     let schemas = [
         ("units", p::units_schema(true)),
         ("summary", p::summary_schema()),
-        ("second", p::second_schema()),
         ("ask", p::ask_schema()),
         ("dive", p::dive_schema()),
-        ("tests", p::tests_schema()),
         ("commit", p::commit_message_schema()),
     ];
     let d = tempfile::tempdir().unwrap();

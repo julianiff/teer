@@ -17,7 +17,7 @@ use teer::config::Config;
 use teer::keymap::{Action, KeySpec, Keymap, Outcome, parse_keys};
 use teer::review::model::{Decision, Review};
 use teer::review::{BuildOptions, build_review};
-use teer::session::app::{DraftState, JumpKind, Overlay, Screen};
+use teer::session::app::{DraftState, Overlay};
 use teer::session::tree::RowKind;
 use teer::tui::app::{App, Target};
 use teer::tui::ui;
@@ -35,7 +35,7 @@ fn review() -> (Review, FixtureRepo) {
 fn app_with(keys: Keymap) -> (App, FixtureRepo) {
     let (review, repo) = review();
     let app = App::new(review, Config::default(), keys);
-    assert_eq!(app.screen, Screen::Queue);
+    assert!(!app.in_pane());
     assert!(app.order.len() >= 2, "the fixture lists units");
     (app, repo)
 }
@@ -101,10 +101,7 @@ fn a_prefix_shows_each_key_that_can_follow() {
     assert_eq!(feed(&mut app, "g"), Outcome::Pending);
     let line = bar(&app, 200);
     assert!(
-        line.contains(
-            "g  g first unit · d what this unit calls · r what calls this unit · \
-             f open in the editor"
-        ),
+        line.contains("g  g first unit · f open in the editor"),
         "{line}"
     );
     // The tile keys do nothing here.
@@ -117,12 +114,12 @@ fn a_prefix_shows_each_key_that_can_follow() {
     let (mut app, _repo) = self::app();
     feed(&mut app, "<space>");
     let line = bar(&app, 200);
-    assert!(line.contains("␣  t tests that cover this unit"), "{line}");
+    assert!(line.contains("␣  e propose a change"), "{line}");
 
-    // In the unit view: its tiles too.
+    // With the focus in the pane: the tile keys too.
     let (mut app, _repo) = self::app();
-    let id = app.selected_id().unwrap();
-    app.open_unit(id);
+    app.pane.focus = true;
+    assert!(app.in_pane());
     feed(&mut app, "g");
     let line = bar(&app, 240);
     assert!(
@@ -225,39 +222,43 @@ fn the_help_lists_the_queues_keys_from_the_keymap() {
     app.overlay = Overlay::Help;
     let screen = text(&app, 160, 50);
     for want in [
-        "keys · queue",
+        "keys · files",
         "Move",
         "Decide",
         "Look closer",
         "More",
         "Finish",
         "j/↓ k/↑  move down / up",
-        "gg/home G/end  first / last row",
-        "a f  accept / flag the file's pending units",
-        "V  select rows",
-        "␣t  tests that cover this unit",
+        "gg/home G/end  first / last file",
+        "a f  accept / flag the unit",
+        "V  select files",
+        "gf  open in the editor",
         "za  show units accepted for you",
         "any key closes",
     ] {
         assert!(screen.contains(want), "{want}:\n{screen}");
     }
     // Not the unit view's keys, nor the panels', nor v1's.
-    for gone in ["next hunk", "delete the note", "swipe", "(until v2)"] {
+    for gone in ["next hunk", "swipe", "(until v2)"] {
         assert!(!screen.contains(gone), "{gone}:\n{screen}");
     }
 }
 
 #[test]
-fn the_help_follows_the_screen() {
+fn the_help_follows_the_focus() {
     let (mut app, _repo) = app();
     app.overlay = Overlay::Help;
-    app.screen = Screen::Unit;
+    app.pane.focus = true;
     let screen = text(&app, 160, 50);
-    for want in ["keys · unit", "h/esc  back"] {
+    for want in ["keys · code", "h/esc  back to the files"] {
         assert!(screen.contains(want), "{want}:\n{screen}");
     }
-    assert!(!screen.contains("show units accepted for you"), "{screen}");
-    assert!(!screen.contains("select rows"), "{screen}");
+    // One list: the tree's keys that work from the pane are in it.
+    assert!(
+        screen.contains("za  show units accepted for you"),
+        "{screen}"
+    );
+    assert!(!screen.contains("select files"), "{screen}");
     assert!(!screen.contains("needs fix"), "{screen}");
 }
 
@@ -266,11 +267,8 @@ fn the_help_shows_rebound_keys() {
     let (mut app, _repo) = app_with(rebound(&[("decide.accept", "y"), ("visual.start", "v")]));
     app.overlay = Overlay::Help;
     let screen = text(&app, 160, 50);
-    assert!(
-        screen.contains("y f  accept / flag the file's pending units"),
-        "{screen}"
-    );
-    assert!(screen.contains("v  select rows"), "{screen}");
+    assert!(screen.contains("y f  accept / flag the unit"), "{screen}");
+    assert!(screen.contains("v  select files"), "{screen}");
 }
 
 #[test]
@@ -279,7 +277,7 @@ fn the_help_fits_a_small_terminal() {
     app.overlay = Overlay::Help;
     for (w, h) in [(80, 24), (60, 20), (40, 12)] {
         let screen = text(&app, w, h);
-        assert!(screen.contains("keys · queue"), "{w}x{h}:\n{screen}");
+        assert!(screen.contains("keys · files"), "{w}x{h}:\n{screen}");
         assert!(screen.contains("move"), "{w}x{h}:\n{screen}");
     }
 }
@@ -290,7 +288,6 @@ fn the_help_fits_a_small_terminal() {
 fn the_find_list_shows_its_query_and_what_it_found() {
     let (mut app, _repo) = app();
     app.overlay = Overlay::Jump {
-        kind: JumpKind::Find,
         query: "zzz_nothing".into(),
         sel: 0,
     };
@@ -305,7 +302,6 @@ fn the_find_list_shows_its_query_and_what_it_found() {
 
     // An empty query: every unit, or none while the list is a stub.
     app.overlay = Overlay::Jump {
-        kind: JumpKind::Find,
         query: String::new(),
         sel: 0,
     };
@@ -319,29 +315,6 @@ fn the_find_list_shows_its_query_and_what_it_found() {
             assert!(row.contains('▌'), "the first is selected: {row}");
         }
     }
-}
-
-#[test]
-fn the_callers_list_is_titled_by_the_unit() {
-    let (mut app, _repo) = app();
-    let u = &app.review.units[app.order[0]];
-    let (id, symbol) = (u.id.clone(), u.symbol.clone());
-    app.overlay = Overlay::Jump {
-        kind: JumpKind::Callers { of: id.clone() },
-        query: String::new(),
-        sel: 0,
-    };
-    let screen = text(&app, 100, 30);
-    assert!(screen.contains(&format!("What calls {symbol}")), "{screen}");
-    assert!(screen.contains("j k move · l go · q close"), "{screen}");
-    assert!(!screen.contains("/ "), "no query line: {screen}");
-    app.overlay = Overlay::Jump {
-        kind: JumpKind::Definition { of: id },
-        query: String::new(),
-        sel: 0,
-    };
-    let screen = text(&app, 100, 30);
-    assert!(screen.contains(&format!("What {symbol} calls")), "{screen}");
 }
 
 // ---- Sheets, prompts and clicks -----------------------------------------
@@ -370,34 +343,32 @@ fn prompts_and_sheets_name_their_own_keys() {
     assert_eq!(app.finish.draft, Some(DraftState::Template));
     let screen = text(&app, 100, 30);
     assert!(
-        screen.contains("⏎ commit · j k pick · i edit message · y copy notes · esc close"),
+        screen.contains("⏎ commit · i edit message · esc close"),
         "{screen}"
     );
     assert!(!screen.contains("reset"), "{screen}");
     let t = targets(&app);
     assert!(t.contains(&key("<cr>")), "{t:?}");
     assert!(t.contains(&key("i")), "{t:?}");
-    assert!(t.contains(&key("y")), "{t:?}");
     assert!(t.contains(&key("<esc>")), "{t:?}");
 }
 
 #[test]
 fn panels_name_keymap_keys_and_clicks_run_sequences() {
     // Rebound to sequences, which a click can't press as one key.
-    let keys = rebound(&[("note.delete", "dd"), ("view.close", ":q")]);
+    let keys = rebound(&[("move.next_pending", "]p")]);
     let (mut app, _repo) = app_with(keys);
-    let i = app.order[0];
-    app.review.units[i].dive.note = "Check the currency.".into();
-    app.overlay = Overlay::Notes { sel: 0 };
+    app.overlay = Overlay::Finish { sel: 0 };
     let screen = text(&app, 120, 30);
     assert!(
-        screen.contains("l go to · i edit · dd delete · y copy all"),
+        screen.contains("⏎ keep reviewing · j k pick · ]p first pending · esc close"),
         "{screen}"
     );
-    assert!(screen.contains(":q close"), "{screen}");
     let t = targets(&app);
-    assert!(t.contains(&key("l")), "{t:?}");
-    assert!(t.contains(&key("i")), "{t:?}");
-    assert!(t.contains(&Target::Action(Action::NoteDelete)), "{t:?}");
-    assert!(t.contains(&Target::Action(Action::ViewClose)), "{t:?}");
+    assert!(t.contains(&key("<cr>")), "{t:?}");
+    assert!(t.contains(&key("<esc>")), "{t:?}");
+    assert!(
+        t.contains(&Target::Action(Action::MoveNextPending)),
+        "{t:?}"
+    );
 }

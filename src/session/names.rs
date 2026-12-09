@@ -26,15 +26,10 @@ pub fn file_name(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// Who wrote the summary and statements of `u`: `agent (haiku)`, or
-/// `agent (haiku, sonnet)` once the second model has checked them. Drawn
+/// Who wrote the summary and statements of a unit: `agent (haiku)`. Drawn
 /// above them; facts from the code carry no label.
-pub fn agent_label(app: &App, u: &Unit) -> String {
-    let mut models = app.cfg.model_label(Role::Fast);
-    if u.checks.second.is_some() {
-        models.push_str(&format!(", {}", app.cfg.model_label(Role::Second)));
-    }
-    format!("agent ({models})")
+pub fn agent_label(app: &App) -> String {
+    format!("agent ({})", app.cfg.model_label(Role::Fast))
 }
 
 /// Runs of cited lines shown before the rest is counted.

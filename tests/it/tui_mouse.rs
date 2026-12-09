@@ -1,13 +1,10 @@
-//! The mouse: a drag selects text inside the pane it starts in and copies
-//! it, a double click copies a word, and the keys an overlay names can be
-//! clicked.
+//! The mouse: a click selects a row or presses a key named on screen;
+//! teer selects and copies no text itself.
 
 use crate::common;
 
 use common::*;
-use crossterm::event::{
-    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-};
+use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::style::Modifier;
@@ -101,10 +98,6 @@ fn click(app: &mut App, at: (u16, u16)) -> Vec<Effect> {
     mouse(app, MouseEventKind::Up(MouseButton::Left), at)
 }
 
-fn key(app: &mut App, code: KeyCode) -> Vec<Effect> {
-    app.on_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
-}
-
 /// The text the effects put on the clipboard, and how the status names it.
 fn copied(effects: &[Effect]) -> Option<(String, String)> {
     effects.iter().find_map(|e| match e {
@@ -114,77 +107,20 @@ fn copied(effects: &[Effect]) -> Option<(String, String)> {
 }
 
 #[test]
-fn a_drag_over_the_code_change_copies_the_code_without_numbers_or_signs() {
-    let (mut a, _repo) = app();
-    let (rows, _) = draw(&a);
-    let (_, y) = at(&rows, "subtotal = price");
-    let (end, last) = at(&rows, "fee(subtotal)");
-    // From the line numbers to the end of the next row.
-    let e = drag(&mut a, (3, y), (end + 12, last));
-    let (text, what) = copied(&e).expect("copied");
-    assert_eq!(
-        text,
-        "    subtotal = price * qty\n    return subtotal + fee(subtotal)"
-    );
-    assert_eq!(what, "2 lines");
-}
-
-#[test]
-fn a_drag_stays_in_the_pane_it_started_in() {
-    let (mut a, _repo) = app();
-    let (rows, _) = draw(&a);
-    let from = at(&rows, "lib");
-    // Down into the pane and the bottom bar: the tree's rows only.
-    let e = drag(&mut a, from, (60, H - 1));
-    let (text, _) = copied(&e).expect("copied");
-    assert_eq!(text, "lib\n  ┃ tax.py\n┃ calc.py");
-    // From a unit's head line up into the tree: the pane's text only.
-    let from = at(&rows, "┃ fee");
-    let e = drag(&mut a, from, (60, 0));
-    let (text, _) = copied(&e).expect("copied");
-    assert!(text.contains("subtotal"), "{text}");
-    assert!(!text.contains("calc.py"), "{text}");
-    // From inside a unit's code: that code only, without its numbers.
-    let from = at(&rows, "def fee");
-    let e = drag(&mut a, from, (60, 0));
-    assert_eq!(copied(&e).expect("copied").0, "def fee(x):");
-}
-
-#[test]
-fn the_copied_text_stays_marked_until_the_next_key() {
+fn a_drag_and_a_double_click_copy_nothing_and_mark_nothing() {
     let (mut a, _repo) = app();
     let (rows, _) = draw(&a);
     let (x, y) = at(&rows, "subtotal = price");
-    copied(&drag(&mut a, (x, y), (x + 7, y))).expect("copied");
+    assert_eq!(copied(&drag(&mut a, (x, y), (x + 7, y))), None);
     let (_, rev) = draw(&a);
-    assert!((x..=x + 7).all(|c| rev[y as usize][c as usize]));
-    assert!(!rev[y as usize][(x + 8) as usize]);
-    key(&mut a, KeyCode::Down);
-    let (_, rev) = draw(&a);
-    assert!(!rev[y as usize][x as usize]);
-}
-
-#[test]
-fn a_double_click_copies_the_word_under_the_pointer() {
-    let (mut a, _repo) = app();
-    let (rows, _) = draw(&a);
-    let (x, y) = at(&rows, "subtotal + fee");
-    assert_eq!(
-        copied(&click(&mut a, (x + 2, y))),
-        None,
-        "one click copies nothing"
-    );
-    let (text, what) = copied(&click(&mut a, (x + 2, y))).expect("copied");
-    assert_eq!(text, "subtotal");
-    assert_eq!(what, "“subtotal”");
-    // A file name is one word.
-    let (x, y) = at(&rows, "calc.py");
+    assert!(rev.iter().flatten().all(|r| !r), "nothing is marked");
     click(&mut a, (x + 2, y));
-    assert_eq!(copied(&click(&mut a, (x + 2, y))).unwrap().0, "calc.py");
+    assert_eq!(copied(&click(&mut a, (x + 2, y))), None);
+    assert_eq!(a.selected().unwrap().symbol, "total", "the cursor stayed");
 }
 
 #[test]
-fn a_click_without_a_drag_still_selects_a_row() {
+fn a_click_selects_a_row() {
     let (mut a, _repo) = app();
     let (rows, _) = draw(&a);
     let e = click(&mut a, at(&rows, "tax.py"));
@@ -197,8 +133,6 @@ fn a_click_without_a_drag_still_selects_a_row() {
     assert!(a.selected().is_none());
     let (rows, _) = draw(&a);
     assert!(!rows.iter().any(|r| r.contains("tax.py")), "{rows:?}");
-    // Not a double click: the two are apart in time.
-    a.last_click = None;
     click(&mut a, lib);
     let (rows, _) = draw(&a);
     assert!(rows.iter().any(|r| r.contains("tax.py")), "{rows:?}");
@@ -231,23 +165,4 @@ fn keys_named_in_an_overlay_can_be_clicked() {
             .iter()
             .all(|u| u.decision == Decision::Pending)
     );
-}
-
-#[test]
-fn notes_can_be_picked_and_closed_with_the_mouse() {
-    let (mut a, _repo) = app();
-    for u in a.review.units.iter_mut() {
-        u.dive.note = format!("look at {}", u.symbol);
-    }
-    v2::press(&mut a, "<space>n");
-    assert_eq!(a.overlay, Overlay::Notes { sel: 0 });
-    let (rows, _) = draw(&a);
-    click(&mut a, at(&rows, "look at fee"));
-    assert_eq!(a.overlay, Overlay::Notes { sel: 1 });
-    let (rows, _) = draw(&a);
-    let e = click(&mut a, at(&rows, "y copy all"));
-    assert_eq!(copied(&e).unwrap().1, "3 notes as Markdown");
-    let (rows, _) = draw(&a);
-    click(&mut a, at(&rows, "q close"));
-    assert_eq!(a.overlay, Overlay::None);
 }

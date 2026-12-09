@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
-use crate::agent::api::ApiAdapter;
 use crate::agent::claude::{ClaudeAdapter, is_installed};
 use crate::agent::codex::CodexAdapter;
 use crate::agent::{AgentAdapter, SessionInfo};
@@ -45,7 +44,7 @@ pub fn discover_agent(
     };
     let installed = |bin: &str| found || is_installed(bin);
     let model = |role| cfg.model(role).map_err(|e| format!("{e:#}"));
-    let (prepare, second) = (model(Role::Fast)?, model(Role::Second)?);
+    let prepare = model(Role::Fast)?;
     let missing = |what: &str, url: &str| {
         format!(
             "{what} isn't on your PATH. Install it ({url}), pick another agent with `teer setup`, \
@@ -57,7 +56,6 @@ or run with --no-agent to review without change statements."
             let adapter = ClaudeAdapter {
                 untrusted,
                 prepare,
-                second,
                 ..ClaudeAdapter::default()
             };
             if !installed(&adapter.bin) {
@@ -75,7 +73,6 @@ or run with --no-agent to review without change statements."
             let adapter = CodexAdapter {
                 untrusted,
                 prepare,
-                second,
                 ..CodexAdapter::default()
             };
             if !installed(&adapter.bin) {
@@ -84,14 +81,6 @@ or run with --no-agent to review without change statements."
                     "https://developers.openai.com/codex",
                 ));
             }
-            (Arc::new(adapter), Vec::new())
-        }
-        Provider::Api => {
-            let key = cfg.api.key()?;
-            let deep = model(Role::Deep)?;
-            let adapter =
-                ApiAdapter::new(cfg.api.format, &cfg.api.url(), key, prepare, second, deep)
-                    .map_err(|e| format!("{e:#}"))?;
             (Arc::new(adapter), Vec::new())
         }
     };
@@ -113,7 +102,7 @@ or run with --no-agent to review without change statements."
 pub fn detect_provider() -> Option<Provider> {
     [Provider::Claude, Provider::Codex]
         .into_iter()
-        .find(|p| p.program().is_some_and(is_installed))
+        .find(|p| is_installed(p.program()))
 }
 
 /// Resolve `--session <id>` (a prefix is enough) against the known sessions.
@@ -131,7 +120,6 @@ pub fn session_by_id(id: &str, sessions: &[SessionInfo], repo: &Path) -> Session
 }
 
 /// Prepare every unit that still needs the agent, waiting for all of them.
-/// No second opinion here: `--json` output stays what it was.
 pub async fn prepare_all(
     review: &mut Review,
     adapter: Arc<dyn AgentAdapter>,
@@ -148,7 +136,6 @@ pub async fn prepare_all(
         session,
         todo,
         concurrency,
-        false,
         Arc::new(review.brief()),
         tx,
     ));
@@ -199,7 +186,7 @@ pub fn pr_base_ref(repo: &Path) -> Option<String> {
     if !crate::pr::valid_branch_name(&name) {
         return None;
     }
-    let remote = crate::pr_list::target_repo(repo).ok().map(|r| r.remote);
+    let remote = crate::pr::target_repo(repo).ok().map(|r| r.remote);
     remote
         .map(|r| format!("{r}/{name}"))
         .into_iter()
@@ -228,64 +215,43 @@ pub fn writer_session(review: &Review) -> Option<SessionInfo> {
 
 /// A review ready to show: the review, the agent found (or why there is
 /// none), the session asked for (`--session`, or the Claude Code session
-/// that wrote the changes), the config and the keys, and the SARIF files
-/// (`--sarif`) every re-run reads again.
+/// that wrote the changes), the config and the keys.
 pub struct Launch {
     pub review: Review,
     pub agent: std::result::Result<Agent, String>,
     pub session_arg: Option<String>,
     pub cfg: Config,
     pub keymap: crate::keymap::Keymap,
-    pub sarif: Vec<PathBuf>,
-    /// The mode named at start (`teer security`); `None` goes by the mode
-    /// kept with the review, else the config's, else what is reviewed.
-    pub mode: Option<crate::mode::Mode>,
 }
 
 /// A review begun: the app on its first screen, the runtime that carries
-/// out its effects, the channel their answers come back on, the effects
-/// to carry out first, and the lock that keeps the review open here only
-/// (dropped after the last save).
+/// out its effects, the channel their answers come back on, and the
+/// effects to carry out first.
 pub struct Begun {
     pub app: crate::session::App,
     pub runtime: crate::session::Runtime,
     pub events: tokio::sync::mpsc::UnboundedReceiver<crate::session::AppEvent>,
     pub initial: Vec<crate::session::Effect>,
-    pub lock: crate::review::store::Lock,
-}
-
-/// The mode `review` opens in: the one the reviewer chose for it (at
-/// start or with `<space>m`), else the config's, else `review`.
-pub fn mode_for(review: &Review, cfg: &Config) -> crate::mode::Mode {
-    review
-        .mode
-        .or(cfg.mode)
-        .unwrap_or_else(|| crate::mode::Mode::for_review(review))
 }
 
 /// Begin `l` as every front end does: the app on the queue, started with
 /// the agent and the session (a fresh one in the repo when none was asked
-/// for), and the runtime with the configured editor. `by` names the front
-/// end for the lock: a review open elsewhere (`teer` in a terminal,
-/// Teer.app) isn't begun again.
-pub fn begin(l: Launch, by: &str) -> Result<Begun> {
-    let lock = crate::review::store::lock(&l.review, by)
-        .map_err(|held| anyhow::anyhow!("this review is open in {held}: leave it there first"))?;
+/// for), and the runtime with the configured editor. With `server`, the
+/// app is a client of the teer server there
+/// ([`crate::session::link`]): the review is every client's, and what only
+/// this screen has of it comes back from its own copy. Without, the app
+/// works alone and saves the review itself.
+pub fn begin(mut l: Launch, server: Option<crate::client::Endpoint>) -> Result<Begun> {
+    if server.is_some() {
+        crate::session::own::restore(&mut l.review);
+    }
     let base = (l.review.head != git::WORKTREE).then(|| l.review.base.clone());
     let build = crate::review::BuildOptions {
         base,
         languages: l.cfg.languages.clone(),
-        sarif: l.sarif,
     };
     let editor = l.cfg.editor()?;
-    let mut review = l.review;
-    // A mode named at start is the reviewer's choice: kept with the review.
-    if l.mode.is_some() {
-        review.mode = l.mode;
-    }
-    let mode = mode_for(&review, &l.cfg);
-    let mut app = crate::session::App::new(review, l.cfg, l.keymap);
-    app.set_mode(mode);
+    let mut app = crate::session::App::new(l.review, l.cfg, l.keymap);
     let repo = app.review.repo_root.clone();
     let (adapter, sessions, note) = match l.agent {
         Ok(a) => (Some(a.adapter), a.sessions, None),
@@ -302,11 +268,12 @@ pub fn begin(l: Launch, by: &str) -> Result<Begun> {
         }
         None => SessionRef::fresh(app.cfg.provider().name(), repo),
     };
+    let (tx, events) = tokio::sync::mpsc::unbounded_channel();
+    app.link = server.map(|ep| crate::session::link::Link::attach(ep, &app.review, tx.clone()));
     let initial = app.start(adapter.is_some(), note, sessions, Some(session));
     if let Some(b) = app.review.pr.as_ref().and_then(|p| p.base_assumed.clone()) {
         app.status = format!("base assumed: {} (PR has conflicts)", sanitize(&b));
     }
-    let (tx, events) = tokio::sync::mpsc::unbounded_channel();
     let runtime = crate::session::Runtime {
         adapter,
         tx,
@@ -321,111 +288,6 @@ pub fn begin(l: Launch, by: &str) -> Result<Begun> {
         runtime,
         events,
         initial,
-        lock,
-    })
-}
-
-/// What to review.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum What {
-    /// The repository's uncommitted changes, or with none its branch since
-    /// its base; `base` picks the base (`--base`).
-    Repo { base: Option<String> },
-    /// A pull request of the repository: its URL or number.
-    Pr(String),
-}
-
-/// What [`open`] found.
-pub enum Opened {
-    /// A review to show, and the pull request's checkout to release once
-    /// it is over.
-    Review {
-        launch: Box<Launch>,
-        worktree: Option<crate::pr::PrWorktree>,
-    },
-    /// Nothing to review, and why.
-    Nothing(String),
-}
-
-/// Open `what` in the repository at `cwd` as plain `teer` does, without
-/// asking anything: build the review (a pull request is fetched and
-/// checked out first), restore earlier decisions and find the agent
-/// (`no_agent`: none). Blocks on git, gh and the agent's sessions.
-pub fn open(cwd: &Path, what: &What, mut cfg: Config, no_agent: bool) -> Result<Opened> {
-    let keymap = cfg
-        .keymap()
-        .map(|(k, _)| k)
-        .context("invalid [keys] in the config")?;
-    cfg.editor()?;
-    if !no_agent {
-        cfg.prepare_model()?;
-        cfg.second_model()?;
-    }
-    let (review, worktree) = match what {
-        What::Repo { base } => {
-            let repo = git::repo_root(cwd)?;
-            let target = git::detect(&repo, base.as_deref(), || pr_base_ref(&repo))?;
-            if let git::Target::Nothing { on } = &target {
-                return Ok(Opened::Nothing(nothing_to_review(on)));
-            }
-            let opts = crate::review::BuildOptions {
-                base: target.base().map(String::from),
-                languages: cfg.languages.clone(),
-                ..Default::default()
-            };
-            let mut review = crate::review::build_review(cwd, &opts)?;
-            if let git::Target::Branch { head, base } = &target {
-                review.branch = Some(crate::review::model::BranchNames {
-                    head: head.clone(),
-                    base: base.clone(),
-                });
-            }
-            crate::review::store::restore(&mut review);
-            (review, None)
-        }
-        What::Pr(input) => {
-            let url = pr_url(cwd, input)?;
-            let s = crate::pr::prepare(cwd, &url, cfg.languages.clone())?;
-            (s.review, Some(s.worktree))
-        }
-    };
-    if review.files.is_empty() && review.skipped.is_empty() {
-        return Ok(Opened::Nothing(nothing_to_show(&review)));
-    }
-    let repo = review.repo_root.clone();
-    let is_pr = review.pr.is_some();
-    let mut agent = if no_agent {
-        Err(crate::session::app::NO_AGENT.to_string())
-    } else {
-        discover_agent(&repo, is_pr, &cfg)
-    };
-    if let Ok(a) = &agent {
-        // Labels and session names follow the agent found.
-        cfg.provider = Some(a.provider);
-    }
-    let session_arg = match &mut agent {
-        Ok(a) if a.provider == Provider::Claude && !is_pr => writer_session(&review).map(|found| {
-            let id = found.id.clone();
-            if !a.sessions.iter().any(|s| s.id == id) {
-                a.sessions.push(found);
-            }
-            id
-        }),
-        _ => None,
-    };
-    Ok(Opened::Review {
-        launch: Box::new(Launch {
-            review,
-            agent,
-            session_arg,
-            cfg,
-            keymap,
-            // Teer.app opens a review without other tools' SARIF files; a
-            // PR's code-scanning alerts come along all the same.
-            sarif: Vec::new(),
-            mode: None,
-        }),
-        worktree,
     })
 }
 

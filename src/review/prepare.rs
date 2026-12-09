@@ -1,7 +1,5 @@
 //! Preparing a review: ask the agent about each changed unit, a few
-//! requests at a time, validating every claim as it arrives. With a second
-//! opinion on, each batch that got statements then goes to the second model,
-//! which checks them (see `SecondOpinion`).
+//! requests at a time, validating every claim as it arrives.
 
 use std::sync::Arc;
 
@@ -9,11 +7,11 @@ use futures::StreamExt;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::intent::Brief;
-use super::model::{Change, Cost, SecondOpinion, SessionRef, Unit, Unmentioned};
+use super::model::{Change, Cost, SessionRef, Unit, Unmentioned};
 use super::prompts;
 use super::validate::{
-    Dropped, log_dropped, validate_changes, validate_cost, validate_second, validate_summary,
-    validate_suspects, validate_unmentioned,
+    Dropped, log_dropped, validate_changes, validate_cost, validate_explain, validate_summary,
+    validate_unmentioned,
 };
 use crate::agent::AgentAdapter;
 use crate::git::ChangedFile;
@@ -30,26 +28,18 @@ pub enum PrepareEvent {
         fingerprint: String,
         changes: Vec<Change>,
         summary: Option<String>,
+        /// The unit in a glance (`Unit::explain`).
+        explain: Option<String>,
         /// Undoing it would be costly, with the lines that show it.
         cost: Option<Cost>,
         /// A change the commit messages and the PR description don't mention.
         unmentioned: Option<Unmentioned>,
-        /// Possible security risks, with the lines that show each.
-        suspects: Vec<crate::security::Suspect>,
         dropped: Vec<Dropped>,
-        /// A second opinion on these statements follows.
-        checking: bool,
     },
     Failed {
         id: String,
         fingerprint: String,
         error: String,
-    },
-    /// The second model's check of a unit described earlier, or why there is none.
-    Second {
-        id: String,
-        fingerprint: String,
-        opinion: Result<SecondOpinion, String>,
     },
 }
 
@@ -95,7 +85,6 @@ async fn run_batch(
     adapter: Arc<dyn AgentAdapter>,
     session: SessionRef,
     units: Vec<(Unit, ChangedFile)>,
-    second: bool,
     brief: Arc<Brief>,
     tx: UnboundedSender<PrepareEvent>,
 ) {
@@ -123,8 +112,7 @@ async fn run_batch(
         }
     };
     let items = answer["units"].as_array().cloned().unwrap_or_default();
-    let mut described: Vec<(Unit, ChangedFile)> = Vec::new();
-    for (u, f) in &units {
+    for (u, _) in &units {
         let Some(item) = items
             .iter()
             .find(|i| i["id"].as_str() == Some(u.id.as_str()))
@@ -146,90 +134,30 @@ async fn run_batch(
             (None, None)
         };
         dropped.extend(gap_dropped);
-        let (suspects, suspects_dropped) = validate_suspects(u, &item["risks"]);
-        dropped.extend(suspects_dropped);
         log_dropped("claim for", &dropped);
         let summary = validate_summary(&item["summary"]);
-        let checking = second && !changes.is_empty();
-        if checking {
-            let mut u = u.clone();
-            u.changes = changes.clone();
-            u.summary = summary.clone();
-            described.push((u, f.clone()));
-        }
+        let explain = validate_explain(&item["explain"]);
         let _ = tx.send(PrepareEvent::Ready {
             id: u.id.clone(),
             fingerprint: u.fingerprint.clone(),
             changes,
             summary,
+            explain,
             cost,
             unmentioned,
-            suspects,
             dropped,
-            checking,
-        });
-    }
-    if !described.is_empty() {
-        second_opinions(adapter, session, described, tx).await;
-    }
-}
-
-/// Ask the second model about `units` (described already: their `changes`
-/// are the statements it checks) in one request, one event per unit.
-pub async fn second_opinions(
-    adapter: Arc<dyn AgentAdapter>,
-    session: SessionRef,
-    units: Vec<(Unit, ChangedFile)>,
-    tx: UnboundedSender<PrepareEvent>,
-) {
-    let refs: Vec<(&Unit, &ChangedFile)> = units.iter().map(|(u, f)| (u, f)).collect();
-    let prompt = prompts::second_prompt(&refs);
-    let answer = adapter
-        .ask_second(&session, &prompt, &prompts::second_schema())
-        .await;
-    let items = match answer {
-        Ok(a) => a["units"].as_array().cloned().unwrap_or_default(),
-        Err(e) => {
-            for (u, _) in &units {
-                let _ = tx.send(PrepareEvent::Second {
-                    id: u.id.clone(),
-                    fingerprint: u.fingerprint.clone(),
-                    opinion: Err(format!("{e:#}")),
-                });
-            }
-            return;
-        }
-    };
-    for (u, _) in &units {
-        let opinion = match items
-            .iter()
-            .find(|i| i["id"].as_str() == Some(u.id.as_str()))
-        {
-            Some(item) => {
-                let (opinion, dropped) = validate_second(u, item);
-                log_dropped("claim for", &dropped);
-                Ok(opinion)
-            }
-            None => Err("the second model returned nothing for this unit".into()),
-        };
-        let _ = tx.send(PrepareEvent::Second {
-            id: u.id.clone(),
-            fingerprint: u.fingerprint.clone(),
-            opinion,
         });
     }
 }
 
 /// Prepare `units`, sending one event per unit as soon as its batch is
-/// done, and with `second`, one more per described unit once the second
-/// model has checked it. `brief` is what the author said the change is for
+/// done. `brief` is what the author said the change is for
 /// (`Review::brief`): the agent may then name a change they don't mention.
 pub async fn prepare(
     adapter: Arc<dyn AgentAdapter>,
     session: SessionRef,
     units: Vec<(Unit, ChangedFile)>,
     concurrency: usize,
-    second: bool,
     brief: Arc<Brief>,
     tx: UnboundedSender<PrepareEvent>,
 ) {
@@ -240,7 +168,6 @@ pub async fn prepare(
             adapter.clone(),
             session.clone(),
             batch,
-            second,
             brief.clone(),
             tx.clone(),
         )

@@ -1,14 +1,12 @@
 //! Agent adapters. teer talks to what prepares its reviews only through
-//! [`AgentAdapter`]: Claude Code, Codex, or a model API (see
+//! [`AgentAdapter`]: Claude Code or Codex (see
 //! [`crate::config::Provider`]).
 
-pub mod api;
 pub mod claude;
 pub mod codex;
 pub mod commands;
 pub mod live;
 pub mod mock;
-pub mod repo_tools;
 pub mod schema;
 pub mod sessions;
 pub mod ste;
@@ -87,16 +85,5 @@ pub trait AgentAdapter: Send + Sync {
     /// preparation model. Adapters without that split ask as usual.
     async fn ask_prepare(&self, s: &SessionRef, prompt: &str, schema: &Value) -> Result<Value> {
         self.ask_structured(s, prompt, schema).await
-    }
-    /// Writing a Behavior probe: a unit view question without the web,
-    /// given longer, since the agent may have to read a lot of a big repository.
-    async fn ask_probe(&self, s: &SessionRef, prompt: &str, schema: &Value) -> Result<Value> {
-        self.ask_dive(s, prompt, schema, false).await
-    }
-    /// A second opinion on units already described: like [`Self::ask_prepare`]
-    /// (fresh, no tools, the code in the prompt), on the second model, so the
-    /// check doesn't come from the model that wrote the description.
-    async fn ask_second(&self, s: &SessionRef, prompt: &str, schema: &Value) -> Result<Value> {
-        self.ask_prepare(s, prompt, schema).await
     }
 }

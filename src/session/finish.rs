@@ -1,43 +1,36 @@
 //! The `:w` sheet (v2 Phase 6): one default next step for the decisions
 //! made, its alternatives, and the notes. It replaces the all-reviewed
-//! popup, the commit and post confirmations, and the notes view's ways out
-//! of teer, on every screen.
+//! popup and the commit and post confirmations, on every screen.
 //!
 //! | Reviewing | State | Default step (`⏎`) | Alternatives (`j`/`k`) |
 //! | --- | --- | --- | --- |
-//! | your changes | something flagged | send the notes to your agent | yank the notes, commit anyway |
-//! | your changes | all accepted | commit (the agent drafts the message) | yank the notes |
-//! | a branch | something flagged | send the notes to your agent | yank the notes |
-//! | a branch | all accepted | done (leave teer) | yank the notes |
-//! | a pull request | something flagged | request changes (notes inline, a summary) | comment only, yank the notes |
-//! | a pull request | all accepted | approve | approve with a comment, yank the notes |
+//! | your changes | something flagged | send the flagged units to your agent | done, commit anyway |
+//! | your changes | all accepted | commit (the agent drafts the message) | |
+//! | a branch | something flagged | send the flagged units to your agent | done |
+//! | a branch | all accepted | done (leave teer) | |
+//! | a pull request | something flagged | request changes (notes inline, a summary) | comment only |
+//! | a pull request | all accepted | approve | approve with a comment |
 //!
-//! With units still pending, the sheet says how many first, "keep
-//! reviewing" is the default step, and the others ask before they run.
+//! Sending does what `<space>M` does from the queue (see [`super::flow`]):
+//! it is offered while that key would send something, so not after the
+//! last fix round ([`App::finish_hint`] says that in one line) and not
+//! while the agent has a round. With units still pending, the sheet says
+//! how many first, "keep reviewing" is the default step, and the steps
+//! that end the review ask before they run.
 //! A commit or a post that went through ends teer with one line saying so.
 
 use std::cell::Cell;
 
-use super::app::{App, DraftState, Effect, Overlay, Screen, typed, units};
+use super::app::{App, DraftState, Effect, Overlay, typed, units};
 use crate::approve::{self, EditOutcome, Verdict};
 use crate::commit::{self, Branch};
-use crate::config::Provider;
+use crate::fix::HunkState;
 use crate::keymap::{Action, Edit, Key, Sheet};
-use crate::review::model::{Decision, PrInfo};
+use crate::review::model::{Decision, PrInfo, Unit};
 use crate::util::sanitize;
 
-/// `1 insert`, `3 inserts`.
-fn inserts(n: usize) -> String {
-    units_of(n, "insert")
-}
-
-/// `1 file`, `2 files`.
-fn units_of(n: usize, word: &str) -> String {
-    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
-}
-
 /// What the review is of, as the sheet tells its rows apart.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reviewing {
     /// Uncommitted changes (plain `teer` on a dirty tree): they can be
     /// committed.
@@ -49,21 +42,16 @@ pub enum Reviewing {
 }
 
 /// A next step the sheet offers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
-    /// Write the inserts marked to add to the working tree (improve mode),
-    /// then ask whether to check the change again.
-    PutInserts,
     /// Close the sheet on the first pending unit.
     KeepReviewing,
-    /// Hand the notes to Claude Code or Codex; with the model API, copy
-    /// them for the reviewer to paste into their agent.
-    SendNotes,
-    /// Copy the notes as Markdown, each with its diff.
-    Yank,
+    /// Close the sheet and send the flagged units to the reviewer's agent,
+    /// as `<space>M` does from the queue.
+    SendFlagged,
     /// Commit the reviewed files ("commit anyway" with units flagged).
     Commit,
-    /// Leave teer: a branch reviewed, everything accepted.
+    /// Leave teer: nothing to commit from here, or units are flagged.
     Done,
     /// Post the notes as inline comments and a summary, requesting changes.
     RequestChanges,
@@ -86,13 +74,10 @@ impl Step {
     }
 
     /// The verb on the `⏎` hint.
-    pub fn verb(self, api: bool) -> &'static str {
+    pub fn verb(self) -> &'static str {
         match self {
-            Step::PutInserts => "put in",
             Step::KeepReviewing => "keep reviewing",
-            Step::SendNotes if api => "copy",
-            Step::SendNotes => "send",
-            Step::Yank => "yank",
+            Step::SendFlagged => "send",
             Step::Commit => "commit",
             Step::Done => "done",
             Step::RequestChanges => "request changes",
@@ -158,28 +143,31 @@ impl App {
     pub fn finish_steps(&self) -> Vec<Step> {
         let (_, flagged, pending) = self.decision_counts();
         let mut steps = Vec::new();
-        // Inserts marked to add: the default, pending units or not. On a
-        // pull request they go as suggestions with the post.
-        if self.reviewing() != Reviewing::Pr && !self.picks().is_empty() {
-            steps.push(Step::PutInserts);
-        }
         if pending > 0 {
             steps.push(Step::KeepReviewing);
         }
+        if self.flagged_to_send() > 0 {
+            steps.push(Step::SendFlagged);
+        }
         let flagged = flagged > 0;
         steps.extend(match self.reviewing() {
-            Reviewing::Pr if flagged => {
-                vec![Step::RequestChanges, Step::CommentOnly, Step::Yank]
-            }
-            Reviewing::Pr => vec![Step::Approve, Step::ApproveWithComment, Step::Yank],
-            Reviewing::Changes if flagged && self.can_commit() => {
-                vec![Step::SendNotes, Step::Yank, Step::Commit]
-            }
-            Reviewing::Changes if self.can_commit() => vec![Step::Commit, Step::Yank],
-            _ if flagged => vec![Step::SendNotes, Step::Yank],
-            _ => vec![Step::Done, Step::Yank],
+            Reviewing::Pr if flagged => vec![Step::RequestChanges, Step::CommentOnly],
+            Reviewing::Pr => vec![Step::Approve, Step::ApproveWithComment],
+            Reviewing::Changes if flagged && self.can_commit() => vec![Step::Done, Step::Commit],
+            Reviewing::Changes if self.can_commit() => vec![Step::Commit],
+            _ => vec![Step::Done],
         });
         steps
+    }
+
+    /// What the sheet says in one line while units are flagged and the
+    /// fix rounds are used up: why it does not offer to send them.
+    pub fn finish_hint(&self) -> Option<String> {
+        let flagged = self.decision_counts().1 > 0;
+        let max = self.cfg.flow.max_rounds;
+        let sends = self.review.pr.is_none() && !self.review.flow.fixing;
+        (flagged && sends && self.review.flow.round >= max)
+            .then(|| format!("{max} fix rounds are done: what is flagged is left to you"))
     }
 
     /// The step under the sheet's cursor, while the sheet is open.
@@ -195,16 +183,11 @@ impl App {
     pub fn step_label(&self, s: Step) -> String {
         let n = self.review.pr.as_ref().map_or(0, |p| p.number);
         match s {
-            Step::PutInserts => format!("put {} in", inserts(self.picked_count())),
             Step::KeepReviewing => "keep reviewing".into(),
-            Step::SendNotes => match self.cfg.provider() {
-                Provider::Api => "copy the notes for your agent and wait for the changes".into(),
-                cli => format!("send the notes to {}", cli.title()),
-            },
-            Step::Yank if self.waits_for_fixes() => {
-                "yank the notes and wait for the changes".into()
-            }
-            Step::Yank => "yank the notes".into(),
+            Step::SendFlagged => format!(
+                "send {} to your agent",
+                super::flow::flagged(self.flagged_to_send())
+            ),
             Step::Commit if self.decision_counts().1 > 0 => "commit anyway".into(),
             Step::Commit => "commit".into(),
             Step::Done => "done".into(),
@@ -219,72 +202,19 @@ impl App {
     /// the posts, whose details show what they will send instead.
     pub fn step_text(&self, step: Step) -> Option<String> {
         let k = |a: Action| self.keys.label(a);
-        // What waiting for copied notes' changes does.
-        let wait = || {
-            format!(
-                "Then teer waits, the queue on show: once the files have changed and stayed the \
-same for {} s, it re-runs the review on what changed. {} stops waiting; {} re-runs later.",
-                self.cfg.fix_loop.quiet_seconds,
-                k(Action::ViewClose),
-                k(Action::ReviewRerun)
-            )
-        };
         Some(match step {
-            Step::PutInserts => {
-                let picks = self.picks();
-                let files: std::collections::BTreeSet<&std::path::Path> = picks
-                    .iter()
-                    .flat_map(|(id, hunks)| {
-                        let u = self.review.unit(id);
-                        hunks.iter().filter_map(move |&i| {
-                            super::improve::inserts_of(u?)?
-                                .hunks
-                                .get(i)
-                                .map(|h| h.file.as_path())
-                        })
-                    })
-                    .collect();
-                format!(
-                    "Writes the {} marked to add into {}, each found again on disk first: a unit's \
-inserts stay out when one of them isn't there once. Then teer asks whether to check the change \
-again; it doesn't re-run on its own.",
-                    inserts(self.picked_count()),
-                    units_of(files.len(), "file")
-                )
-            }
             Step::KeepReviewing => format!(
                 "Goes to the first pending unit. {} comes back here.",
                 k(Action::FinishOpen)
             ),
-            Step::SendNotes => match self.cfg.provider() {
-                Provider::Api => format!(
-                    "teer can't hand notes to the model API: this copies them, with what to do, \
-for you to paste into your agent. {}",
-                    wait()
-                ),
-                cli => {
-                    let session = self
-                        .review
-                        .agent_session
-                        .as_ref()
-                        .filter(|s| !s.is_fresh() && cli == Provider::Claude)
-                        .map(|s| {
-                            let id: String = s.id.chars().take(8).collect();
-                            format!(", in a fork of session {}", sanitize(&id))
-                        })
-                        .unwrap_or_default();
-                    format!(
-                        "Opens {} with the notes as its first message{session}. When you quit it, \
-teer re-runs the review on what it changed.",
-                        cli.title(),
-                    )
-                }
-            },
-            Step::Yank if self.waits_for_fixes() => format!(
-                "Copies the notes as Markdown, each with its diff, for your agent. {}",
-                wait()
-            ),
-            Step::Yank => "Copies the notes as Markdown, each with its diff.".into(),
+            Step::SendFlagged => {
+                "Closes this sheet and sends each flagged unit with its findings, \
+your note and its proposed change. teer waits for the changes, then reviews them again."
+                    .into()
+            }
+            Step::Done if self.decision_counts().1 > 0 => {
+                "Leaves teer; the review is saved, what is flagged with it.".into()
+            }
             Step::Done => "Everything is accepted, and a branch has nothing to commit. Leaves \
 teer; the review is saved."
                 .into(),
@@ -317,7 +247,8 @@ teer; the review is saved."
     /// (the sheet's own keys, [`crate::keymap::Keymap::sheet`]), and the
     /// rest are actions ([`App::panel_action`]): `j`/`k` pick a step, `n`
     /// goes to the first pending unit, `i` edits the message or summary,
-    /// `y` copies the notes, the scroll keys scroll, `h`/`q` close.
+    /// `<space>M` closes the sheet and sends what is flagged, the scroll
+    /// keys scroll, `h`/`q` close.
     pub(crate) fn finish_key(&mut self, k: Key) -> Vec<Effect> {
         let Overlay::Finish { sel } = self.overlay else {
             return Vec::new();
@@ -369,7 +300,10 @@ teer; the review is saved."
             Action::MoveLast => last,
             Action::MoveNextPending => return self.keep_reviewing(),
             Action::NoteEdit => return self.edit_finish_text(step),
-            Action::FinishYank => return self.yank_and_wait(),
+            Action::SendFlagged => {
+                self.overlay = Overlay::None;
+                return self.send_flagged();
+            }
             Action::ScrollHalfDown | Action::ScrollPageDown => {
                 self.scroll_finish(8);
                 sel
@@ -455,9 +389,10 @@ teer; the review is saved."
     }
 
     /// `⏎` on `step`: with units still pending, ask first (keeping on
-    /// reviewing doesn't).
+    /// reviewing and sending what is flagged don't: neither ends the
+    /// review).
     fn ask_step(&mut self, step: Step) -> Vec<Effect> {
-        let decides = !matches!(step, Step::KeepReviewing | Step::PutInserts);
+        let decides = !matches!(step, Step::KeepReviewing | Step::SendFlagged);
         if decides && self.decision_counts().2 > 0 {
             self.finish.confirm = Some(step);
             return Vec::new();
@@ -467,15 +402,10 @@ teer; the review is saved."
 
     fn run_step(&mut self, step: Step) -> Vec<Effect> {
         match step {
-            Step::PutInserts => self.put_inserts(),
             Step::KeepReviewing => self.keep_reviewing(),
-            Step::SendNotes => self.send_notes(),
-            Step::Yank => {
-                let effects = self.yank_and_wait();
-                if !effects.is_empty() {
-                    self.overlay = Overlay::None;
-                }
-                effects
+            Step::SendFlagged => {
+                self.overlay = Overlay::None;
+                self.send_flagged()
             }
             Step::Commit => self.commit_now(),
             Step::Done => self.finish_done(),
@@ -485,8 +415,7 @@ teer; the review is saved."
         }
     }
 
-    /// Close the sheet on the first pending unit, in list order: in the
-    /// unit view when that is open, else in the list.
+    /// Close the sheet on the first pending unit, in list order.
     fn keep_reviewing(&mut self) -> Vec<Effect> {
         let Some(pos) = self
             .order
@@ -497,103 +426,10 @@ teer; the review is saved."
             return Vec::new();
         };
         self.overlay = Overlay::None;
-        let id = self.review.units[self.order[pos]].id.clone();
-        match self.screen {
-            Screen::Unit | Screen::Flagged => self.open_unit(id),
-            Screen::Queue => self.move_sel(pos),
-        }
+        self.move_sel(pos)
     }
 
-    /// `y`: the notes as Markdown on the clipboard, each with its diff.
-    pub(crate) fn yank_notes(&mut self) -> Vec<Effect> {
-        let listed = crate::notes::listed(&self.review);
-        if listed.is_empty() {
-            self.status = "No notes to copy yet.".into();
-            return Vec::new();
-        }
-        let what = format!("{} as Markdown", crate::notes::count(&listed));
-        vec![Effect::Copy {
-            text: crate::notes::markdown(&self.review),
-            what,
-        }]
-    }
-
-    /// Copying the notes from the sheet hands them to an agent teer doesn't
-    /// run, to fix what they say: your changes or your branch with something
-    /// flagged (Phase 7). A pull request's fixes come as a push (`:e`
-    /// fetches them).
-    pub fn waits_for_fixes(&self) -> bool {
-        self.reviewing() != Reviewing::Pr && self.decision_counts().1 > 0
-    }
-
-    /// `y` on the sheet, or its "yank" step: copy the notes; when they are
-    /// for fixing ([`App::waits_for_fixes`]), close the sheet and wait for
-    /// the changes on the queue ([`App::start_waiting`]). teer stays open.
-    fn yank_and_wait(&mut self) -> Vec<Effect> {
-        let effects = self.yank_notes();
-        if !effects.is_empty() && self.waits_for_fixes() {
-            self.start_waiting(crate::notes::listed(&self.review).len());
-        }
-        effects
-    }
-
-    /// Send the notes to the agent CLI; the model API has no session to take
-    /// them, so they go on the clipboard with what to do with them, and teer
-    /// waits for the changes (Q11).
-    fn send_notes(&mut self) -> Vec<Effect> {
-        let listed = crate::notes::listed(&self.review);
-        if listed.is_empty() {
-            self.status = format!(
-                "No notes to send yet: {} on a unit writes one.",
-                self.keys.label(Action::NoteEdit)
-            );
-            return Vec::new();
-        }
-        if self.cfg.provider().program().is_none() {
-            self.overlay = Overlay::None;
-            let n = listed.len();
-            let copy = Effect::Copy {
-                text: crate::notes::agent_prompt(&self.review),
-                what: format!(
-                    "{} for your agent (teer can't hand them to the model API)",
-                    crate::notes::count(&listed)
-                ),
-            };
-            if self.waits_for_fixes() {
-                self.start_waiting(n);
-            }
-            return vec![copy];
-        }
-        self.notes_to_agent()
-    }
-
-    /// Hand the notes to the agent CLI in the repository, as the first
-    /// message of a session: a fork of the review's Claude Code session when
-    /// there is one. Never for a pull request: its code is untrusted, and
-    /// the session could change files and run commands. When the agent
-    /// exits, the review re-runs on its own ([`App::agent_returned`]).
-    fn notes_to_agent(&mut self) -> Vec<Effect> {
-        if self.review.pr.is_some() {
-            return Vec::new();
-        }
-        let cli = self.cfg.provider();
-        let prompt = crate::notes::agent_prompt(&self.review);
-        // Only Claude Code has sessions to fork.
-        let session = (self.review.agent_session.as_ref())
-            .filter(|s| !s.is_fresh() && cli == Provider::Claude);
-        // Claude Code finds a session by the directory it was started in.
-        let cwd = session.map_or(self.review.repo_root.clone(), |s| s.cwd.clone());
-        let resume = session.map(|s| s.id.clone());
-        self.overlay = Overlay::None;
-        vec![Effect::OpenAgent {
-            cli,
-            cwd,
-            prompt,
-            resume,
-        }]
-    }
-
-    /// "Done": a branch review needs nothing more; leave teer.
+    /// "Done": leave teer.
     fn finish_done(&mut self) -> Vec<Effect> {
         self.overlay = Overlay::None;
         let (accepted, _, pending) = self.decision_counts();
@@ -913,4 +749,27 @@ pub fn head_check(pr: &PrInfo) -> String {
         sanitize(&pr.repo),
         sanitize(&head)
     )
+}
+
+// ---- The notes overview ------------------------------------------------------
+
+/// What the sheet says about `u`'s proposals, on one line, without the
+/// bar: `change proposed: 2 hunks`, `change proposed: 1 suggested`, or
+/// both. `None` when every hunk is in the code, or it has none.
+pub fn proposal_line(u: &Unit) -> Option<String> {
+    let hunks = crate::notes::unapplied(u);
+    let suggested = hunks
+        .iter()
+        .filter(|h| h.state == HunkState::Suggested)
+        .count();
+    let open = hunks.len() - suggested;
+    let what = match (open, suggested) {
+        (0, 0) => None,
+        (1, 0) => Some("1 hunk".to_string()),
+        (n, 0) => Some(format!("{n} hunks")),
+        (0, s) => Some(format!("{s} suggested")),
+        (1, s) => Some(format!("1 hunk, {s} suggested")),
+        (n, s) => Some(format!("{n} hunks, {s} suggested")),
+    };
+    what.map(|what| format!("change proposed: {what}"))
 }

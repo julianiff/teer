@@ -27,7 +27,7 @@ pub const CONTEXT: usize = 2;
 pub const NOTE_CONTEXT: usize = 2;
 const TAB: &str = "    ";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Context,
     Removed,

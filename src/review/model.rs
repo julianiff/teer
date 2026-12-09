@@ -95,7 +95,7 @@ pub struct Review {
     pub skipped: Vec<SkippedFile>,
     #[serde(default)]
     pub graph: GraphData,
-    /// Set when this reviews a pull request (`teer pr`): the review is then
+    /// Set when this reviews a pull request (`teer <url>`): the review is then
     /// stored under the PR, not under the repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr: Option<PrInfo>,
@@ -111,7 +111,7 @@ pub struct Review {
     /// one: this teer writes no other.
     #[serde(default, serialize_with = "super::store::current_version")]
     pub version: u32,
-    /// Undo and redo of decisions.
+    /// Undo of decisions.
     #[serde(default, skip_serializing_if = "super::history::History::is_empty")]
     pub history: super::history::History,
     /// The branch and base names of a branch review, as its header says
@@ -122,11 +122,14 @@ pub struct Review {
     /// where it was left (Phase 4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
-    /// The mode the reviewer chose (`teer security`, `<space>m`), so the
-    /// review resumes in it; `None` goes by what is reviewed (see
-    /// [`crate::mode::Mode::for_review`]).
+    /// The severity the reviewer set (`zp`), so the review resumes with
+    /// it; `None` lists everything (see [`crate::severity`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<crate::mode::Mode>,
+    pub severity: Option<crate::severity::Severity>,
+    /// Where the review is in its flow (`M`): the stage, the fix round,
+    /// what went to the agent last (see [`crate::flow`]).
+    #[serde(default, skip_serializing_if = "crate::flow::Flow::is_fresh")]
+    pub flow: crate::flow::Flow,
 }
 
 /// A question about the code, asked during the review, and the agent's
@@ -292,7 +295,7 @@ pub struct PrInfo {
     pub owner: String,
     pub repo: String,
     pub number: u32,
-    /// The git remote the PR was fetched from (set by `teer pr`).
+    /// The git remote the PR was fetched from (set by `teer <url>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<String>,
     /// The PR head (full commit id) that is being reviewed.
@@ -366,170 +369,24 @@ pub enum AcceptedBy {
     Reviewer,
 }
 
-/// The kinds of question about a unit the unit view asks the agent. "Dive"
+/// The kinds of question about a unit teer asks the agent. "Dive"
 /// names the agent side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum DiveKind {
     /// What should be done about the change, ranked.
     Recommend,
-    /// A second model's check of the unit's description (`Unit::checks`).
-    /// Only a tab: its answer lives in `Checks::second`, not in `Dive::results`.
-    Disagree,
-    /// Which existing tests cover the unit, and dangerous cases none does.
-    Tests,
-    /// How the change can be abused: findings with the path that shows
-    /// each (`security::audit`).
-    Security,
     /// A change the agent proposes, shown as hunks in the unit's text
     /// (`fix::propose`).
     Fix,
-    /// What to add so the unit is better: the inserts improve mode lists,
-    /// a proposal of hunks each with its kind (`fix::propose`,
-    /// `session::improve`). Asked for in that mode only.
-    Improve,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiveResult {
     pub text: String,
     pub sources: Vec<String>,
-    /// The covering tests and the gaps of a Tests answer (`text` holds its note).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub coverage: Option<Coverage>,
-    /// The findings of a Security answer (`text` holds its summary).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audit: Option<crate::security::Audit>,
     /// The hunks of a Fix answer (`text` holds its summary).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal: Option<crate::fix::Proposal>,
-}
-
-/// An existing test that exercises the unit, at lines that exist.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CoveringTest {
-    /// The test's name, as the file has it.
-    pub name: String,
-    pub cite: Cite,
-    /// What it checks, in one sentence.
-    pub checks: String,
-}
-
-/// A case no test covers that could do harm, with the lines that make it so.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Gap {
-    /// The situation, in a few words: "the deactivation times out".
-    pub case: String,
-    /// What could go wrong then.
-    pub danger: String,
-    pub risk: Risk,
-    pub evidence: Vec<Cite>,
-}
-
-/// How a test teer found reaches the unit.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase", tag = "how")]
-pub enum Reach {
-    /// Calls it at `line`.
-    Calls { line: u32 },
-    /// Calls `via` at `line`, which reaches the unit in `hops` calls.
-    Through { via: String, hops: u32, line: u32 },
-    /// Names it (or, for a whole file, sits in a test file named after it)
-    /// without a call teer could match.
-    Names,
-}
-
-/// A test case teer's search of the test files found reaching the unit.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FoundTest {
-    /// As the file has it, with its class, module or `describe` in front.
-    pub name: String,
-    pub cite: Cite,
-    pub reach: Reach,
-}
-
-/// What teer's search of the test files found, before any agent.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TestSearch {
-    /// Nearest first, at most `test_search::MAX_FOUND`.
-    pub tests: Vec<FoundTest>,
-    /// How many it found before the cut.
-    pub total: usize,
-}
-
-/// The Tests panel: the tests teer found, then, once asked, the agent's
-/// reading of them: what covers the unit and what dangerous cases nothing does.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Coverage {
-    /// `None` on answers from before teer searched by itself.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub search: Option<TestSearch>,
-    /// Whether the agent has read them: `covered` and `gaps` are its answer.
-    /// Answers from before the search were the agent's alone.
-    pub judged: bool,
-    #[serde(default)]
-    pub covered: Vec<CoveringTest>,
-    #[serde(default)]
-    pub gaps: Vec<Gap>,
-}
-
-impl Coverage {
-    /// What the search found, before the agent has read it.
-    pub fn found(search: TestSearch) -> Self {
-        Coverage {
-            search: Some(search),
-            judged: false,
-            covered: Vec::new(),
-            gaps: Vec::new(),
-        }
-    }
-}
-
-/// What one run of the probe printed for a case.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase", tag = "kind", content = "text")]
-pub enum Outcome {
-    /// The value it returned, as compact JSON.
-    Value(String),
-    /// What it threw or failed with.
-    Error(String),
-    /// The run never printed this case.
-    Missing,
-}
-
-/// Whether the agent said a case would come out the same after the change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Expect {
-    Same,
-    Different,
-}
-
-/// One input, run on the code before and after the change.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProbeCase {
-    pub name: String,
-    /// The input, as the agent described it.
-    pub input: String,
-    /// The prediction, made before anything ran: what the statement it tests
-    /// implies, or the agent's own view for a case that tests none.
-    pub expect: Expect,
-    pub why: String,
-    pub before: Outcome,
-    pub after: Outcome,
-    /// The change statement (1-based, `Unit::changes`) this case tests; 0 for none.
-    #[serde(default)]
-    pub claim: usize,
-}
-
-impl ProbeCase {
-    pub fn changed(&self) -> bool {
-        self.before != self.after
-    }
-
-    /// The runs disagree with the agent's prediction.
-    pub fn surprise(&self) -> bool {
-        self.changed() != (self.expect == Expect::Different)
-    }
 }
 
 /// Lines `start..=end` of `file` (relative to the repo root), cited by the agent.
@@ -547,81 +404,6 @@ pub struct Cost {
     pub why: String,
     /// The lines that show it.
     pub evidence: Vec<LineRef>,
-}
-
-/// A second model's verdict on one statement of the first description.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Verdict {
-    /// The statement judged, as it read then.
-    pub statement: String,
-    pub agree: bool,
-    pub why: String,
-    pub evidence: Vec<LineRef>,
-}
-
-/// A second, independent model's check of the unit's description.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SecondOpinion {
-    /// Its own risk rating.
-    pub risk: Risk,
-    pub verdicts: Vec<Verdict>,
-    /// Behavior changes the first description left out.
-    pub missed: Vec<Change>,
-}
-
-/// One point where a second opinion disagrees with the first description.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Doubt<'a> {
-    /// It disputes `statement` of the first description, because `why`.
-    Disputes { statement: &'a str, why: &'a str },
-    /// A behavior change of medium risk or more the first description left out.
-    Missed(&'a str),
-    /// It rates the unit `theirs` risk, where the first description had `had`.
-    Risk { theirs: Risk, had: Risk },
-}
-
-impl SecondOpinion {
-    /// Where it disagrees with `first` (the unit's statements), most
-    /// important first; empty when it doesn't.
-    pub fn doubts<'a>(&'a self, first: &[Change]) -> Vec<Doubt<'a>> {
-        let mut out = Vec::new();
-        for v in self.verdicts.iter().filter(|v| !v.agree) {
-            out.push(Doubt::Disputes {
-                statement: &v.statement,
-                why: &v.why,
-            });
-        }
-        for m in self.missed.iter().filter(|m| m.risk >= Risk::Medium) {
-            out.push(Doubt::Missed(&m.statement));
-        }
-        if let Some(had) = first.iter().map(|c| c.risk).max()
-            && (self.risk > had || had as u8 >= self.risk as u8 + 2)
-        {
-            out.push(Doubt::Risk {
-                theirs: self.risk,
-                had,
-            });
-        }
-        out
-    }
-
-    /// [`SecondOpinion::doubts`] in short words, as the Disagreement tab
-    /// lists them.
-    pub fn disagreements(&self, first: &[Change]) -> Vec<String> {
-        self.doubts(first)
-            .into_iter()
-            .map(|d| match d {
-                Doubt::Disputes { statement, why } => format!(
-                    "disputes \"{}\": {why}",
-                    crate::util::truncate(statement, 48)
-                ),
-                Doubt::Missed(statement) => format!("missed: {statement}"),
-                Doubt::Risk { theirs, had } => {
-                    format!("rates it {} risk, not {}", theirs.word(), had.word())
-                }
-            })
-            .collect()
-    }
 }
 
 /// A behavior change the commit messages and the PR description don't
@@ -699,34 +481,19 @@ pub struct Checks {
     /// (the agent's word, with lines).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unmentioned: Option<Unmentioned>,
-    /// Possible security risks the description's model saw in the unit
-    /// (places to look, with lines; see [`crate::security::Suspect`]).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub suspects: Vec<crate::security::Suspect>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub second: Option<SecondOpinion>,
-    /// Why there is no second opinion, when asking for one failed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub second_failed: Option<String>,
-    /// A second opinion is on its way. Not persisted.
-    #[serde(skip)]
-    pub second_pending: bool,
 }
 
 impl Checks {
     pub fn is_empty(&self) -> bool {
-        self.cost.is_none()
-            && self.unmentioned.is_none()
-            && self.suspects.is_empty()
-            && self.second.is_none()
-            && self.second_failed.is_none()
+        self.cost.is_none() && self.unmentioned.is_none()
     }
 }
 
-/// Everything learned about a unit in the unit view: the agent's answers
+/// Everything learned about a unit looked at closer: the agent's answers
 /// and the reviewer's note.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dive {
+    #[serde(deserialize_with = "known_results")]
     pub results: BTreeMap<DiveKind, DiveResult>,
     /// The reviewer's note on the unit's whole change (`m`): for the agent,
     /// the clipboard, or the PR review.
@@ -741,6 +508,28 @@ pub struct Dive {
     /// of the queue, the notes and what finishing sends.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub archived: Vec<ArchivedNote>,
+    /// The findings the reviewer marked (`+` `-`): useful or not, by the
+    /// finding's key ([`super::comments::Comment::key`], a hash of what it
+    /// says). Kept with the unit while its code is the same; a finding
+    /// said in other words has another key, so its mark is gone
+    /// ([`Unit::prune_useful`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub useful: BTreeMap<String, bool>,
+}
+
+/// Reads [`Dive::results`], leaving out an answer this teer has no place
+/// for: one of a kind an older teer asked, or in a form it kept.
+fn known_results<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<DiveKind, DiveResult>, D::Error> {
+    let saved = BTreeMap::<String, serde_json::Value>::deserialize(d)?;
+    Ok(saved
+        .into_iter()
+        .filter_map(|(kind, result)| {
+            let kind = serde_json::from_value(serde_json::Value::String(kind)).ok()?;
+            Some((kind, serde_json::from_value(result).ok()?))
+        })
+        .collect())
 }
 
 /// A note put away when the reviewer accepted the code that changed under
@@ -798,8 +587,8 @@ pub struct Unit {
     #[serde(default)]
     pub accepted_by: Option<AcceptedBy>,
     /// Why it sits at its level beyond the rule that put it there, one short
-    /// sentence each: expensive to undo, a second model disputes it, not
-    /// mentioned in the commits or PR description. Written by
+    /// sentence each: expensive to undo, not mentioned in the commits or
+    /// PR description. Written by
     /// `attention::settle`.
     #[serde(default)]
     pub reasons: Vec<String>,
@@ -807,6 +596,10 @@ pub struct Unit {
     /// routine units instead of their change statements.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// The unit in a glance, from the agent: what it does differently now
+    /// and, when there is one, what to check next ("… Check that …").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explain: Option<String>,
     /// Why a unit has no behavior change, found from the code (no agent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nbc_reason: Option<String>,
@@ -816,11 +609,11 @@ pub struct Unit {
     /// Dive questions currently in flight. Not persisted.
     #[serde(skip)]
     pub dive_pending: BTreeSet<DiveKind>,
-    /// Expensive to undo, and the second opinion.
+    /// Expensive to undo, not mentioned, and possible security risks.
     #[serde(default, skip_serializing_if = "Checks::is_empty")]
     pub checks: Checks,
-    /// Security facts teer found in the change, or imported (see
-    /// `security::facts`). Found again on every build.
+    /// Security facts teer found in the change (see `security::facts`).
+    /// Found again on every build.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub security: Vec<crate::security::Fact>,
     /// Its parameter list measured, for a function or method that is
@@ -907,6 +700,19 @@ impl Unit {
         self.dive.note_on = on.map(String::from);
     }
 
+    /// Forget the marks on findings the unit no longer has: the agent
+    /// described it again in other words.
+    pub fn prune_useful(&mut self) {
+        if self.dive.useful.is_empty() {
+            return;
+        }
+        let keys: BTreeSet<String> = super::comments::comments(self)
+            .into_iter()
+            .map(|c| c.key)
+            .collect();
+        self.dive.useful.retain(|k, _| keys.contains(k));
+    }
+
     pub fn short_name(&self) -> &str {
         self.symbol.rsplit("::").next().unwrap_or(&self.symbol)
     }
@@ -983,6 +789,60 @@ pub struct Change {
     pub risk: Risk,
 }
 
+impl Review {
+    /// Mark finding `finding` of unit `unit_id` (an index into
+    /// [`super::comments::comments`], the order its boxes are drawn in) as
+    /// useful (`Some(true)`), not useful (`Some(false)`) or neither
+    /// (`None`). The mark is one undo step and one line of the log
+    /// ([`crate::useful`]). False, and nothing changes, when there is no
+    /// such finding or it has that mark already.
+    pub fn mark_useful(&mut self, unit_id: &str, finding: usize, mark: Option<bool>) -> bool {
+        let found = self
+            .unit(unit_id)
+            .and_then(|u| super::comments::comments(u).into_iter().nth(finding));
+        let Some(c) = found else {
+            return false;
+        };
+        if !self.set_useful(unit_id, &c.key, mark) {
+            return false;
+        }
+        self.history.record(super::history::Step {
+            marks: vec![super::history::MarkChange {
+                id: unit_id.to_string(),
+                finding: c.key,
+                before: c.useful,
+                after: mark,
+            }],
+            ..Default::default()
+        });
+        true
+    }
+
+    /// Set the mark of the finding with `key` on unit `unit_id`, and log
+    /// it; no undo step (undo itself uses this). False when the unit has
+    /// no such finding (any more) or the mark is `mark` already.
+    pub fn set_useful(&mut self, unit_id: &str, key: &str, mark: Option<bool>) -> bool {
+        let Some(u) = self.unit(unit_id) else {
+            return false;
+        };
+        let found = super::comments::comments(u)
+            .into_iter()
+            .find(|c| c.key == key);
+        let Some(c) = found.filter(|c| c.useful != mark) else {
+            return false;
+        };
+        let entry = crate::useful::Entry::of(self, u, &c, mark);
+        if let Some(u) = self.unit_mut(unit_id) {
+            match mark {
+                Some(m) => u.dive.useful.insert(key.to_string(), m),
+                None => u.dive.useful.remove(key),
+            };
+        }
+        crate::useful::append(&entry);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1020,6 +880,58 @@ mod tests {
     }
 
     #[test]
+    fn a_unit_saved_with_a_second_opinion_findings_and_proofs_still_loads() {
+        let cite = serde_json::json!({"file": "a.rs", "start": 3, "end": 4});
+        let check = serde_json::json!({"agree": false, "why": "it is checked", "evidence": cite});
+        let u: Unit = serde_json::from_value(serde_json::json!({
+            "id": "a::f", "file": "a.rs", "symbol": "f", "kind": "Function",
+            "status": "Changed", "old_range": null, "new_range": null,
+            "fingerprint": "x", "changes": [], "callers": [], "callees": [],
+            "decision": "Pending",
+            "checks": {
+                "cost": {"why": "Drops a table.", "evidence": [{"side": "new", "line": 3}]},
+                "second": {
+                    "risk": "high",
+                    "verdicts": [{"statement": "s", "agree": false, "why": "w", "evidence": []}],
+                    "missed": []
+                },
+                "second_failed": "timed out"
+            },
+            "dive": {
+                "results": {
+                    "Security": {
+                        "text": "one finding", "sources": [],
+                        "audit": {
+                            "findings": [{
+                                "class": "injection", "severity": "high", "confidence": "medium",
+                                "title": "the id reaches the query",
+                                "source": cite, "path": [], "sink": cite,
+                                "missing": "a bound parameter", "exploit": "id = 1 OR 1=1",
+                                "path_verified": true,
+                                "second": check,
+                                "proof": {"state": "proven", "case": "c", "before": "1", "after": "12"}
+                            }],
+                            "holds": []
+                        }
+                    },
+                    "Fix": {
+                        "text": "binds the id", "sources": [],
+                        "proposal": {
+                            "reason": {"for": "note"}, "summary": "binds the id", "hunks": [],
+                            "second": check
+                        }
+                    }
+                },
+                "note": ""
+            }
+        }))
+        .unwrap();
+        assert_eq!(u.checks.cost.as_ref().unwrap().why, "Drops a table.");
+        assert_eq!(u.dive.results.len(), 1, "the security answer is dropped");
+        assert!(u.dive.results[&DiveKind::Fix].proposal.is_some());
+    }
+
+    #[test]
     fn dive_round_trips_but_pending_is_not_persisted() {
         let mut u: Unit = serde_json::from_value(serde_json::json!({
             "id": "a::f", "file": "a.rs", "symbol": "f", "kind": "Function",
@@ -1033,15 +945,53 @@ mod tests {
             DiveResult {
                 text: "t".into(),
                 sources: vec!["s".into()],
-                coverage: None,
-                audit: None,
                 proposal: None,
             },
         );
         u.dive.note = "n".into();
-        u.dive_pending.insert(DiveKind::Tests);
+        u.dive_pending.insert(DiveKind::Recommend);
         let back: Unit = serde_json::from_str(&serde_json::to_string(&u).unwrap()).unwrap();
         assert_eq!(back.dive, u.dive);
         assert!(back.dive_pending.is_empty());
+    }
+
+    #[test]
+    fn a_unit_saved_with_a_tests_answer_loads_without_it() {
+        let u: Unit = serde_json::from_value(serde_json::json!({
+            "id": "a::f", "file": "a.rs", "symbol": "f", "kind": "Function",
+            "status": "Changed", "old_range": null, "new_range": null,
+            "fingerprint": "x", "changes": [], "callers": [], "callees": [],
+            "decision": "Investigate",
+            "dive": {
+                "results": {
+                    "Recommend": {"text": "keep it", "sources": ["s"]},
+                    "Tests": {
+                        "text": "one test",
+                        "sources": [],
+                        "coverage": {
+                            "search": {
+                                "tests": [{
+                                    "name": "test_f",
+                                    "cite": {"file": "t.rs", "start": 1, "end": 2},
+                                    "reach": {"how": "calls", "line": 2}
+                                }],
+                                "total": 1
+                            },
+                            "judged": true,
+                            "covered": [],
+                            "gaps": []
+                        }
+                    }
+                },
+                "note": "n"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            u.dive.results.keys().collect::<Vec<_>>(),
+            [&DiveKind::Recommend]
+        );
+        assert_eq!(u.dive.results[&DiveKind::Recommend].text, "keep it");
+        assert_eq!(u.dive.note, "n");
     }
 }

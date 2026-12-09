@@ -3,12 +3,11 @@
 //! agent's risk can only raise the level, never lower it. Every rule that
 //! fired says where it came from, so the grouping can be checked.
 //!
-//! Three more signals are written out as sentences, the unit's `reasons`
+//! Two more signals are written out as sentences, the unit's `reasons`
 //! (see [`settle`]): a change that is expensive to undo (a migration, or the
-//! agent's word with the lines that show it), a second model that disputes
-//! the description, and a change the commits or the PR description don't
-//! mention. The first two make a unit worth a look at least; a dispute
-//! lifts a unit with no behavior change to routine.
+//! agent's word with the lines that show it), and a change the commits or
+//! the PR description don't mention. The first makes a unit worth a look
+//! at least.
 //!
 //! [`settle`] also makes teer's own decisions: a unit with no behavior
 //! change is accepted for the reviewer (`auto_accept`), unless the reviewer
@@ -16,17 +15,13 @@
 
 use std::collections::HashSet;
 
-use serde::Serialize;
-
-use super::model::{
-    AcceptedBy, Decision, DiveKind, Doubt, Prep, Review, Risk, Unit, UnitKind, UnitStatus,
-};
+use super::model::{AcceptedBy, Decision, Prep, Review, Risk, Unit, UnitKind, UnitStatus};
 use crate::config::AutoAccept;
 use crate::security::Weight;
 use crate::units::whole;
 use crate::util::{DiffOp, diff_lines};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Level {
     /// Formatting, comments, renames: found from the code.
     Same,
@@ -46,11 +41,12 @@ impl Level {
         }
     }
 
-    pub fn icon(self) -> &'static str {
+    /// The level's mark: a vertical bar. Its colour says the level (red,
+    /// yellow, grey: `tui::slim::level_style`); a thin one is accepted
+    /// for you.
+    pub fn bar(self) -> &'static str {
         match self {
-            Level::Same => "○",
-            // One vertical line; its colour says the level (red, yellow,
-            // grey: `tui::slim::level_style`).
+            Level::Same => "│",
             Level::Routine | Level::Look | Level::Attention => "┃",
         }
     }
@@ -68,18 +64,14 @@ impl Level {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Assessment {
     pub level: Level,
     /// The rules that set the level: facts first, then the agent's view
     /// (prefixed "agent:").
     pub reasons: Vec<String>,
     /// Why undoing it after it ships would be costly.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub cost: Option<String>,
-    /// Where the second opinion disagrees with the description, most important first.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub doubts: Vec<String>,
 }
 
 /// A database migration, found from the path: a folder named `migrations`,
@@ -147,34 +139,16 @@ fn callers(n: usize) -> String {
     format!("{n} caller{}", if n == 1 { "" } else { "s" })
 }
 
-/// Where the unit's second opinion disagrees with its description.
-fn doubts_of(u: &Unit) -> Vec<String> {
-    u.checks
-        .second
-        .as_ref()
-        .map(|s| s.disagreements(&u.changes))
-        .unwrap_or_default()
-}
-
 pub fn assess(review: &Review, u: &Unit) -> Assessment {
     if u.status == UnitStatus::NoBehaviorChange {
         let reason = u
             .nbc_reason
             .clone()
             .unwrap_or_else(|| "no behavior change".into());
-        // The code says nothing changed; a second model that disagrees
-        // makes it routine, so someone looks.
-        let doubts = doubts_of(u);
-        let level = if doubts.is_empty() {
-            Level::Same
-        } else {
-            Level::Routine
-        };
         return Assessment {
-            level,
+            level: Level::Same,
             reasons: vec![reason],
             cost: None,
-            doubts,
         };
     }
     let mut level = Level::Routine;
@@ -245,8 +219,7 @@ pub fn assess(review: &Review, u: &Unit) -> Assessment {
         }
         _ => {}
     }
-    // Security: facts from the code (or another tool's), then the agent's
-    // findings that stand (a path the graph confirms, not disputed).
+    // Security: facts from the code.
     for f in &u.security {
         match f.weight {
             Weight::Attention => level = Level::Attention,
@@ -255,37 +228,18 @@ pub fn assess(review: &Review, u: &Unit) -> Assessment {
         }
         reasons.push(format!("security: {}", f.text));
     }
-    let audit = u
-        .dive
-        .results
-        .get(&DiveKind::Security)
-        .and_then(|r| r.audit.as_ref());
-    for finding in audit
-        .iter()
-        .flat_map(|a| &a.findings)
-        .filter(|f| f.stands())
-    {
-        match finding.severity {
-            Risk::High => level = Level::Attention,
-            Risk::Medium => level = level.max(Level::Look),
-            Risk::Low => continue,
-        }
-        reasons.push(format!("security: {}", finding.title));
-    }
-    // Expensive to undo, and a second opinion that disagrees.
+    // Expensive to undo.
     let cost = match &u.checks.cost {
         Some(c) => Some(c.why.clone()),
         None => migration(u).then(|| "a database migration".to_string()),
     };
-    let doubts = doubts_of(u);
-    if cost.is_some() || !doubts.is_empty() {
+    if cost.is_some() {
         level = level.max(Level::Look);
     }
     Assessment {
         level,
         reasons,
         cost,
-        doubts,
     }
 }
 
@@ -295,30 +249,11 @@ pub fn assess_all(review: &Review) -> Vec<Assessment> {
 }
 
 /// The written reasons of `u` assessed as `a`, one sentence each: expensive
-/// to undo, each point a second model disputes (quoted), and a change the
-/// commits or PR description don't mention.
+/// to undo, and a change the commits or PR description don't mention.
 pub fn written_reasons(u: &Unit, a: &Assessment) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(why) = &a.cost {
         out.push(format!("Expensive to undo: {}", sentence(why)));
-    }
-    if let Some(second) = &u.checks.second {
-        for d in second.doubts(&u.changes) {
-            out.push(match d {
-                Doubt::Disputes { statement, why } => format!(
-                    "Disputed: \"{}\": \"{}\"",
-                    crate::util::truncate(statement, 48),
-                    why.trim()
-                ),
-                Doubt::Missed(statement) => format!(
-                    "The description leaves out a change: \"{}\"",
-                    statement.trim()
-                ),
-                Doubt::Risk { theirs, had } => {
-                    format!("Rated {} risk, not {}.", theirs.word(), had.word())
-                }
-            });
-        }
     }
     if let Some(gap) = &u.checks.unmentioned {
         out.push(format!(
@@ -351,8 +286,8 @@ pub fn accepted_for_you(level: Level, auto: AutoAccept) -> bool {
 /// (no step in the undo history names it): with `auto_accept =
 /// "no_behavior_change"`, a unit at [`Level::Same`] is accepted for the
 /// reviewer (`AcceptedBy::Auto`). A unit accepted for the reviewer that is
-/// no longer at that level (a second model disputes it), or with
-/// `auto_accept = "none"`, goes back to pending. Any other acceptance is
+/// no longer at that level, or with `auto_accept = "none"`, goes back to
+/// pending. Any other acceptance is
 /// the reviewer's.
 pub fn settle(review: &mut Review, levels: &[Assessment], auto: AutoAccept) {
     let decided: HashSet<&str> = review
@@ -394,9 +329,7 @@ impl Review {
 mod tests {
     use super::*;
     use crate::review::history::{Change as Decided, Step};
-    use crate::review::model::{
-        Change, Cost, LineRef, Marker, SecondOpinion, Side, Unmentioned, Verdict,
-    };
+    use crate::review::model::{Change, Cost, LineRef, Marker, Side, Unmentioned};
 
     /// A pending unit `id` in `file`, as `status`, not sent to an agent.
     fn unit_at(id: &str, file: &str, status: &str) -> Unit {
@@ -426,20 +359,6 @@ mod tests {
         }]
     }
 
-    /// A second opinion that disputes the unit's one statement.
-    fn disputing() -> SecondOpinion {
-        SecondOpinion {
-            risk: Risk::Low,
-            verdicts: vec![Verdict {
-                statement: "Only renames a variable.".into(),
-                agree: false,
-                why: "the retry wasn't removed, it moved to client.ts".into(),
-                evidence: at(3),
-            }],
-            missed: Vec::new(),
-        }
-    }
-
     #[test]
     fn each_mark_becomes_a_written_reason() {
         let mut u = unit_at("f", "src/pay.py", "Changed");
@@ -453,21 +372,6 @@ mod tests {
             why: "Charges the card again on retry.".into(),
             evidence: at(2),
         });
-        u.checks.second = Some(SecondOpinion {
-            risk: Risk::High,
-            verdicts: vec![Verdict {
-                statement: "Retries the charge.".into(),
-                agree: false,
-                why: "it also stops sending the receipt".into(),
-                evidence: at(4),
-            }],
-            missed: vec![Change {
-                marker: Marker::Removed,
-                statement: "Drops the audit log entry.".into(),
-                evidence: at(5),
-                risk: Risk::Medium,
-            }],
-        });
         u.checks.unmentioned = Some(Unmentioned {
             text: "Also stops sending the receipt email".into(),
             evidence: at(4),
@@ -478,9 +382,6 @@ mod tests {
             written_reasons(&u, &a),
             [
                 "Expensive to undo: Charges the card again on retry.",
-                "Disputed: \"Retries the charge.\": \"it also stops sending the receipt\"",
-                "The description leaves out a change: \"Drops the audit log entry.\"",
-                "Rated high risk, not low.",
                 "Not mentioned in the commits or PR description: Also stops sending the receipt email.",
             ]
         );
@@ -494,24 +395,6 @@ mod tests {
         // Nothing found, nothing written.
         let plain = unit_at("g", "src/a.py", "Changed");
         assert!(written_reasons(&plain, &assess(&review, &plain)).is_empty());
-    }
-
-    #[test]
-    fn a_disputed_unit_with_no_behavior_change_is_routine() {
-        let mut u = unit_at("f", "src/a.py", "NoBehaviorChange");
-        u.nbc_reason = Some("local names renamed".into());
-        let review = review_of(vec![u.clone()]);
-        assert_eq!(assess(&review, &u).level, Level::Same);
-        u.checks.second = Some(disputing());
-        let a = assess(&review, &u);
-        assert_eq!(a.level, Level::Routine);
-        assert_eq!(a.reasons, ["local names renamed"]);
-        assert_eq!(
-            written_reasons(&u, &a),
-            [
-                "Disputed: \"Only renames a variable.\": \"the retry wasn't removed, it moved to client.ts\""
-            ]
-        );
     }
 
     #[test]
@@ -540,20 +423,6 @@ mod tests {
             (on.units[0].decision, on.units[0].accepted_by),
             (Decision::Pending, None)
         );
-    }
-
-    #[test]
-    fn a_dispute_takes_an_acceptance_for_you_back() {
-        let mut r = review_of(vec![unit_at("same", "a.py", "NoBehaviorChange")]);
-        r.settle(AutoAccept::NoBehaviorChange);
-        assert!(r.units[0].auto_accepted());
-        r.units[0].checks.second = Some(disputing());
-        r.settle(AutoAccept::NoBehaviorChange);
-        assert_eq!(
-            (r.units[0].decision, r.units[0].accepted_by),
-            (Decision::Pending, None)
-        );
-        assert_eq!(r.units[0].reasons.len(), 1);
     }
 
     #[test]

@@ -49,6 +49,7 @@ fn unit(symbol: &str, file: &str, old: (u32, u32), new: (u32, u32), note: &str) 
         callees: Vec::new(),
         decision: Decision::Accepted,
         summary: None,
+        explain: None,
         nbc_reason: None,
         dive: teer::review::model::Dive {
             note: note.into(),
@@ -102,7 +103,8 @@ fn review(units: Vec<Unit>, pr: Option<PrInfo>) -> Review {
         history: Default::default(),
         branch: None,
         cursor: None,
-        mode: None,
+        severity: None,
+        flow: Default::default(),
     }
 }
 
@@ -966,7 +968,7 @@ async fn a_moved_head_is_never_approved() {
     assert_eq!(
         msg,
         format!(
-            "PR #{} has new commits since you reviewed it (reviewed {}, now {}). Run teer pr again.",
+            "PR #{0} has new commits since you reviewed it (reviewed {1}, now {2}). Run teer {0} again.",
             o.n,
             &o.head[..7],
             &new_head[..7]
@@ -1135,7 +1137,6 @@ fn runtime(fk: &Fakes) -> (Runtime, tokio::sync::mpsc::UnboundedReceiver<AppEven
             build: BuildOptions {
                 base: None,
                 languages: None,
-                ..Default::default()
             },
             tools: fk.tools.clone(),
         },

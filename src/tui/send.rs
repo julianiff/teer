@@ -11,7 +11,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use super::app::App;
-use super::ui::{click_hints, fixed, hint, hint_line, text_area};
+use super::ui::{click_hints, fixed, hint, hint_line};
 use crate::keymap::Action;
 use crate::send::Target;
 use crate::session::Overlay;
@@ -146,7 +146,6 @@ pub fn draw(f: &mut Frame, app: &App, targets: &[Target], sel: usize, what: &str
     let (keys, plain) = hint_line(app, &keys);
     lines.push(keys);
     f.render_widget(Paragraph::new(lines), inner);
-    text_area(app, inner, 0);
     let keys_row = Rect::new(
         inner.x,
         inner.y + inner.height.saturating_sub(1),

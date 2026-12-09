@@ -1,5 +1,4 @@
-//! `s`: send the result of the tile in focus (the advice, the security
-//! findings, the tests' gaps, an answer) to an agent
+//! `s`: send what the ask tile says (an answer, the advice) to an agent
 //! session running in this repository, which applies it. Proposed hunks
 //! aren't sent: `p`/`P` put them in. See [`crate::send`].
 //!
@@ -9,13 +8,11 @@
 //! change first chosen; with pi installed but without teer's extension,
 //! its last row offers to install it.
 
-use super::app::{App, Effect, Overlay, Screen};
+use super::app::{App, Effect, Overlay};
 use super::names;
 use super::tools;
-use super::unit::Panel;
 use crate::keymap::{Action, Edit, Key};
 use crate::review::model::{Cite, DiveKind, DiveResult, Unit, UnitKind};
-use crate::security::{Finding, Proof};
 use crate::send::{Agent, PiState, Target};
 use crate::util::sanitize;
 
@@ -51,19 +48,6 @@ pub struct SendState {
 pub struct Message {
     pub text: String,
     pub what: String,
-}
-
-/// The tile's name, as its border says it.
-pub fn tile_name(p: Panel) -> &'static str {
-    match p {
-        Panel::Ask => "Ask",
-        Panel::Outside => "Outside the review",
-        Panel::Fix => super::fix::TILE,
-        Panel::Tool(kind) => match tools::light(kind).0 {
-            "" => "This tile",
-            name => name,
-        },
-    }
 }
 
 /// How long ago `active_at` (ms since the epoch) was at `now` (the same):
@@ -155,8 +139,8 @@ enum Body {
     None(String),
 }
 
-fn nothing_yet(p: Panel) -> Body {
-    Body::None(format!("{} has nothing to send yet.", tile_name(p)))
+fn nothing_yet() -> Body {
+    Body::None("Ask has nothing to send yet.".into())
 }
 
 impl App {
@@ -170,21 +154,17 @@ impl App {
             );
             return Vec::new();
         }
-        if self.screen != Screen::Unit {
-            self.status = "Open a unit and focus a tile to send its result.".into();
-            return Vec::new();
-        }
-        let Some(p) = self.unit.panel else {
+        if !self.ask_focused() {
             self.status = format!(
-                "Focus a tile ({}) to send its result.",
-                self.keys.label(Action::MoveNextTile)
+                "Open the ask tile ({}) to send its result.",
+                self.keys.label(Action::AskOpen)
             );
             return Vec::new();
-        };
-        let Some(u) = self.unit_on_show() else {
+        }
+        let Some(u) = self.selected() else {
             return Vec::new();
         };
-        match self.tile_message(u, p) {
+        match self.tile_message(u) {
             Ok(Message { text, what }) => {
                 self.status = "Looking for agent sessions in this repository…".into();
                 vec![Effect::ListSessions { text, what }]
@@ -196,24 +176,19 @@ impl App {
         }
     }
 
-    /// Whether `s` on tile `p` of `u` sends something: there is a result,
-    /// and this isn't a pull request.
-    pub fn can_send(&self, u: &Unit, p: Panel) -> bool {
-        self.review.pr.is_none() && self.tile_message(u, p).is_ok()
+    /// Whether `s` on the ask tile of `u` sends something: there is a
+    /// result, and this isn't a pull request.
+    pub fn can_send(&self, u: &Unit) -> bool {
+        self.review.pr.is_none() && self.tile_message(u).is_ok()
     }
 
-    /// The message tile `p` of `u` makes, or the status line saying why
-    /// there is none.
-    pub fn tile_message(&self, u: &Unit, p: Panel) -> Result<Message, String> {
-        let body = match p {
-            // The last answer of the conversation, else the advice.
-            Panel::Ask => match self.ask_body(u, p) {
-                Body::None(_) => advice_body(u, p),
-                body => body,
-            },
-            Panel::Tool(DiveKind::Security) => self.security_body(u, p),
-            Panel::Tool(DiveKind::Tests) => tests_body(u, p),
-            Panel::Tool(_) | Panel::Outside | Panel::Fix => nothing_yet(p),
+    /// The message the ask tile of `u` makes, or the status line saying
+    /// why there is none.
+    pub fn tile_message(&self, u: &Unit) -> Result<Message, String> {
+        // The last answer of the conversation, else the advice.
+        let body = match self.ask_body(u) {
+            Body::None(_) => advice_body(u),
+            body => body,
         };
         let (what, intro, body) = match body {
             Body::Some { what, intro, body } => (what, intro, body),
@@ -236,7 +211,7 @@ impl App {
 
     /// The Ask tile: the last answer in the unit's conversation, with its
     /// question and the code it points at.
-    fn ask_body(&self, u: &Unit, p: Panel) -> Body {
+    fn ask_body(&self, u: &Unit) -> Body {
         let last = self
             .chat_of(&u.id)
             .into_iter()
@@ -247,7 +222,7 @@ impl App {
             })
             .filter(|(_, a)| !a.text.trim().is_empty());
         let Some((q, a)) = last else {
-            return nothing_yet(p);
+            return nothing_yet();
         };
         let mut body = format!(
             "Question: {}\nAnswer:\n{}",
@@ -265,116 +240,6 @@ impl App {
             intro: "A question about it, and the agent's answer:",
             body,
         }
-    }
-
-    /// The Security tile: the findings that stand, most severe first;
-    /// with none, the facts teer found.
-    fn security_body(&self, u: &Unit, p: Panel) -> Body {
-        let kind = DiveKind::Security;
-        let audit = u.dive.results.get(&kind).and_then(|r| r.audit.as_ref());
-        // The second model may still dispute one.
-        if tools::pending(u, kind) || audit.is_some_and(|a| a.checking) {
-            return nothing_yet(p);
-        }
-        let mut standing: Vec<&Finding> = audit
-            .map(|a| a.findings.iter().filter(|f| f.stands()).collect())
-            .unwrap_or_default();
-        standing.sort_by_key(|f| std::cmp::Reverse(f.severity));
-        if !standing.is_empty() {
-            let body = standing
-                .iter()
-                .enumerate()
-                .map(|(i, f)| self.finding_text(i + 1, f))
-                .collect::<Vec<_>>()
-                .join("\n");
-            return Body::Some {
-                what: "the security findings",
-                intro: "Security findings that stand (their path verified on teer's call graph):",
-                body,
-            };
-        }
-        if !u.security.is_empty() {
-            let body = u
-                .security
-                .iter()
-                .map(|f| {
-                    let mut at = vec![f.class.word().to_string()];
-                    if !f.subject.is_empty() {
-                        at.push(one_line(&f.subject));
-                    }
-                    if let Some(r) = f.lines {
-                        let old = if f.side == crate::review::model::Side::Old {
-                            " (old)"
-                        } else {
-                            ""
-                        };
-                        at.push(format!(
-                            "{}:{}{old}",
-                            one_line(&u.file.display().to_string()),
-                            r.start
-                        ));
-                    }
-                    format!("- {} ({})", one_line(&f.text), at.join(", "))
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            return Body::Some {
-                what: "the security facts",
-                intro: "Security facts teer found in the change:",
-                body,
-            };
-        }
-        match audit {
-            Some(_) => Body::None(
-                "Security has nothing to send: no finding stands, and teer found nothing.".into(),
-            ),
-            None => nothing_yet(p),
-        }
-    }
-
-    /// Finding `f`, numbered `n`: its title, severity and class; its path
-    /// from where the input enters to where it does harm; what's missing;
-    /// the exploit; what proving it showed.
-    fn finding_text(&self, n: usize, f: &Finding) -> String {
-        let g = &self.review.graph;
-        let named = |c: &Cite| match crate::security::audit::symbol_at(g, c) {
-            Some(s) => format!("{} ({})", cite(c), one_line(s)),
-            None => cite(c),
-        };
-        let mut path = vec![named(&f.source)];
-        path.extend(
-            f.path
-                .iter()
-                .map(|h| format!("{} ({})", one_line(&h.symbol), cite(&h.cite))),
-        );
-        path.push(named(&f.sink));
-        let mut out = format!(
-            "{n}. {} ({} severity, {})\n   path: {}",
-            one_line(&f.title),
-            f.severity.word(),
-            f.class.word(),
-            path.join(" → ")
-        );
-        if !f.missing.trim().is_empty() {
-            out.push_str(&format!("\n   missing: {}", one_line(&f.missing)));
-        }
-        if !f.exploit.trim().is_empty() {
-            out.push_str(&format!("\n   exploit: {}", one_line(&f.exploit)));
-        }
-        if let Some(Proof::Proven {
-            case,
-            before,
-            after,
-        }) = &f.proof
-        {
-            out.push_str(&format!(
-                "\n   proven old against new: {} (before: {}, after: {})",
-                one_line(case),
-                one_line(before),
-                one_line(after)
-            ));
-        }
-        out
     }
 
     /// The session the picker chooses first: the one that wrote the
@@ -417,6 +282,11 @@ impl App {
         what: String,
     ) -> Vec<Effect> {
         let offer = pi == PiState::NoExtension;
+        // A fix round's units with no session to take them: the agent
+        // CLI gets them, as it gets the notes.
+        if targets.is_empty() && self.is_flow_text(&text) {
+            return self.flagged_to_cli(text);
+        }
         if targets.is_empty() && !offer {
             self.status = format!(
                 "No agent session runs in this repository: start one, then {} again.",
@@ -507,16 +377,6 @@ impl App {
         }
     }
 
-    /// Choose row `i` of the picker and send to it, as `enter` would (a
-    /// click on its send button): the pi row asks first.
-    pub fn send_pick(&mut self, i: usize) -> Vec<Effect> {
-        if !matches!(self.overlay, Overlay::SendTo { .. }) {
-            return Vec::new();
-        }
-        self.send_select(i);
-        self.send_chosen()
-    }
-
     /// Send to the session chosen, remembering it; on the pi row, ask
     /// before installing pi's extension.
     fn send_chosen(&mut self) -> Vec<Effect> {
@@ -571,31 +431,44 @@ impl App {
         text: String,
         result: Result<(), String>,
     ) -> Vec<Effect> {
+        // A fix round's units: once out, teer waits for the changes.
+        let flow = self.is_flow_text(&text);
         match result {
             Ok(()) => {
+                if flow {
+                    let n = self.round_out();
+                    self.start_waiting(n);
+                    return vec![Effect::Save];
+                }
                 self.status = format!("Sent to {} {}.", target.agent.title(), target.name);
                 Vec::new()
             }
             Err(e) => {
-                self.status = format!("Not sent to {} {}: {e}", target.agent.title(), target.name);
-                vec![Effect::Copy {
+                let mut effects = vec![Effect::Copy {
                     text,
                     what: "the message".into(),
-                }]
+                }];
+                if flow {
+                    let n = self.round_out();
+                    self.start_waiting(n);
+                    effects.push(Effect::Save);
+                }
+                self.status = format!("Not sent to {} {}: {e}", target.agent.title(), target.name);
+                effects
             }
         }
     }
 }
 
 /// The advice tile: the advice and its sources.
-fn advice_body(u: &Unit, p: Panel) -> Body {
+fn advice_body(u: &Unit) -> Body {
     let kind = DiveKind::Recommend;
     let Some(r) = answered(u, kind) else {
-        return nothing_yet(p);
+        return nothing_yet();
     };
     let text = plain(&r.text);
     if text.is_empty() {
-        return nothing_yet(p);
+        return nothing_yet();
     }
     let mut body = text;
     if !r.sources.is_empty() {
@@ -617,42 +490,4 @@ fn answered(u: &Unit, kind: DiveKind) -> Option<&DiveResult> {
         return None;
     }
     u.dive.results.get(&kind)
-}
-
-/// The Tests tile: the dangerous cases no test covers, once the agent has
-/// read the tests.
-fn tests_body(u: &Unit, p: Panel) -> Body {
-    let Some(c) = answered(u, DiveKind::Tests).and_then(|r| r.coverage.as_ref()) else {
-        return nothing_yet(p);
-    };
-    if !c.judged {
-        return nothing_yet(p);
-    }
-    if c.gaps.is_empty() {
-        return Body::None("Tests has nothing to send: no dangerous case the tests miss.".into());
-    }
-    let mut gaps: Vec<_> = c.gaps.iter().collect();
-    gaps.sort_by_key(|g| std::cmp::Reverse(g.risk));
-    let body = gaps
-        .iter()
-        .map(|g| {
-            let mut line = format!(
-                "- {} ({} risk): {}",
-                one_line(&g.case),
-                g.risk.word(),
-                one_line(&g.danger)
-            );
-            if !g.evidence.is_empty() {
-                let at: Vec<String> = g.evidence.iter().map(cite).collect();
-                line.push_str(&format!(" ({})", at.join(", ")));
-            }
-            line
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    Body::Some {
-        what: "the missing tests",
-        intro: "Dangerous cases no test covers. Add tests that cover these:",
-        body,
-    }
 }

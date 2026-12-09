@@ -5,24 +5,29 @@
 //! concurrency = 4           # agent requests in flight
 //! languages = ["rust", "python", "typescript", "javascript", "php", "go"]
 //! large_review = 150        # above this many units, prepare lazily per file
-//! dive_web = true           # a question in the unit view may search the web (asks once per session)
-//! provider = "claude"       # claude | codex | api; `teer setup` picks it (asked on first start)
+//! dive_web = true           # a question about a unit may search the web (asks once per session)
+//! provider = "claude"       # claude | codex; `teer setup` picks it (asked on first start)
 //! prepare_model = "haiku"   # fast model that describes units; "default" = the CLI's own
 //! prepare_effort = "low"    # low | medium | high | xhigh | max | default
 //! auto_accept = "no_behavior_change"  # accept units with no behavior change for you (za shows them) | none
-//! second_opinion = true     # a second model checks each description; disagreements are reasons to look
-//! second_model = "sonnet"   # model of that check, also of the Flagged questions with an API
-//! second_effort = "low"     # low | medium | high | xhigh | max | default
-//! behavior_timeout = 120    # seconds one Behavior probe run may take (each side)
 //! timeoutlen = 1000         # milliseconds a key prefix (g, ], [, z, space) waits for the next key
 //!
-//! [api]                     # provider = "api" only
-//! format = "anthropic"      # anthropic (Messages API) | openai (chat completions: OpenAI, OpenRouter, Ollama, ...)
-//! base_url = ""             # empty: https://api.anthropic.com or https://api.openai.com/v1
-//! key_env = "ANTHROPIC_API_KEY"  # the environment variable holding the key; empty for none
-//!
-//! [fix_loop]                # after the notes were copied (`y`, or for the model API)
+//! [fix_loop]                # after `<space>M` sent the flagged units to an agent session
 //! quiet_seconds = 5         # re-run once the files changed and then stayed the same this long
+//!
+//! [flow]                    # the fix rounds (`<space>M`)
+//! max_rounds = 3            # fix rounds before teer sends the agent nothing more
+//!
+//! [propose]                 # proposed changes
+//! auto = true               # ask for one when a unit is flagged or has a note; false: only `<space>e` asks
+//!
+//! [prepare]                 # the model part of preparing an inbox item (`teer server`)
+//! when = "quiet"            # quiet: once the change stayed the same for fix_loop.quiet_seconds | open: when you open the item
+//!
+//! [loop]                    # the loop without a human (`teer server`)
+//! auto = "critical"         # critical: a close-look finding goes back to the agent that stopped | off
+//! max_rounds = 2            # rounds before the item comes to you, fixed or not
+//! findings = "facts"        # facts: only what the code itself shows goes back | all: the model's high-risk statements too
 //!
 //! [keys]                    # action id = key or keys, in Neovim notation (see `crate::keymap`)
 //! "decide.accept" = "a"
@@ -52,26 +57,12 @@ pub enum Theme {
 pub enum AutoAccept {
     /// None: every unit waits for the reviewer.
     None,
-    /// Units with no behavior change (formatting, comments, renames) that no
-    /// second model disputes.
+    /// Units with no behavior change (formatting, comments, renames).
     #[default]
     NoBehaviorChange,
 }
 
-/// When the agent proposes a change on its own (`<space>e` always asks).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum ProposeFixes {
-    /// When a high security finding stands (its path verified, not
-    /// disputed): something very important has to change.
-    #[default]
-    High,
-    /// Only when asked.
-    Never,
-}
-
-/// What prepares the reviews: a coding agent's headless mode, or a model
-/// API with teer's own read-only tools.
+/// What prepares the reviews: a coding agent's headless mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
@@ -80,8 +71,6 @@ pub enum Provider {
     Claude,
     /// `codex exec` (Codex).
     Codex,
-    /// A model API with a key ([`ApiConfig`]).
-    Api,
 }
 
 impl Provider {
@@ -90,103 +79,128 @@ impl Provider {
         match self {
             Provider::Claude => "claude",
             Provider::Codex => "codex",
-            Provider::Api => "api",
         }
     }
 
-    /// The CLI's name in words; the API has none.
+    /// The CLI's name in words.
     pub fn title(self) -> &'static str {
         match self {
             Provider::Claude => "Claude Code",
             Provider::Codex => "Codex",
-            Provider::Api => "the model API",
         }
     }
 
-    /// The program run headless, for the CLIs.
-    pub fn program(self) -> Option<&'static str> {
+    /// The program run headless.
+    pub fn program(self) -> &'static str {
         match self {
-            Provider::Claude => Some(crate::agent::commands::CLAUDE_BIN),
-            Provider::Codex => Some(crate::agent::commands::CODEX_BIN),
-            Provider::Api => None,
+            Provider::Claude => crate::agent::commands::CLAUDE_BIN,
+            Provider::Codex => crate::agent::commands::CODEX_BIN,
         }
     }
 }
 
-/// How a model API is spoken to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum ApiFormat {
-    /// Anthropic's Messages API.
-    #[default]
-    Anthropic,
-    /// OpenAI's chat completions, which OpenRouter, Ollama, LM Studio, vLLM
-    /// and many more speak too.
-    Openai,
-}
-
-impl ApiFormat {
-    pub fn name(self) -> &'static str {
-        match self {
-            ApiFormat::Anthropic => "anthropic",
-            ApiFormat::Openai => "openai",
-        }
-    }
-
-    pub fn default_url(self) -> &'static str {
-        match self {
-            ApiFormat::Anthropic => "https://api.anthropic.com",
-            ApiFormat::Openai => "https://api.openai.com/v1",
-        }
-    }
-}
-
-/// `[api]`: the model API for `provider = "api"`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(default)]
-pub struct ApiConfig {
-    pub format: ApiFormat,
-    /// Empty: the format's own ([`ApiFormat::default_url`]).
-    pub base_url: String,
-    /// The environment variable that holds the key: the key itself is never
-    /// written to the config. Empty for servers that take none (Ollama).
-    pub key_env: String,
-}
-
-impl ApiConfig {
-    /// The API key from the variable `key_env` names; `None` when it
-    /// names none (a local server).
-    pub fn key(&self) -> std::result::Result<Option<String>, String> {
-        let var = self.key_env.trim();
-        if var.is_empty() {
-            return Ok(None);
-        }
-        match std::env::var(var) {
-            Ok(k) if !k.trim().is_empty() => Ok(Some(k.trim().to_string())),
-            _ => Err(format!(
-                "${var} isn't set: export your API key in it, or pick another agent with `teer setup`."
-            )),
-        }
-    }
-
-    pub fn url(&self) -> String {
-        let u = self.base_url.trim().trim_end_matches('/');
-        if u.is_empty() {
-            self.format.default_url().into()
-        } else {
-            u.into()
-        }
-    }
-}
-
-/// `[fix_loop]`: how teer waits for the changes to notes it copied out
-/// (`y` on the `:w` sheet, or for the model API), watching the working tree.
+/// `[fix_loop]`: how teer waits for the changes to notes it sent to an
+/// agent session (`<space>M`), watching the working tree.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct FixLoop {
     /// Seconds the files must stay the same, after they changed, before
     /// teer re-runs the review on its own. Fractions work.
     pub quiet_seconds: f64,
+}
+
+/// `[flow]`: the fix rounds (`<space>M`).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct FlowConfig {
+    /// Most fix rounds: after this many, teer sends the agent nothing
+    /// more on its own word, and what is left is the reviewer's.
+    pub max_rounds: u32,
+}
+
+/// `[propose]`: the changes the agent proposes.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct ProposeConfig {
+    /// Ask for a proposed change when a unit is flagged or has a note
+    /// (see `App::propose_reached`); `false`: only
+    /// `<space>e` asks.
+    pub auto: bool,
+}
+
+/// When the model part of preparing an inbox item runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PrepareWhen {
+    /// Once the change stayed the same for `fix_loop.quiet_seconds`.
+    #[default]
+    Quiet,
+    /// Only when the item is opened.
+    Open,
+}
+
+/// `[prepare]`: the model part of preparing an inbox item (the split into
+/// units and the levels need no model and run at once).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
+#[serde(default)]
+pub struct PrepareConfig {
+    pub when: PrepareWhen,
+}
+
+/// What the loop without a human sends back to the agent by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LoopAuto {
+    /// A close-look finding that points to its lines.
+    #[default]
+    Critical,
+    /// Nothing: every finding waits for the reviewer.
+    Off,
+}
+
+/// Which findings the loop without a human acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LoopFindings {
+    /// Facts from the code: a level reason or a security fact.
+    #[default]
+    Facts,
+    /// Also what the model said with high risk.
+    All,
+}
+
+/// `[loop]`: the loop without a human. The agent that stopped fixes what
+/// teer finds before the item comes to the reviewer.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct LoopConfig {
+    pub auto: LoopAuto,
+    /// Most rounds: after this many the item comes to the reviewer, fixed
+    /// or not.
+    pub max_rounds: u32,
+    pub findings: LoopFindings,
+}
+
+impl Default for LoopConfig {
+    fn default() -> Self {
+        LoopConfig {
+            auto: LoopAuto::Critical,
+            max_rounds: 2,
+            findings: LoopFindings::Facts,
+        }
+    }
+}
+
+impl Default for ProposeConfig {
+    fn default() -> Self {
+        ProposeConfig { auto: true }
+    }
+}
+
+impl Default for FlowConfig {
+    fn default() -> Self {
+        FlowConfig { max_rounds: 3 }
+    }
 }
 
 impl Default for FixLoop {
@@ -212,10 +226,8 @@ impl FixLoop {
 pub enum Role {
     /// Describes units: fast and cheap (`prepare_model`).
     Fast,
-    /// Checks those descriptions (`second_model`).
-    Second,
-    /// Flagged questions, Ask, Behavior probes, commit messages: the CLI's
-    /// own default model, or the second model with an API.
+    /// Questions about a unit, Ask, commit messages: the CLI's own default
+    /// model.
     Deep,
 }
 
@@ -226,12 +238,11 @@ pub struct Config {
     pub concurrency: usize,
     pub languages: Option<Vec<String>>,
     pub large_review: usize,
-    /// Whether the unit view's questions that can use web search may do so.
+    /// Whether the questions about a unit that can use web search may do so.
     pub dive_web: bool,
     /// What prepares reviews. `None` until `teer setup` ran, which teer
     /// offers on the first start in a terminal.
     pub provider: Option<Provider>,
-    pub api: ApiConfig,
     /// The model that describes units: an alias such as `haiku`, or a full
     /// model name; `default` leaves the CLI's own. Unset: the provider's
     /// fast default ([`Config::model`]).
@@ -240,29 +251,22 @@ pub struct Config {
     pub prepare_effort: Option<String>,
     /// Which units are accepted for the reviewer (`za` shows them in the list).
     pub auto_accept: AutoAccept,
-    /// After describing units, a second model checks each description; where
-    /// it disagrees the unit gets a warning and at least "Worth a look".
-    pub second_opinion: bool,
-    /// The model of that check, like `prepare_model`. With an API it also
-    /// answers the Flagged questions.
-    pub second_model: Option<String>,
-    /// The effort for that check, like `prepare_effort`.
-    pub second_effort: Option<String>,
-    /// Seconds one run of a Behavior probe may take (before and after each get this long).
-    pub behavior_timeout: u64,
     /// The command `e` opens a unit with, and commit messages and review
     /// text are edited in: `{file}` and `{line}` are filled in.
     pub editor: String,
     /// Milliseconds a key prefix waits for the next key (Neovim's name).
     pub timeoutlen: u64,
-    /// Waiting for the changes to copied notes.
+    /// Waiting for the changes to sent notes.
     pub fix_loop: FixLoop,
-    /// When the agent proposes a change without being asked.
-    pub propose_fixes: ProposeFixes,
-    /// The mode a review opens in when the command line names none and
-    /// the reviewer chose none for it; unset, a pull request opens in
-    /// `review` and your own changes in `check` (see [`crate::mode`]).
-    pub mode: Option<crate::mode::Mode>,
+    /// The review, fix, review loop.
+    pub flow: FlowConfig,
+    /// Proposed changes.
+    pub propose: ProposeConfig,
+    /// When the model part of preparing an inbox item runs.
+    pub prepare: PrepareConfig,
+    /// The loop without a human (`[loop]`).
+    #[serde(rename = "loop")]
+    pub auto_loop: LoopConfig,
     /// Action id to its keys (see [`crate::keymap`]).
     pub keys: HashMap<String, KeySpec>,
 }
@@ -276,19 +280,16 @@ impl Default for Config {
             large_review: 150,
             dive_web: true,
             provider: None,
-            api: ApiConfig::default(),
             prepare_model: None,
             prepare_effort: None,
             auto_accept: AutoAccept::NoBehaviorChange,
-            second_opinion: true,
-            second_model: None,
-            second_effort: None,
-            behavior_timeout: 120,
             editor: crate::editor::DEFAULT.into(),
             timeoutlen: 1000,
             fix_loop: FixLoop::default(),
-            propose_fixes: ProposeFixes::default(),
-            mode: None,
+            flow: FlowConfig::default(),
+            propose: ProposeConfig::default(),
+            prepare: PrepareConfig::default(),
+            auto_loop: LoopConfig::default(),
             keys: HashMap::new(),
         }
     }
@@ -335,68 +336,28 @@ impl Config {
         self.model(Role::Fast)
     }
 
-    /// `second_model` and `second_effort`, checked (see [`Self::model`]).
-    pub fn second_model(&self) -> Result<crate::agent::PrepareModel> {
-        self.model(Role::Second)
-    }
-
     /// The model and effort for `role`, the provider's default where unset,
-    /// checked: `default` (or empty) means none given, which only a CLI can
-    /// fill in; a model name is letters, digits and `.-_[]/:`; an effort
-    /// one of the provider's levels.
+    /// checked: `default` (or empty) means none given, which the CLI fills
+    /// in; a model name is letters, digits and `.-_[]/:`; an effort one of
+    /// the provider's levels.
     pub fn model(&self, role: Role) -> Result<crate::agent::PrepareModel> {
         let p = self.provider();
-        let (fast, second) = self.default_models();
-        let (model, effort, name) = match role {
-            Role::Fast => (&self.prepare_model, &self.prepare_effort, "prepare"),
-            Role::Second | Role::Deep => (&self.second_model, &self.second_effort, "second"),
+        let default = match p {
+            Provider::Claude => "haiku",
+            Provider::Codex => "default",
         };
-        let default = if role == Role::Fast { fast } else { second };
-        let model = model.clone().or(default.map(String::from));
-        let effort = effort.clone().or(self.default_effort().map(String::from));
-        let mut m = model_flags(
+        let m = model_flags(
             p,
-            self.api.format,
-            model.as_deref().unwrap_or(""),
-            effort.as_deref().unwrap_or(""),
-            name,
+            self.prepare_model.as_deref().unwrap_or(default),
+            self.prepare_effort.as_deref().unwrap_or("low"),
+            "prepare",
         )?;
-        if role == Role::Deep {
-            if p == Provider::Api {
-                // The second model on the provider's own effort.
-                m.effort = None;
-            } else {
-                // The CLI's own default, as the user runs it.
-                m = crate::agent::PrepareModel::default();
-            }
-        }
-        if p == Provider::Api && m.model.is_none() {
-            anyhow::bail!(
-                "{name}_model is not set: a model API needs a model name (run `teer setup`)"
-            );
-        }
-        Ok(m)
-    }
-
-    /// The fast and second model when the config names none.
-    fn default_models(&self) -> (Option<&'static str>, Option<&'static str>) {
-        match (self.provider(), self.api.format) {
-            (Provider::Claude, _) => (Some("haiku"), Some("sonnet")),
-            (Provider::Codex, _) => (Some("default"), Some("default")),
-            (Provider::Api, ApiFormat::Anthropic) => {
-                (Some("claude-haiku-5-5"), Some("claude-sonnet-5-5"))
-            }
-            (Provider::Api, ApiFormat::Openai) => (None, None),
-        }
-    }
-
-    /// The effort when the config names none: low where the levels are
-    /// known; an OpenAI-compatible model may not take one at all.
-    fn default_effort(&self) -> Option<&'static str> {
-        match (self.provider(), self.api.format) {
-            (Provider::Api, ApiFormat::Openai) => None,
-            _ => Some("low"),
-        }
+        Ok(if role == Role::Deep {
+            // The CLI's own default, as the user runs it.
+            crate::agent::PrepareModel::default()
+        } else {
+            m
+        })
     }
 
     /// The model for `role` in words, for the screens: `haiku`, or
@@ -411,21 +372,15 @@ impl Config {
 }
 
 /// The effort levels each provider takes.
-fn efforts(p: Provider, format: ApiFormat) -> &'static [&'static str] {
-    match (p, format) {
-        (Provider::Claude, _) | (Provider::Api, ApiFormat::Anthropic) => {
-            &["low", "medium", "high", "xhigh", "max"]
-        }
-        (Provider::Codex, _) => &["minimal", "low", "medium", "high", "xhigh", "max"],
-        (Provider::Api, ApiFormat::Openai) => {
-            &["none", "minimal", "low", "medium", "high", "xhigh"]
-        }
+fn efforts(p: Provider) -> &'static [&'static str] {
+    match p {
+        Provider::Claude => &["low", "medium", "high", "xhigh", "max"],
+        Provider::Codex => &["minimal", "low", "medium", "high", "xhigh", "max"],
     }
 }
 
 fn model_flags(
     p: Provider,
-    format: ApiFormat,
     model: &str,
     effort: &str,
     name: &str,
@@ -444,7 +399,7 @@ fn model_flags(
         }
     }
     let effort = unset(effort).map(|e| e.to_ascii_lowercase());
-    let levels = efforts(p, format);
+    let levels = efforts(p);
     if let Some(e) = &effort
         && !levels.contains(&e.as_str())
     {
@@ -518,31 +473,20 @@ mod tests {
         let s = |v: &str| Some(v.to_string());
         let claude = Config::default();
         assert_eq!(m(&claude, Role::Fast), (s("haiku"), s("low")));
-        assert_eq!(m(&claude, Role::Second), (s("sonnet"), s("low")));
         // The Flagged questions keep the CLI's own model.
         assert_eq!(m(&claude, Role::Deep), (None, None));
-        let codex: Config =
-            toml::from_str("provider = \"codex\"\nsecond_effort = \"minimal\"\n").unwrap();
+        let codex: Config = toml::from_str("provider = \"codex\"\n").unwrap();
         assert_eq!(m(&codex, Role::Fast), (None, s("low")));
-        assert_eq!(m(&codex, Role::Second), (None, s("minimal")));
-        let anthropic: Config = toml::from_str("provider = \"api\"\n").unwrap();
-        assert_eq!(m(&anthropic, Role::Fast), (s("claude-haiku-5-5"), s("low")));
-        // With an API the second model answers them, at its own effort.
-        assert_eq!(m(&anthropic, Role::Deep), (s("claude-sonnet-5-5"), None));
-        let openai: Config =
-            toml::from_str("provider = \"api\"\n[api]\nformat = \"openai\"\n").unwrap();
-        assert!(
-            openai.prepare_model().is_err(),
-            "an OpenAI-compatible API has no default model"
-        );
-        let openai: Config = toml::from_str(
-            "provider = \"api\"\nprepare_model = \"qwen3:8b\"\nsecond_model = \"vendor/big\"\n[api]\nformat = \"openai\"\nbase_url = \"http://localhost:11434/v1/\"\n",
+    }
+
+    #[test]
+    fn settings_of_an_older_teer_are_ignored() {
+        let c: Config = toml::from_str(
+            "mode = \"security\"\nsecond_opinion = true\nsecond_model = \"sonnet\"\nsecond_effort = \"low\"\nbehavior_timeout = 120\nprepare_model = \"haiku\"\n",
         )
         .unwrap();
-        assert_eq!(m(&openai, Role::Fast), (s("qwen3:8b"), None));
-        assert_eq!(openai.api.url(), "http://localhost:11434/v1");
-        assert_eq!(openai.model_label(Role::Deep), "vendor/big");
-        assert_eq!(Config::default().api.url(), "https://api.anthropic.com");
+        assert_eq!(c.prepare_model.as_deref(), Some("haiku"));
+        assert!(c.prepare_model().is_ok());
     }
 
     #[test]
@@ -559,11 +503,29 @@ mod tests {
         );
         assert!(!bad("provider = \"codex\"\nprepare_effort = \"minimal\"\n"));
         assert!(bad("provider = \"codex\"\nprepare_effort = \"ultra\"\n"));
-        assert!(bad("provider = \"api\"\nprepare_effort = \"none\"\n"));
-        assert!(!bad(
-            "provider = \"api\"\nprepare_model = \"m\"\nprepare_effort = \"none\"\n[api]\nformat = \"openai\"\n"
-        ));
         assert!(toml::from_str::<Config>("provider = \"gemini\"\n").is_err());
+    }
+
+    /// A config from when teer spoke to a model API itself: the provider
+    /// is refused with the ones there are; an `[api]` table alone is not
+    /// read.
+    #[test]
+    fn a_model_api_provider_is_refused_with_the_ones_there_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "provider = \"api\"\n[api]\nformat = \"openai\"\nkey_env = \"OPENAI_API_KEY\"\n",
+        )
+        .unwrap();
+        let err = format!("{:#}", Config::load(&path).unwrap_err());
+        assert!(err.contains("invalid config at"), "{err}");
+        assert!(
+            err.contains("unknown variant `api`, expected `claude` or `codex`"),
+            "{err}"
+        );
+        std::fs::write(&path, "provider = \"codex\"\n[api]\nformat = \"openai\"\n").unwrap();
+        assert_eq!(Config::load(&path).unwrap().provider, Some(Provider::Codex));
     }
 
     #[test]
@@ -600,6 +562,32 @@ mod tests {
             Theme::Dark
         );
         assert_eq!(dark().with_no_color(None).theme, Theme::Dark);
+    }
+
+    #[test]
+    fn a_change_is_proposed_by_itself_unless_turned_off() {
+        assert!(Config::default().propose.auto);
+        let c: Config = toml::from_str("[propose]\nauto = false\n").unwrap();
+        assert!(!c.propose.auto);
+    }
+
+    #[test]
+    fn prepare_runs_when_quiet_and_the_loop_sends_critical_twice_unless_set() {
+        let c = Config::default();
+        assert_eq!(c.prepare.when, PrepareWhen::Quiet);
+        assert_eq!(
+            (c.auto_loop.auto, c.auto_loop.max_rounds),
+            (LoopAuto::Critical, 2)
+        );
+        let c: Config =
+            toml::from_str("[prepare]\nwhen = \"open\"\n[loop]\nauto = \"off\"\nmax_rounds = 1\n")
+                .unwrap();
+        assert_eq!(c.prepare.when, PrepareWhen::Open);
+        assert_eq!(
+            (c.auto_loop.auto, c.auto_loop.max_rounds),
+            (LoopAuto::Off, 1)
+        );
+        assert!(toml::from_str::<Config>("[prepare]\nwhen = \"never\"\n").is_err());
     }
 
     #[test]

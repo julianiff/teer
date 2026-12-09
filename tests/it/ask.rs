@@ -19,8 +19,7 @@ use teer::review::model::{Answer, DiveKind, DiveResult, Question, Review, Sessio
 use teer::review::prompts::ask_prompt;
 use teer::review::validate::validate_answer;
 use teer::review::{BuildOptions, ask, build_review, store};
-use teer::session::app::{AppEvent, Effect, Overlay, Screen};
-use teer::session::unit::Panel;
+use teer::session::app::{AppEvent, Effect, Overlay};
 use teer::tui::app::App;
 
 const CART: &str = "class Cart:\n    def add(self, item):\n        self.items.append(item)\n";
@@ -150,13 +149,6 @@ fn the_prompt_carries_the_change_the_unit_on_show_and_what_was_asked_before() {
     // Every answer may say what is worth asking next.
     assert!(p.contains("`next`: at most 3 questions"), "{p}");
     assert_eq!(teer::review::prompts::ask_schema()["required"][3], "next");
-    // Read for security, the same question is answered from the
-    // attacker's side, with a verdict first; a review isn't.
-    assert!(!p.contains("attacker's side"), "{p}");
-    review.mode = Some(teer::mode::Mode::Security);
-    let p = ask_prompt(&review, 1);
-    assert!(p.contains("attacker's side"), "{p}");
-    assert!(p.contains("\"Holds:\""), "{p}");
 }
 
 #[tokio::test]
@@ -257,7 +249,7 @@ fn screen(a: &App, w: u16, h: u16) -> String {
 fn panel(a: &App, w: u16, h: u16) -> String {
     let text = screen(a, w, h);
     let at = text
-        .find(" Ask about it ")
+        .find(" Ask about ")
         .unwrap_or_else(|| panic!("no ask panel:\n{text}"));
     let start = text[..at].rfind('\n').map_or(0, |n| n + 1);
     text[start..].to_string()
@@ -276,10 +268,10 @@ fn select(a: &mut App, id: &str) {
 fn ask_on(a: &mut App, id: &str) {
     select(a, id);
     code(a, KeyCode::Char('K'));
-    assert_eq!(a.screen, Screen::Unit);
-    assert_eq!(a.unit.id, id);
-    assert_eq!(a.unit.panel, Some(Panel::Ask));
-    assert!(a.unit.typing);
+    assert!(a.in_pane());
+    assert_eq!(a.selected_id().unwrap(), id);
+    assert!(a.pane.on_ask);
+    assert!(a.pane.typing);
 }
 
 #[test]
@@ -300,7 +292,7 @@ fn shift_k_asks_about_the_unit_on_show_and_shows_the_answer() {
     let q = &a.review.questions[0];
     assert_eq!(q.unit.as_deref(), Some(CHARGE));
     let text = panel(&a, 120, 40);
-    assert!(text.contains("› how is an order charged?"), "{text}");
+    assert!(text.contains("┃ how is an order charged?"), "{text}");
     assert!(text.contains(teer::tui::ask::ASKING), "{text}");
     // A second Enter on nothing asks nothing.
     assert!(code(&mut a, KeyCode::Enter).is_empty());
@@ -432,7 +424,7 @@ fn links_open_the_unit_in_the_unit_view_and_code_in_the_editor() {
     // tab: the newest answer's first link, the unit; then its two pieces of code.
     code(&mut a, KeyCode::Tab);
     assert_eq!(a.ask.link, Some(0));
-    assert!(!a.unit.typing);
+    assert!(!a.pane.typing);
     let text = panel(&a, 120, 120);
     assert!(
         text.contains("▌ ┃ charge_order  checkout.py:8-12"),
@@ -452,16 +444,16 @@ fn links_open_the_unit_in_the_unit_view_and_code_in_the_editor() {
     // tab past the last: typing again, and letters go into the question.
     code(&mut a, KeyCode::Tab);
     assert_eq!(a.ask.link, None);
-    assert!(a.unit.typing);
+    assert!(a.pane.typing);
     typed(&mut a, "j");
     assert_eq!(a.ask.draft, "j");
     // A unit: it opens here, the panel closed.
     code(&mut a, KeyCode::Tab);
     code(&mut a, KeyCode::Enter);
     assert_eq!(a.overlay, Overlay::None);
-    assert_eq!(a.screen, Screen::Unit);
-    assert_eq!(a.unit.id, CHARGE);
-    assert_eq!(a.unit.panel, None);
+    assert!(a.in_pane());
+    assert_eq!(a.selected_id().unwrap(), CHARGE);
+    assert!(!a.pane.on_ask);
 }
 
 #[test]
@@ -504,7 +496,7 @@ fn without_an_agent_or_when_it_fails_the_question_says_why() {
     ask_on(&mut a, CHARGE);
     typed(&mut a, "anything?");
     assert_eq!(code(&mut a, KeyCode::Enter), [Effect::Save]);
-    assert!(panel(&a, 120, 40).contains("✗ no agent"));
+    assert!(panel(&a, 120, 40).contains("no agent"));
     // With one, a failure says so and ctrl+r asks again.
     a.has_agent = true;
     let ctrl_r = Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
@@ -517,14 +509,14 @@ fn without_an_agent_or_when_it_fails_the_question_says_why() {
         index: 0,
         result: Err("boom".into()),
     });
-    assert!(panel(&a, 120, 40).contains("✗ boom · ^r asks again"));
+    assert!(panel(&a, 120, 40).contains("boom · ^r asks again"));
     // esc stops typing, the tile stays; esc again closes it.
     code(&mut a, KeyCode::Esc);
-    assert_eq!(a.unit.panel, Some(Panel::Ask));
-    assert!(!a.unit.typing);
+    assert!(a.pane.on_ask);
+    assert!(!a.pane.typing);
     code(&mut a, KeyCode::Esc);
-    assert_eq!(a.unit.panel, None);
-    assert_eq!(a.screen, Screen::Unit);
+    assert!(!a.pane.on_ask);
+    assert!(a.in_pane());
 }
 
 #[test]
@@ -561,7 +553,7 @@ fn the_conversation_stays_with_the_unit_and_follow_ups_get_it() {
     // Letters go into the question, not to the screen's keys (q, a, h…).
     typed(&mut a, "does it charge twice? q");
     assert_eq!(a.ask.draft, "does it charge twice? q");
-    assert_eq!(a.screen, Screen::Unit);
+    assert!(a.in_pane());
     assert_eq!(
         code(&mut a, KeyCode::Enter),
         [Effect::Save, Effect::Ask { index: 0 }]
@@ -573,7 +565,7 @@ fn the_conversation_stays_with_the_unit_and_follow_ups_get_it() {
         result: Ok(answer()),
     });
     let text = screen(&a, 160, 120);
-    assert!(text.contains("› does it charge twice? q"), "{text}");
+    assert!(text.contains("┃ does it charge twice? q"), "{text}");
     assert!(text.contains("charge_order checks the currency"), "{text}");
     assert!(text.contains("checkout.py:8-12 charging"), "{text}");
     // The conversation is about this unit: it is not noted again above it.
@@ -600,15 +592,15 @@ fn the_conversation_stays_with_the_unit_and_follow_ups_get_it() {
     // esc stops typing, h closes the tile, h again goes back to the queue;
     // the conversation is there when the tile opens on the unit again.
     code(&mut a, KeyCode::Esc);
-    assert_eq!(a.unit.panel, Some(Panel::Ask));
+    assert!(a.pane.on_ask);
     code(&mut a, KeyCode::Char('h'));
-    assert_eq!(a.unit.panel, None);
+    assert!(!a.pane.on_ask);
     code(&mut a, KeyCode::Char('h'));
-    assert_eq!(a.screen, Screen::Queue);
+    assert!(!a.in_pane());
     ask_on(&mut a, CHARGE);
     let text = panel(&a, 160, 120);
-    assert!(text.contains("› does it charge twice? q"), "{text}");
-    assert!(text.contains("› and if pay fails?"), "{text}");
+    assert!(text.contains("┃ does it charge twice? q"), "{text}");
+    assert!(text.contains("┃ and if pay fails?"), "{text}");
     // The queue's preview notes the answer on the unit.
     code(&mut a, KeyCode::Esc);
     code(&mut a, KeyCode::Char('h'));
@@ -626,18 +618,18 @@ fn a_question_left_unasked_waits_for_the_next_time() {
     // waits.
     code(&mut a, KeyCode::Esc);
     code(&mut a, KeyCode::Char('h'));
-    assert_eq!(a.unit.panel, None);
+    assert!(!a.pane.on_ask);
     assert!(a.review.questions.is_empty());
     code(&mut a, KeyCode::Char('K'));
-    assert!(a.unit.typing);
+    assert!(a.pane.typing);
     assert_eq!(a.ask.draft, "x");
     code(&mut a, KeyCode::Backspace);
     // Not typing, q closes the tile, then leaves the unit view, not teer.
     code(&mut a, KeyCode::Esc);
     assert!(!code(&mut a, KeyCode::Char('q')).contains(&Effect::Quit));
-    assert_eq!((a.screen, a.unit.panel), (Screen::Unit, None));
+    assert_eq!((a.in_pane(), a.pane.on_ask), (true, false));
     assert!(!code(&mut a, KeyCode::Char('q')).contains(&Effect::Quit));
-    assert_eq!(a.screen, Screen::Queue);
+    assert!(!a.in_pane());
 }
 
 #[test]

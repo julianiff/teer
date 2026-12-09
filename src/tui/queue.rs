@@ -1,45 +1,33 @@
-//! The queue: what teer opens on. The tree of the changed files (see
+//! The queue: teer's one screen. The tree of the changed files (see
 //! [`super::slim`]) and the changes of the file under the cursor (see
-//! [`super::preview`]) beside it on a wide terminal, else below it.
-//!
-//! Above them all, while the security lens is on, the attack-surface card
-//! (see [`crate::security::surface`]): a row per class the change touches
-//! (entry points, sinks, checks, packages, ci…), then what was checked and
-//! what nobody did. With nothing found it is one muted line that says only
-//! that; on a short terminal, one line. A click on an item
-//! selects its unit.
+//! [`super::preview`]) beside it on a wide terminal, else below it. The
+//! focus is on the tree or, after `l`, in the pane.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use unicode_width::UnicodeWidthStr;
 
 use super::app::{App, Target};
 use super::slim;
 use super::{preview, ui};
-use crate::security::Weight;
-use crate::security::order::severity_of;
-use crate::security::surface::{self, CHECKED, Item, NOT_CHECKED, Row, Surface};
-use crate::util::truncate;
+use crate::keymap::Action;
+use crate::severity::Severity;
 
-/// Most rows the attack-surface card takes, its borders included.
-const CARD_MOST: usize = 8;
-/// The card is drawn whole while it takes at most a third of the queue's
-/// rows and the queue is this wide; else it is one line.
-const CARD_SHARE: usize = 3;
-const CARD_MIN_WIDTH: usize = 40;
-/// Below this many rows the list gets them all: no card.
-const CARD_MIN_AREA: u16 = 6;
+/// Below this many rows the list gets them all: no severity bar.
+const BAR_MIN_AREA: u16 = 6;
 
-/// Draw the queue into `area`: the attack-surface card on top, the tree,
-/// and the changes of the file under the cursor beside or below it.
+/// Draw the queue into `area`: the tree, and the changes of the file under the cursor beside or below it.
 pub fn draw(f: &mut Frame, app: &App, area: Rect) {
     let area = ui::banner(f, app, area);
-    // Improve mode lists the inserts, not the units.
-    if app.mode.improves() {
-        super::improve::draw(f, app, area);
+    let area = draw_severity(f, app, area);
+    if app.flagged_only && app.order.is_empty() {
+        ui::draw_nothing(f, app, area, app.nothing_flagged_line());
+        return;
+    }
+    if app.proposed_only && app.order.is_empty() {
+        ui::draw_nothing(f, app, area, app.nothing_proposed_line());
         return;
     }
     let tree = app.rows();
@@ -47,286 +35,134 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
         ui::draw_empty(f, app, area);
         return;
     }
-    let area = draw_surface(f, app, area);
     let (list, pane) = preview::layout_of(app, area);
-    let rows = slim::build_queue(app, list.width);
-    let at = app.cursor_row().unwrap_or(0);
-    ui::draw_rows(f, app, list, &rows, at, Target::Row);
+    // The pane with the focus has the tree's room too where it is narrow.
+    if list.height > 0 {
+        let rows = slim::build_queue(app, list.width);
+        let at = app.cursor_row().unwrap_or(0);
+        ui::draw_rows(f, app, list, &rows, at, Target::Row);
+    }
     if let Some((rect, kind)) = pane {
-        preview::draw_preview(f, app, rect, kind);
+        preview::draw_pane(f, app, rect, kind);
     }
 }
 
-/// Draw the attack-surface card on top of `area` while it is shown
-/// (`zs`), each item a click target that selects its unit's file; what is
-/// left of `area`.
-fn draw_surface(f: &mut Frame, app: &App, area: Rect) -> Rect {
-    if !app.security.enabled
-        || !app.security.surface
-        || area.height < CARD_MIN_AREA
-        || area.width < 4
-    {
+/// The severity bar as text, and where its parts are in it.
+pub struct BarText {
+    pub text: String,
+    /// The setting that is on.
+    pub on: (usize, usize),
+    /// The flagged cell; empty with nothing flagged and every unit listed.
+    pub flagged: (usize, usize),
+    /// The proposed cell; empty with no proposed change and every unit
+    /// listed.
+    pub proposed: (usize, usize),
+    /// Where what follows the cells starts.
+    pub end: usize,
+}
+
+/// The severity bar's text: each setting with how many units it lists,
+/// the one that is on in brackets; the flagged units, in brackets while
+/// only they are listed (`zf`); then the fix round once there is one, and
+/// what `<space>M` would send.
+pub fn severity_bar(app: &App) -> BarText {
+    let bar = app.severity_bar();
+    let mut text = String::from(" Severity");
+    let mut on = (0, 0);
+    let settings = [Severity::Low, Severity::Medium, Severity::High];
+    for (s, n) in settings.into_iter().zip(bar.counts) {
+        text.push_str("  ");
+        let cell = format!("{} {n}", s.setting());
+        if s == bar.setting {
+            on = (text.len(), text.len() + cell.len() + 2);
+            text.push_str(&format!("[{cell}]"));
+        } else {
+            text.push_str(&cell);
+        }
+    }
+    let mut flagged = (text.len(), text.len());
+    if bar.flagged_only || bar.flagged > 0 {
+        text.push_str("  ");
+        let cell = format!("flagged {}", bar.flagged);
+        let start = text.len();
+        text.push_str(&if bar.flagged_only {
+            format!("[{cell}]")
+        } else {
+            cell
+        });
+        flagged = (start, text.len());
+    }
+    let mut proposed = (text.len(), text.len());
+    if bar.proposed_only || bar.proposed > 0 {
+        text.push_str("  ");
+        let cell = format!("proposed {}", bar.proposed);
+        let start = text.len();
+        text.push_str(&if bar.proposed_only {
+            format!("[{cell}]")
+        } else {
+            cell
+        });
+        proposed = (start, text.len());
+    }
+    let end = text.len();
+    let round = (bar.round > 0).then(|| format!("round {} of {}", bar.round, bar.max_rounds));
+    let more: Vec<String> = round.into_iter().chain(app.fix_line()).collect();
+    if !more.is_empty() {
+        text.push_str("   ");
+        text.push_str(&more.join(" · "));
+    }
+    BarText {
+        text,
+        on,
+        flagged,
+        proposed,
+        end,
+    }
+}
+
+/// Draw the severity bar on top of `area` (a click on it goes to the next
+/// setting, as `zp` does; one on the flagged cell lists only the flagged
+/// units or every unit again, as `zf` does); what is left of `area`. A review with no unit
+/// to list, and a terminal too short, have none.
+fn draw_severity(f: &mut Frame, app: &App, area: Rect) -> Rect {
+    if area.height < BAR_MIN_AREA || app.severity_bar().counts[0] == 0 {
         return area;
     }
-    let s = surface::surface(&app.review);
-    let card = surface_card(app, &s, area.width as usize, area.height as usize);
-    let h = (card.lines.len() as u16).min(area.height);
-    let top = Rect::new(area.x, area.y, area.width, h);
+    let t = &app.theme;
+    let BarText {
+        text,
+        on: (a, b),
+        flagged: (c, d),
+        proposed: (p, q),
+        end,
+    } = severity_bar(app);
+    let bold = t.text().add_modifier(Modifier::BOLD);
+    let flagged = if app.flagged_only { bold } else { t.muted() };
+    let proposed = if app.proposed_only { bold } else { t.muted() };
+    let line = Line::from(vec![
+        Span::styled(text[..a].to_string(), t.muted()),
+        Span::styled(text[a..b].to_string(), bold),
+        Span::styled(text[b..c].to_string(), t.muted()),
+        Span::styled(text[c..d].to_string(), flagged),
+        Span::styled(text[d..p].to_string(), t.muted()),
+        Span::styled(text[p..q].to_string(), proposed),
+        Span::styled(text[end..].to_string(), t.accent()),
+    ]);
+    let top = Rect::new(area.x, area.y, area.width, 1);
+    f.render_widget(Paragraph::new(line), top);
     let mut targets = app.targets.borrow_mut();
-    for spot in &card.spots {
-        if let Some(pos) = app.position_of(&spot.unit) {
-            let at = Rect::new(
-                area.x + spot.x as u16,
-                area.y + spot.line as u16,
-                spot.w as u16,
-                1,
-            );
-            targets.push((at, Target::Unit(pos)));
-        }
+    targets.push((top, Target::Action(Action::ToggleSeverity)));
+    // The cells are ASCII: a byte is a column.
+    let cell = Rect::new(area.x + c as u16, area.y, (d - c) as u16, 1).intersection(top);
+    if !cell.is_empty() {
+        targets.push((cell, Target::Action(Action::ToggleFlagged)));
+    }
+    let cell = Rect::new(area.x + p as u16, area.y, (q - p) as u16, 1).intersection(top);
+    if !cell.is_empty() {
+        targets.push((cell, Target::Action(Action::ToggleProposed)));
     }
     drop(targets);
-    ui::text_area(app, top, 0);
-    f.render_widget(Paragraph::new(card.lines), top);
-    Rect::new(area.x, area.y + h, area.width, area.height - h)
-}
-
-/// The attack-surface card as lines, and where its items are.
-pub(super) struct Card {
-    pub lines: Vec<Line<'static>>,
-    pub spots: Vec<Spot>,
-}
-
-/// An item of the card on screen: its line, first cell, cells, and the
-/// unit it is on.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Spot {
-    pub line: usize,
-    pub x: usize,
-    pub w: usize,
-    pub unit: String,
-}
-
-/// An item's cells in a row: the first, how many, its unit (none for ` · `
-/// and `+N more`), and its spans.
-type Placed = (usize, usize, Option<String>, Vec<Span<'static>>);
-
-/// `checked: auth · … · config` and `not: denial of service · …`.
-fn checked_texts() -> (String, String) {
-    (
-        format!("checked: {}", CHECKED.join(" · ")),
-        format!("not: {}", NOT_CHECKED.join(" · ")),
-    )
-}
-
-/// The card for `s`, `width` cells wide, over a queue of `rows` rows. With
-/// nothing found, one muted line that says so: never that it is safe. Else
-/// a rounded box titled "attack surface": a row per class
-/// (at most [`CARD_MOST`] rows in all; past that, the most severe classes
-/// keep their rows and one row names the rest), then what was checked and
-/// what wasn't. When the box would take more than a third of the rows, or
-/// the width is short, one line: the classes with how many items each,
-/// then what was checked.
-pub(super) fn surface_card(app: &App, s: &Surface, width: usize, rows: usize) -> Card {
-    let t = &app.theme;
-    let one = |spans: Vec<Span<'static>>| {
-        let mut line = Line::from(spans);
-        if line.width() > width {
-            line = Line::styled(truncate(&plain(&line), width), t.muted());
-        }
-        Card {
-            lines: vec![line],
-            spots: Vec::new(),
-        }
-    };
-    if s.is_empty() {
-        return one(vec![Span::styled(
-            format!(" {} nothing found", crate::mode::Mode::Security.icon()),
-            t.muted(),
-        )]);
-    }
-    let (checked, not) = checked_texts();
-    let inner = width.saturating_sub(4);
-    // What was checked on one line when it fits, else two.
-    let gap = "   ";
-    let checked_lines = if checked.width() + gap.width() + not.width() <= inner {
-        vec![format!("{checked}{gap}{not}")]
-    } else {
-        vec![checked.clone(), not]
-    };
-    let room = CARD_MOST - 2 - checked_lines.len();
-    let height = 2 + s.rows.len().min(room) + checked_lines.len();
-    if width < CARD_MIN_WIDTH || height * CARD_SHARE > rows {
-        let mut spans = vec![Span::styled(" attack surface: ", t.bold())];
-        for (k, r) in s.rows.iter().enumerate() {
-            if k > 0 {
-                spans.push(Span::styled(" · ", t.muted()));
-            }
-            spans.push(Span::styled(
-                format!("{} {}", r.label, r.items.len()),
-                weight_style(app, r.items[0].weight),
-            ));
-        }
-        spans.push(Span::styled(format!("{gap}{checked}"), t.muted()));
-        return one(spans);
-    }
-    // Too many classes: the most severe keep their rows, in the card's
-    // order, and one row names the rest.
-    let keep: Vec<usize> = if s.rows.len() > room {
-        let mut by_rank: Vec<usize> = (0..s.rows.len()).collect();
-        by_rank.sort_by_key(|&i| std::cmp::Reverse(s.rows[i].rank()));
-        by_rank.truncate(room - 1);
-        by_rank
-    } else {
-        (0..s.rows.len()).collect()
-    };
-    let rows_where = |kept: bool| -> Vec<&Row> {
-        (s.rows.iter().enumerate())
-            .filter(|(i, _)| keep.contains(i) == kept)
-            .map(|(_, r)| r)
-            .collect()
-    };
-    let (kept, left) = (rows_where(true), rows_where(false));
-    let more = "more";
-    let label_w = kept
-        .iter()
-        .map(|r| r.label.width())
-        .chain((!left.is_empty()).then(|| more.width()))
-        .max()
-        .unwrap_or(0);
-    let boxed = |content: Vec<Span<'static>>| {
-        let used: usize = content.iter().map(|s| s.content.width()).sum();
-        let mut spans = vec![Span::styled("│ ", t.muted())];
-        spans.extend(content);
-        spans.push(Span::raw(" ".repeat(inner.saturating_sub(used))));
-        spans.push(Span::styled(" │", t.muted()));
-        Line::from(spans)
-    };
-    let mut lines = vec![slim::top_edge(app, width, "attack surface", t.text())];
-    let mut spots = Vec::new();
-    let items_w = inner.saturating_sub(label_w + 2);
-    // Cells from the card's left edge to a row's first item.
-    let x0 = 2 + label_w + 2;
-    for r in &kept {
-        let line = lines.len();
-        let mut content = vec![Span::styled(format!("{:<label_w$}  ", r.label), t.muted())];
-        for (x, w, unit, spans) in fit_items(app, &r.items, items_w) {
-            if let Some(unit) = unit {
-                spots.push(Spot {
-                    line,
-                    x: x0 + x,
-                    w,
-                    unit,
-                });
-            }
-            content.extend(spans);
-        }
-        lines.push(boxed(content));
-    }
-    if !left.is_empty() {
-        let names: Vec<String> = left
-            .iter()
-            .map(|r| format!("{} {}", r.label, r.items.len()))
-            .collect();
-        lines.push(boxed(vec![
-            Span::styled(format!("{more:<label_w$}  "), t.muted()),
-            Span::styled(truncate(&names.join(" · "), items_w), t.muted()),
-        ]));
-    }
-    for l in checked_lines {
-        lines.push(boxed(vec![Span::styled(truncate(&l, inner), t.muted())]));
-    }
-    lines.push(slim::bottom_edge(app, width));
-    Card { lines, spots }
-}
-
-/// The style of an item that weighs `w`.
-fn weight_style(app: &App, w: Weight) -> Style {
-    match w {
-        Weight::Note => app.theme.text(),
-        w => app.theme.risk(severity_of(w)),
-    }
-}
-
-/// An item as spans: `! ` before a finding, `✗ ` before a check that is
-/// gone, its text in its weight's colour, ` ×2` after when on several units.
-fn item_spans(app: &App, it: &Item) -> Vec<Span<'static>> {
-    let style = weight_style(app, it.weight);
-    let mut spans = Vec::new();
-    if it.finding {
-        spans.push(Span::styled("! ", style.add_modifier(Modifier::BOLD)));
-    } else if it.gone {
-        spans.push(Span::styled("✗ ", style));
-    }
-    spans.push(Span::styled(it.text.clone(), style));
-    if it.units > 1 {
-        spans.push(Span::styled(format!(" ×{}", it.units), app.theme.muted()));
-    }
-    spans
-}
-
-/// The items of a row in `w` cells: as many whole items as fit with ` · `
-/// between them and `+N more` for the rest; the first cut short when not
-/// even it fits.
-fn fit_items(app: &App, items: &[Item], w: usize) -> Vec<Placed> {
-    let t = &app.theme;
-    let sep = " · ";
-    let more = |n: usize| format!("{sep}+{n} more");
-    let spans: Vec<Vec<Span<'static>>> = items.iter().map(|it| item_spans(app, it)).collect();
-    let widths: Vec<usize> = spans
-        .iter()
-        .map(|s| s.iter().map(|s| s.content.width()).sum())
-        .collect();
-    let n = items.len();
-    // Cells of the first `k` items, the separators and what says how many
-    // are left.
-    let cells = |k: usize| {
-        let rest = if k < n { more(n - k).width() } else { 0 };
-        widths[..k].iter().sum::<usize>() + sep.width() * k.saturating_sub(1) + rest
-    };
-    let mut out: Vec<Placed> = Vec::new();
-    let Some(k) = (1..=n).rev().find(|&k| cells(k) <= w) else {
-        // Not even the first whole: it, cut, and how many more if they fit.
-        let Some(first) = items.first() else {
-            return out;
-        };
-        let tail = if n > 1 { more(n - 1) } else { String::new() };
-        let tail = if tail.width() + 4 <= w {
-            tail
-        } else {
-            String::new()
-        };
-        let text = truncate(&plain(&Line::from(spans[0].clone())), w - tail.width());
-        let cut = text.width();
-        out.push((
-            0,
-            cut,
-            Some(first.unit.clone()),
-            vec![Span::styled(text, weight_style(app, first.weight))],
-        ));
-        if !tail.is_empty() {
-            out.push((cut, tail.width(), None, vec![Span::styled(tail, t.muted())]));
-        }
-        return out;
-    };
-    let mut x = 0;
-    for (i, s) in spans.into_iter().take(k).enumerate() {
-        if i > 0 {
-            out.push((x, sep.width(), None, vec![Span::styled(sep, t.muted())]));
-            x += sep.width();
-        }
-        out.push((x, widths[i], Some(items[i].unit.clone()), s));
-        x += widths[i];
-    }
-    if k < n {
-        let tail = more(n - k);
-        out.push((x, tail.width(), None, vec![Span::styled(tail, t.muted())]));
-    }
-    out
-}
-
-/// A line's text without its styles.
-fn plain(l: &Line) -> String {
-    l.spans.iter().map(|s| s.content.as_ref()).collect()
+    Rect::new(area.x, area.y + 1, area.width, area.height - 1)
 }
 
 #[cfg(test)]
@@ -335,7 +171,6 @@ mod tests {
     use crate::config::Config;
     use crate::keymap::Keymap;
     use crate::review::model::{Decision, Prep, Range, Review, Unit, UnitKind, UnitStatus};
-    use crate::session::app::Screen;
     use std::path::PathBuf;
     use unicode_width::UnicodeWidthStr;
 
@@ -357,6 +192,7 @@ mod tests {
             callees: Vec::new(),
             decision,
             summary: None,
+            explain: None,
             nbc_reason: None,
             dive: Default::default(),
             accepted_by: None,
@@ -388,10 +224,10 @@ mod tests {
             history: Default::default(),
             branch: None,
             cursor: None,
-            mode: None,
+            severity: None,
+            flow: Default::default(),
         };
         let mut app = App::new(review, Config::default(), Keymap::default());
-        app.screen = Screen::Queue;
         app.rebuild_order();
         app
     }
@@ -419,15 +255,89 @@ mod tests {
     }
 
     #[test]
+    fn zf_lists_only_the_flagged_units_and_the_bar_says_so() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let mut app = three();
+        // Nothing flagged and every unit listed: the bar has no flagged cell.
+        app.review.units[1].decision = Decision::Pending;
+        let s = render(&app, 160, 30);
+        // Under the header.
+        let bar = 1;
+        assert_eq!(s[bar].trim_end(), " Severity  [all 3]  medium+ 0  high 0");
+        // On with nothing flagged: the cell, and the queue says so.
+        app.run_action(Action::ToggleFlagged, None);
+        let s = render(&app, 160, 30);
+        assert_eq!(
+            s[bar].trim_end(),
+            " Severity  [all 3]  medium+ 0  high 0  [flagged 0]"
+        );
+        assert_eq!(
+            s[bar + 2].trim_end(),
+            " Nothing is flagged: f flags a unit. zf lists every unit again."
+        );
+        assert!(!s.join("\n").contains("charge.rs"), "{s:#?}");
+        // A click on the cell is `zf`: every unit again.
+        let click = |app: &mut App, column: u16| {
+            app.on_mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column,
+                row: bar as u16,
+                modifiers: KeyModifiers::NONE,
+            });
+        };
+        let cell = s[bar].find("[flagged").unwrap() as u16;
+        click(&mut app, cell + 2);
+        assert!(!app.flagged_only);
+        assert!(render(&app, 160, 30).join("\n").contains("charge.rs"));
+        // Something flagged: listed alone, its count in brackets.
+        app.review.units[1].decision = Decision::Investigate;
+        let s = render(&app, 160, 30);
+        assert!(
+            s[bar].contains("high 0  flagged 1   ␣M sends"),
+            "{}",
+            s[bar]
+        );
+        let cell = s[bar].find("flagged 1").unwrap() as u16;
+        click(&mut app, cell);
+        assert!(app.flagged_only);
+        let s = render(&app, 160, 30);
+        assert!(
+            s[bar].contains("high 0  [flagged 1]   ␣M sends"),
+            "{}",
+            s[bar]
+        );
+        let text = s.join("\n");
+        assert!(text.contains("routes.rs"), "{text}");
+        assert!(
+            !text.contains("charge.rs") && !text.contains("cart.rs"),
+            "{text}"
+        );
+        // A click elsewhere on the bar is still `zp`.
+        click(&mut app, 3);
+        assert!(app.flagged_only);
+        assert_eq!(app.severity, Severity::Medium);
+        // It fits any size.
+        for (w, h) in [(120, 40), (60, 12), (20, 6), (8, 3)] {
+            render(&app, w, h);
+        }
+    }
+
+    #[test]
     fn the_queue_draws_rows_preview_and_bar_at_any_size() {
         let mut app = three();
         app.review.intent.summary = Some("Refunds, retried.".into());
         let s = render(&app, 160, 30);
         assert_eq!(s[0].trim_end(), " your changes");
         assert_eq!(s[1].trim_end(), " Refunds, retried.");
+        // The severity bar: what each setting lists, what is flagged, and
+        // what `␣M` sends.
+        assert_eq!(
+            s[2].trim_end(),
+            " Severity  [all 3]  medium+ 0  high 0  flagged 1   ␣M sends 1 flagged unit to your agent"
+        );
         // The tree on the left, the cursor on its first file; beside it
         // that file's unit.
-        let tree: Vec<String> = s[2..8]
+        let tree: Vec<String> = s[3..9]
             .iter()
             .map(|l| {
                 l.split('│')
@@ -440,15 +350,15 @@ mod tests {
         assert_eq!(
             tree,
             [
-                " ▾ src",
-                "   ▾ billing",
+                "   src/",
+                "     billing/",
                 "▌    ┃ charge.rs",
-                "     ┃ routes.rs ⚑",
-                "   ▾ ui",
+                "     ┃ routes.rs flagged",
+                "     ui/",
                 "     ┃ cart.rs",
             ]
         );
-        assert!(s[2].contains("┃ symbol_0"), "{}", s[2]);
+        assert!(s[3].contains("┃ symbol_0"), "{}", s[3]);
         let bar = s.last().unwrap();
         assert!(
             bar.starts_with(" 1 pending · 1 flagged · 1 accepted"),

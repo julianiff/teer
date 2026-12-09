@@ -3,22 +3,20 @@
 //! with one child each is one row (`src/tui`). Every directory starts
 //! open; `l` folds one and opens it again ([`App::folded`], by path, so a
 //! re-run keeps it). The cursor is on a row: a file ([`App::sel`] is then
-//! one of its units: its lead unit, or the unit a jump went to) or a
-//! directory ([`App::dir`]). Files teer can't show are rows the cursor
+//! one of its units: its lead unit, or the unit a jump, `]]`/`[[` or a
+//! decision went to) or a directory ([`App::dir`]). Files teer can't show are rows the cursor
 //! skips.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
-
-use super::app::{App, Effect, Screen};
+use super::app::{App, Effect};
 use crate::review::attention::Level;
 use crate::review::model::{Decision, Prep};
 
 /// What a row of the tree is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowKind {
     Dir,
     File,
@@ -54,7 +52,7 @@ impl TreeRow {
 }
 
 /// What a file's row says about its listed units.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileFacts {
     /// The most attention one of them needs.
     pub level: Level,
@@ -64,10 +62,10 @@ pub struct FileFacts {
     pub flagged: bool,
     /// One is being described.
     pub preparing: bool,
-    /// A second model disputes one.
-    pub disputed: bool,
     /// The last re-run found one changed or new.
     pub changed: bool,
+    /// How the units that went to the agent stand: the worst of them.
+    pub fix: Option<super::flow::FixState>,
 }
 
 /// Is `file` under directory `dir`? A file is never under its own path: a
@@ -275,10 +273,8 @@ impl App {
             done: units().all(|u| u.decision == Decision::Accepted),
             flagged: units().any(|u| u.decision == Decision::Investigate),
             preparing: units().any(|u| u.prep == Prep::Pending),
-            disputed: at
-                .clone()
-                .any(|p| !self.levels[self.order[p]].doubts.is_empty()),
             changed: units().any(|u| self.changed.contains(&u.id)),
+            fix: units().filter_map(|u| self.fix_state(&u.id)).max(),
         })
     }
 
@@ -318,6 +314,7 @@ impl App {
     pub(crate) fn cursor_to(&mut self, pos: usize) {
         self.sel = pos.min(self.order.len().saturating_sub(1));
         self.dir = None;
+        self.pane_reveal.set(false);
         if self.order.is_empty() {
             return;
         }
@@ -326,11 +323,10 @@ impl App {
     }
 
     /// Put the cursor on the file of the unit at `pos` as a move over the
-    /// rows does: in the queue, its lead unit is selected.
+    /// rows does: its lead unit is selected.
     pub(crate) fn row_to(&mut self, pos: usize) {
         self.cursor_to(pos);
-        if self.screen == Screen::Queue
-            && !self.order.is_empty()
+        if !self.order.is_empty()
             && let Some(lead) = self.lead_pos(&self.file_at(self.sel).clone())
         {
             self.sel = lead;
@@ -344,6 +340,7 @@ impl App {
         let Some(row) = rows.get(i) else {
             return Vec::new();
         };
+        self.pane_reveal.set(false);
         match row.kind {
             RowKind::Skipped => return Vec::new(),
             RowKind::File => {

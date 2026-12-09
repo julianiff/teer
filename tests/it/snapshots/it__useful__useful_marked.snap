@@ -1,0 +1,35 @@
+---
+source: tests/it/useful.rs
+assertion_line: 476
+expression: "frame.join(\"\\n\")"
+---
+ your changes
+ Severity  [all 1]  medium+ 1  high 1
+▌┃ f.py                 ┃ ┃ charge_order
+                        ┃   high risk
+                        ┃   · Expensive to undo: A customer can be charged three times.
+                        ┃   Charges with retries.
+                        ┃     1   line_1 = 1
+                        ┃     2   line_2 = 2
+                        ┃     3 - line_3 = 3
+                        ┃     3 + charge(order, retries=3)
+                        ┃       ╭ high · useful ────────────────────────╮
+                        ┃       │ Retries the charge up to three times. │
+                        ┃       ╰───────────────────────────────────────╯
+                        ┃       ╭ expensive to undo · not useful ────────╮
+                        ┃       │ A customer can be charged three times. │
+                        ┃       ╰────────────────────────────────────────╯
+                        ┃     4   line_4 = 4
+                        ┃     5   line_5 = 5
+                        ┃   ...
+                        ┃    31   line_31 = 31
+                        ┃    32   line_32 = 32
+                        ┃    33 - line_33 = 33
+                        ┃    33 + pass  # no receipt
+                        ┃       ╭ low ───────────────────────────────╮
+                        ┃       │ No longer sends the receipt email. │
+                        ┃       ╰────────────────────────────────────╯
+                        ┃    34   line_34 = 34
+                        ┃    35   line_35 = 35
+                        ┃
+ 1 pending   a accept     Marked not useful: A customer can be charged three times. (finding 2 of 3; 1- marks finding 1)

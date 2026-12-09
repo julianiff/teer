@@ -1,4 +1,4 @@
-//! Undo and redo of decisions (`history.undo`, `history.redo`), one stack
+//! Undo of decisions (`history.undo`), one stack
 //! per review, saved with it so they survive quitting; a re-run keeps the
 //! steps of units whose code didn't change (`store::merge_previous`). A
 //! flag's step also holds the note typed on the line it opened, so `u`
@@ -13,9 +13,6 @@ pub struct History {
     /// Steps to undo, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub undo: Vec<Step>,
-    /// Steps undone, to redo, the latest undone last.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub redo: Vec<Step>,
 }
 
 /// One decision action: a unit, or every unit of a file or a selection.
@@ -27,6 +24,20 @@ pub struct Step {
     /// selection), in the order they were written.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<NoteChange>,
+    /// The findings marked useful or not (`+`, `-`): a step of its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<MarkChange>,
+}
+
+/// What a step did to the mark on a finding of unit `id`
+/// (`Dive.useful`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkChange {
+    pub id: String,
+    /// The finding's key.
+    pub finding: String,
+    pub before: Option<bool>,
+    pub after: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,7 +66,7 @@ pub struct Note {
 
 impl History {
     pub fn is_empty(&self) -> bool {
-        self.undo.is_empty() && self.redo.is_empty()
+        self.undo.is_empty()
     }
 
     /// Is there a step to undo?
@@ -63,47 +74,33 @@ impl History {
         !self.undo.is_empty()
     }
 
-    /// Is there an undone step to redo?
-    pub fn can_redo(&self) -> bool {
-        !self.redo.is_empty()
-    }
-
-    /// Record a step that was just made. A new step forgets what was undone.
+    /// Record a step that was just made.
     /// Changes that change nothing are left out, and a step of none is not kept.
     pub fn record(&mut self, mut step: Step) {
         step.changes.retain(|c| c.before != c.after);
         step.notes.retain(|n| n.before != n.after);
-        if step.changes.is_empty() && step.notes.is_empty() {
+        step.marks.retain(|m| m.before != m.after);
+        if step.changes.is_empty() && step.notes.is_empty() && step.marks.is_empty() {
             return;
         }
         self.undo.push(step);
-        self.redo.clear();
     }
 
     /// The step to take back: put each change's `before` back, last first.
     pub fn undo(&mut self) -> Option<Step> {
-        let step = self.undo.pop()?;
-        self.redo.push(step.clone());
-        Some(step)
-    }
-
-    /// The step to make again: put each change's `after` back.
-    pub fn redo(&mut self) -> Option<Step> {
-        let step = self.redo.pop()?;
-        self.undo.push(step.clone());
-        Some(step)
+        self.undo.pop()
     }
 
     /// Keep only changes to units `keep` says are still the same, and the
     /// steps that still have one (after a re-run).
     pub fn retain_units(&mut self, keep: impl Fn(&str) -> bool) {
-        for stack in [&mut self.undo, &mut self.redo] {
-            for step in stack.iter_mut() {
-                step.changes.retain(|c| keep(&c.id));
-                step.notes.retain(|n| keep(&n.id));
-            }
-            stack.retain(|s| !s.changes.is_empty() || !s.notes.is_empty());
+        for step in self.undo.iter_mut() {
+            step.changes.retain(|c| keep(&c.id));
+            step.notes.retain(|n| keep(&n.id));
+            step.marks.retain(|m| keep(&m.id));
         }
+        self.undo
+            .retain(|s| !s.changes.is_empty() || !s.notes.is_empty() || !s.marks.is_empty());
     }
 }
 
@@ -138,15 +135,12 @@ mod tests {
     }
 
     #[test]
-    fn undo_then_redo_then_a_new_step_forgets_the_redo() {
+    fn undo_takes_the_steps_back_last_first() {
         let mut h = History::default();
         h.record(step("a", Decision::Pending, Decision::Accepted));
         h.record(step("b", Decision::Pending, Decision::Investigate));
         assert_eq!(h.undo().unwrap().changes[0].id, "b");
-        assert_eq!(h.redo().unwrap().changes[0].id, "b");
-        assert_eq!(h.undo().unwrap().changes[0].id, "b");
         h.record(step("c", Decision::Pending, Decision::Accepted));
-        assert!(h.redo().is_none());
         assert_eq!(h.undo().unwrap().changes[0].id, "c");
         assert_eq!(h.undo().unwrap().changes[0].id, "a");
         assert!(h.undo().is_none());
@@ -179,12 +173,10 @@ mod tests {
             ],
             ..Default::default()
         });
-        h.undo();
         h.retain_units(|id| id != "a" && id != "b");
-        assert!(h.undo.is_empty());
-        assert_eq!(h.redo.len(), 1);
-        assert_eq!(h.redo[0].changes.len(), 1);
-        assert_eq!(h.redo[0].changes[0].id, "c");
+        assert_eq!(h.undo.len(), 1);
+        assert_eq!(h.undo[0].changes.len(), 1);
+        assert_eq!(h.undo[0].changes[0].id, "c");
     }
 
     #[test]

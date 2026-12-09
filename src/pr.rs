@@ -1,4 +1,4 @@
-//! `teer pr <url>`: review a GitHub-style pull request of the current
+//! `teer <url>`: review a GitHub-style pull request of the current
 //! repository, using plain git only.
 //!
 //! The PR's refs are fetched from the matching remote into `refs/teer/pr/<n>/`,
@@ -186,11 +186,84 @@ pub fn parse_target(input: &str) -> Result<Target> {
     Ok(Target::Url(input.to_string()))
 }
 
+/// The GitHub repository a remote of this clone points at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoRef {
+    pub remote: String,
+    pub host: String,
+    pub owner: String,
+    pub repo: String,
+}
+
+/// The remote `gh repo set-default` picked (`remote.<name>.gh-resolved`).
+fn gh_default_remote(repo: &Path) -> Option<String> {
+    git_ok(
+        repo,
+        &["config", "--get-regexp", r"^remote\..*\.gh-resolved$"],
+    )?
+    .lines()
+    .filter_map(|l| l.split_whitespace().next())
+    .filter_map(|k| k.strip_prefix("remote.")?.strip_suffix(".gh-resolved"))
+    .map(String::from)
+    .next()
+}
+
+fn repo_ref(repo: &Path, remote: &str) -> Option<RepoRef> {
+    remote_urls(repo, remote).iter().find_map(|u| {
+        let (host, owner, name) = parse_remote_url(u)?;
+        (valid_host(&host) && valid_name(&owner) && valid_name(&name)).then(|| RepoRef {
+            remote: remote.to_string(),
+            host,
+            owner,
+            repo: name,
+        })
+    })
+}
+
+/// The GitHub repository behind this clone: the one behind the remote
+/// `gh repo set-default` chose, else `upstream`, else `origin`, else the
+/// first remote that names a `<host>/<owner>/<repo>`.
+pub fn target_repo(repo: &Path) -> Result<RepoRef> {
+    let names = remotes(repo)?;
+    let mut order: Vec<&str> = Vec::new();
+    let preferred = gh_default_remote(repo);
+    for want in [preferred.as_deref(), Some("upstream"), Some("origin")]
+        .into_iter()
+        .flatten()
+    {
+        if names.iter().any(|n| n == want) && !order.contains(&want) {
+            order.push(want);
+        }
+    }
+    for n in &names {
+        if !order.contains(&n.as_str()) {
+            order.push(n);
+        }
+    }
+    if let Some(r) = order.iter().find_map(|n| repo_ref(repo, n)) {
+        return Ok(r);
+    }
+    let mut msg =
+        String::from("none of this repository's remotes points to a GitHub repository.\n");
+    if names.is_empty() {
+        msg.push_str("This repository has no remotes.");
+    } else {
+        msg.push_str("Remotes of this repository:");
+        for n in &names {
+            let shown = remote_urls(repo, n)
+                .first()
+                .map(|u| display_url(u))
+                .unwrap_or_default();
+            msg.push_str(&format!("\n  {n}  {shown}"));
+        }
+    }
+    bail!(msg)
+}
+
 /// The URL of pull request `number` of the GitHub repository behind this
-/// clone's remotes, picked as `teer pr` picks it
-/// ([`crate::pr_list::target_repo`]).
+/// clone's remotes ([`target_repo`]).
 pub fn url_of_number(repo: &Path, number: u32) -> Result<String> {
-    let target = crate::pr_list::target_repo(repo)
+    let target = target_repo(repo)
         .with_context(|| format!("pull request #{number} needs a GitHub remote"))?;
     Ok(format!(
         "https://{}/{}/{}/pull/{number}",
@@ -613,10 +686,6 @@ fn worktrees_root() -> PathBuf {
 /// virus scanner looking at every new file); switching costs one per change.
 const KEPT: &str = "checkout";
 
-/// The checkout the Behavior probe runs in (see `review::behavior`): one per
-/// repository, next to [`KEPT`], switched to the base of each run.
-const PROBE: &str = "probe";
-
 fn repo_dir(repo: &Path) -> PathBuf {
     worktrees_root().join(hash_hex(&[repo.to_string_lossy().as_bytes()]))
 }
@@ -676,7 +745,7 @@ fn is_teer_dir(dir: &Path) -> bool {
         .all(|c| matches!(c, std::path::Component::Normal(_)));
     let ours = parts.get(1).is_some_and(|p| {
         let name = p.as_os_str().to_string_lossy();
-        name == KEPT || name == PROBE || name.starts_with("pr-")
+        name == KEPT || name.starts_with("pr-")
     });
     normal
         && parts.len() == 2
@@ -961,51 +1030,6 @@ fn setup(repo: &Path, head: &str) -> Result<PathBuf> {
     Ok(base)
 }
 
-/// The probe checkout of a repository, locked for this run (see [`PROBE`]).
-/// The lock goes when this is dropped; the checkout stays for the next run.
-#[derive(Debug)]
-pub struct ProbeTree {
-    pub dir: PathBuf,
-    /// `<hash>/probe-cache`: temp files and build output of probe runs.
-    pub cache: PathBuf,
-    _lock: std::fs::File,
-}
-
-impl ProbeTree {
-    /// Exactly `base` again: everything a run left behind is removed.
-    pub fn reset(&self, base: &str) -> Result<()> {
-        switch(&self.dir, base)
-    }
-}
-
-/// The probe checkout of `repo`, at `base` with nothing else in it. Fails
-/// while another teer run is using it.
-pub fn probe_tree(repo: &Path, base: &str) -> Result<ProbeTree> {
-    let root = setup(repo, base)?;
-    let lock = lock_named(&root, PROBE)
-        .context("couldn't lock the probe checkout")?
-        .context("another teer run is using this repository's probe checkout")?;
-    let dir = root.join(PROBE);
-    let cache = root.join(format!("{PROBE}-cache"));
-    std::fs::create_dir_all(&cache)?;
-    let switched = is_registered(repo, &dir)
-        && switch(&dir, base)
-            .inspect_err(|e| crate::log::write(&format!("rebuilding the probe checkout: {e:#}")))
-            .is_ok();
-    if !switched {
-        remove_worktree(repo, &dir);
-        if let Err(e) = add_worktree(repo, &dir, base) {
-            remove_worktree(repo, &dir);
-            return Err(e);
-        }
-    }
-    Ok(ProbeTree {
-        dir,
-        cache,
-        _lock: lock,
-    })
-}
-
 // ---------------------------------------------------------------- PR text
 
 /// How long `gh pr view` may take; the review goes on without its answer.
@@ -1091,84 +1115,6 @@ pub fn fetch_meta(
     parse_meta(&String::from_utf8_lossy(&stdout))
 }
 
-/// Ask GitHub for the code-scanning alerts open on the PR's head: `gh api
-/// repos/<owner>/<repo>/code-scanning/alerts?ref=refs/pull/<n>/head&state=open&per_page=100`
-/// (with `--hostname` off github.com), no shell, no prompt, killed after
-/// `timeout`; each as an import ([`crate::security::sarif::from_alerts`]).
-/// The error (gh missing, code scanning off or not allowed: a 403 or 404)
-/// is tidied for the log.
-pub fn fetch_alerts(
-    gh: &std::ffi::OsStr,
-    cwd: &Path,
-    info: &PrInfo,
-    timeout: std::time::Duration,
-) -> std::result::Result<Vec<crate::security::sarif::Imported>, String> {
-    use crate::approve::tidy_output;
-    if !info_is_valid(info) {
-        return Err("invalid pull request".into());
-    }
-    let endpoint = format!(
-        "repos/{}/{}/code-scanning/alerts?ref=refs/pull/{}/head&state=open&per_page=100",
-        info.owner, info.repo, info.number
-    );
-    let mut cmd = std::process::Command::new(gh);
-    cmd.arg("api");
-    if info.host != "github.com" || info.port.is_some() {
-        let host = match info.port {
-            Some(p) => format!("{}:{p}", info.host),
-            None => info.host.clone(),
-        };
-        cmd.args(["--hostname", &host]);
-    }
-    cmd.arg(&endpoint)
-        .current_dir(cwd)
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("NO_COLOR", "1");
-    let done = crate::util::output_within(&mut cmd, timeout, 8 << 20).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            crate::gh::Error::NotInstalled.to_string()
-        } else {
-            format!("couldn't run gh: {}", tidy_output(&e.to_string()))
-        }
-    })?;
-    let Some((status, stdout, stderr)) = done else {
-        return Err(format!("gh timed out after {}s", timeout.as_secs()));
-    };
-    if !status.success() {
-        return Err(format!(
-            "gh failed: {}",
-            tidy_output(&String::from_utf8_lossy(&stderr))
-        ));
-    }
-    let v: Value = serde_json::from_slice(&stdout)
-        .map_err(|_| "gh printed something that isn't JSON".to_string())?;
-    if !v.is_array() {
-        return Err("gh printed no list of alerts".into());
-    }
-    Ok(crate::security::sarif::from_alerts(&v))
-}
-
-/// Pin what [`fetch_alerts`] found to the units of `review`. A failure is
-/// only logged: the review goes on without them.
-fn pin_alerts(
-    review: &mut Review,
-    number: u32,
-    alerts: std::result::Result<Vec<crate::security::sarif::Imported>, String>,
-) {
-    match alerts {
-        Ok(found) if found.is_empty() => {}
-        Ok(found) => {
-            let n = found.len();
-            let outside = crate::security::sarif::pin(review, found);
-            crate::log::write(&format!(
-                "PR #{number}: {} code-scanning alerts pinned, {outside} outside the change",
-                n - outside
-            ));
-        }
-        Err(e) => crate::log::write(&format!("PR #{number}: no code-scanning alerts: {e}")),
-    }
-}
-
 // ------------------------------------------------------------------- session
 
 /// A prepared PR review. Dropping it releases the worktree.
@@ -1188,27 +1134,20 @@ pub fn prepare(cwd: &Path, url: &str, languages: Option<Vec<String>>) -> Result<
     prepare_with(cwd, url, &opts)
 }
 
-/// [`prepare`] with `opts`: its languages and SARIF files (`--sarif`); the
-/// base is the PR's. GitHub's code-scanning alerts on the PR's head are
-/// pinned to their units too ([`fetch_alerts`]), asked while git fetches.
+/// [`prepare`] with `opts`: its languages; the base is the PR's.
 pub fn prepare_with(cwd: &Path, url: &str, opts: &BuildOptions) -> Result<PrSession> {
     let info = parse_url(url)?;
     let repo = crate::git::repo_root(cwd).with_context(|| {
         format!(
-            "teer pr must run inside a clone of {}/{}",
+            "teer <url> must run inside a clone of {}/{}",
             info.owner, info.repo
         )
     })?;
-    // GitHub's title and description, and its code-scanning alerts, asked
-    // while git fetches. Without gh, or when it fails, the review goes on
+    // GitHub's title and description, asked while git fetches. Without gh, or when it fails, the review goes on
     // with the commits alone.
     let meta = {
         let (info, repo) = (info.clone(), repo.clone());
         std::thread::spawn(move || fetch_meta(&crate::gh::program(), &repo, &info, META_TIMEOUT))
-    };
-    let alerts = {
-        let (info, repo) = (info.clone(), repo.clone());
-        std::thread::spawn(move || fetch_alerts(&crate::gh::program(), &repo, &info, META_TIMEOUT))
     };
     let plan = resolve(&repo, &info)?;
     let worktree = PrWorktree::create(&repo, info.number, &plan.head)?;
@@ -1218,10 +1157,6 @@ pub fn prepare_with(cwd: &Path, url: &str, opts: &BuildOptions) -> Result<PrSess
         ..opts.clone()
     };
     let mut review = build_commits_review(worktree.path(), &opts)?;
-    let alerts = alerts
-        .join()
-        .unwrap_or_else(|_| Err("asking for them failed".into()));
-    pin_alerts(&mut review, info.number, alerts);
     let mut info = info;
     info.base_assumed = plan.assumed_base_branch.clone();
     info.remote = Some(plan.remote.clone());
@@ -1245,8 +1180,7 @@ pub fn prepare_with(cwd: &Path, url: &str, opts: &BuildOptions) -> Result<PrSess
 
 /// `:e` on a pull request: fetch the PR again, move its checkout `dir` to
 /// the head the PR has now (a pushed fix shows up), and build the review
-/// there with `opts` (the base is the PR's), its code-scanning alerts asked
-/// again; `info` comes along with the new head and base, unapproved. Says
+/// there with `opts` (the base is the PR's); `info` comes along with the new head and base, unapproved. Says
 /// nothing on stderr: the review's screen has the terminal.
 pub fn refresh(dir: &Path, info: &PrInfo, opts: &BuildOptions) -> Result<Review> {
     if !info_is_valid(info) {
@@ -1268,8 +1202,6 @@ pub fn refresh(dir: &Path, info: &PrInfo, opts: &BuildOptions) -> Result<Review>
         ..opts.clone()
     };
     let mut review = build_commits_review(dir, &opts)?;
-    let alerts = fetch_alerts(&crate::gh::program(), repo, info, META_TIMEOUT);
-    pin_alerts(&mut review, info.number, alerts);
     let mut info = info.clone();
     info.base_assumed = plan.assumed_base_branch;
     info.remote = Some(plan.remote);
@@ -1338,14 +1270,6 @@ impl AgentAdapter for UntrustedCode {
 
     async fn ask_prepare(&self, s: &SessionRef, prompt: &str, schema: &Value) -> Result<Value> {
         self.0.ask_prepare(s, &with_notice(prompt), schema).await
-    }
-
-    async fn ask_second(&self, s: &SessionRef, prompt: &str, schema: &Value) -> Result<Value> {
-        self.0.ask_second(s, &with_notice(prompt), schema).await
-    }
-
-    async fn ask_probe(&self, s: &SessionRef, prompt: &str, schema: &Value) -> Result<Value> {
-        self.0.ask_probe(s, &with_notice(prompt), schema).await
     }
 }
 

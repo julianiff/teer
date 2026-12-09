@@ -1,14 +1,14 @@
 //! The queue's rows: the tree of the changed files (see
 //! [`crate::session::tree`]), a row each, indented under its directory. In
 //! front of a file, the mark of the most attention one of its units needs:
-//! a vertical line `┃`, red for a close look, yellow for worth a look and
-//! grey for routine; `○` accepted for you, muted. After its name only what there
-//! is to act on or know: `⚑` flagged, `⚠` disputed by the second model, `↻`
-//! changed by the last re-run, a spinner while it is described. A file with
-//! nothing left to do is muted.
-//! A directory is behind `▾`, or `▸` while it is folded, then in the colour
-//! of the most attention under it. Files teer can't show are muted rows the
-//! cursor skips. A line under the tree names the key that shows the units
+//! a vertical bar `┃`, red for a close look, yellow for worth a look and
+//! grey for routine; a thin `│` accepted for you, muted. After its name
+//! only what there is to act on or know, in words: `flagged`, `changed` by
+//! the last re-run, a spinner while it is described. A file with nothing
+//! left to do is muted.
+//! A directory is its name and a `/`; while it is folded, behind the bar
+//! in the colour of the most attention under it, and ` …` after it. Files
+//! teer can't show are muted rows the cursor skips. A line under the tree names the key that shows the units
 //! accepted for you.
 //!
 //! Also the pieces other screens draw units with: names, places, levels'
@@ -28,8 +28,7 @@ use crate::util::{sanitize, truncate, truncate_pad, wrap};
 
 pub const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-/// A list as lines, and which item each line is: the queue's tree rows,
-/// improve mode's inserts.
+/// A list as lines, and which item each line is: the queue's tree rows.
 pub struct Rows {
     pub lines: Vec<Line<'static>>,
     /// Which item, by its index, each line is.
@@ -208,8 +207,8 @@ pub fn fit_path(path: &str, w: usize) -> String {
     std::iter::once('…').chain(tail.into_iter().rev()).collect()
 }
 
-/// The style of a level's icon in a row: the routine ones step back.
-pub(super) fn icon_style(app: &App, level: Level) -> Style {
+/// The style of a level's bar in a row: the routine ones step back.
+pub(super) fn bar_style(app: &App, level: Level) -> Style {
     match level {
         Level::Same | Level::Routine => app.theme.muted(),
         _ => level_style(app, level),
@@ -228,44 +227,23 @@ pub fn auto_line(app: &App) -> Option<String> {
     Some(format!("{key} {does} {n} accepted for you"))
 }
 
+/// The lines under the tree, each naming its key.
+fn foot_lines(app: &App) -> Vec<String> {
+    auto_line(app).into_iter().collect()
+}
+
 /// Narrowest queue in which every row of the tree shows whole and the
 /// line about units accepted for you fits on one line.
 pub fn fit_width(app: &App) -> usize {
     let rows = app.rows();
     let row = rows.iter().map(|r| row_width(app, r)).max().unwrap_or(0);
-    let auto = auto_line(app).map_or(0, |text| LEAD + text.width());
+    let auto = foot_lines(app)
+        .iter()
+        .map(|text| LEAD + text.width())
+        .max()
+        .unwrap_or(0);
     row.max(auto) + 1
 }
-
-fn border(app: &App, text: String) -> Span<'static> {
-    Span::styled(text, app.theme.muted())
-}
-
-/// Top edge of a box: `╭─ Title · N ────╮`.
-pub(super) fn top_edge(app: &App, width: usize, title: &str, style: Style) -> Line<'static> {
-    let inner = width.saturating_sub(2);
-    let lead = usize::from(inner >= 3);
-    let t = truncate(&format!(" {title} "), inner.saturating_sub(lead));
-    let dashes = inner.saturating_sub(lead + t.width());
-    Line::from(vec![
-        border(app, "╭".into()),
-        border(app, "─".repeat(lead)),
-        Span::styled(t, style.add_modifier(Modifier::BOLD)),
-        border(app, "─".repeat(dashes)),
-        border(app, "╮".into()),
-    ])
-}
-
-pub(super) fn bottom_edge(app: &App, width: usize) -> Line<'static> {
-    Line::from(vec![border(
-        app,
-        format!("╰{}╯", "─".repeat(width.saturating_sub(2))),
-    )])
-}
-
-/// Fewest list rows at which a blank line separates the boxes of improve
-/// mode's list.
-pub const PADDING_MIN_ROWS: usize = 14;
 
 /// Cells of a row before its name at depth 0: the cursor's bar, the mark,
 /// a gap.
@@ -273,9 +251,10 @@ const LEAD: usize = 3;
 /// Cells a row is indented by for each directory it is under.
 const INDENT: usize = 2;
 
-/// What follows a file's name, each after a blank: `⚑` when one of its
-/// units is flagged, `⚠` when a second model disputes one, `↻` when the
-/// last re-run changed one, a spinner while one is described.
+/// What follows a file's name, each after a blank: `flagged` when one of
+/// its units is, how a unit that went to the agent stands (see
+/// [`crate::session::flow::FixState`]), else `changed` when the last
+/// re-run changed one, a spinner while one is described.
 fn file_marks(app: &App, row: &TreeRow) -> Vec<Span<'static>> {
     let t = &app.theme;
     let mut marks = Vec::new();
@@ -283,19 +262,31 @@ fn file_marks(app: &App, row: &TreeRow) -> Vec<Span<'static>> {
         return marks;
     };
     if f.flagged {
-        marks.push(Span::styled(" ⚑", t.badge_investigate()));
+        marks.push(Span::styled(" flagged", t.badge_investigate()));
     }
-    if f.disputed {
-        marks.push(Span::styled(" ⚠", t.risk(Risk::Medium)));
-    }
-    if f.changed {
-        marks.push(Span::styled(" ↻", t.accent()));
+    match f.fix {
+        Some(fix) => {
+            use crate::session::flow::FixState;
+            let style = match fix {
+                FixState::WithAgent => t.muted(),
+                FixState::Check => t.accent(),
+                FixState::NotFixed => t.risk(Risk::High),
+            };
+            marks.push(Span::styled(format!(" {}", fix.words()), style));
+        }
+        None if f.changed => marks.push(Span::styled(" changed", t.accent())),
+        None => {}
     }
     if f.preparing {
         marks.push(Span::styled(format!(" {}", app.spinner()), t.muted()));
     }
     marks
 }
+
+/// What ends a directory's name.
+const DIR_END: &str = "/";
+/// What follows a folded directory's name.
+const FOLDED: &str = " …";
 
 /// Why teer can't show the file of `row`, after two blanks.
 fn skipped_why(app: &App, row: &TreeRow) -> Option<String> {
@@ -308,18 +299,20 @@ fn row_width(app: &App, row: &TreeRow) -> usize {
     let tail = match row.kind {
         RowKind::Skipped => skipped_why(app, row).map_or(0, |why| why.width()),
         RowKind::File => file_marks(app, row).iter().map(Span::width).sum(),
-        RowKind::Dir => 0,
+        RowKind::Dir => DIR_END.width() + if row.folded { FOLDED.width() } else { 0 },
     };
     LEAD + INDENT * row.depth + sanitize(&row.name).width() + tail
 }
 
 /// Row `i` of the tree, `width` cells: the bar when it is under the
-/// cursor, its indent, its mark, its name, and what follows it.
+/// cursor (muted while the focus is in the pane), its indent, its mark,
+/// its name, and what follows it.
 ///
-/// A file's mark is its level's icon, in the level's colour when it needs
+/// A file's mark is its level's bar, in the level's colour when it needs
 /// a look and muted when it is routine; its name is muted too once nothing
-/// is left to do on it. A directory's mark is `▾`, or `▸` while it is
-/// folded, then in the colour of the most attention under it. A file teer
+/// is left to do on it. A directory has no mark and ends in `/`; while it
+/// is folded its mark is the bar of the most attention under it, in that
+/// level's colour, and ` …` follows its name. A file teer
 /// can't show is muted, with why when there is room for it. A name too
 /// long is cut (a directory's chain at the front); the marks after it
 /// stay. Inside the visual selection the row is marked.
@@ -329,12 +322,15 @@ fn tree_row(app: &App, i: usize, row: &TreeRow, selected: bool, width: usize) ->
     let (mark, mark_style, name_style, tail) = match row.kind {
         RowKind::Dir => {
             let done = app.dir_done(&row.path);
-            let level = app.dir_level(&row.path).filter(|_| row.folded && !done);
+            let level = app.dir_level(&row.path).filter(|_| row.folded);
             (
-                if row.folded { "▸" } else { "▾" },
-                level.map_or(quiet, |l| icon_style(app, l)),
+                level.map_or(" ", Level::bar),
+                level.filter(|_| !done).map_or(quiet, |l| bar_style(app, l)),
                 if done { quiet } else { t.text() },
-                Vec::new(),
+                row.folded
+                    .then(|| Span::styled(FOLDED, quiet))
+                    .into_iter()
+                    .collect(),
             )
         }
         RowKind::File => {
@@ -342,8 +338,8 @@ fn tree_row(app: &App, i: usize, row: &TreeRow, selected: bool, width: usize) ->
             let level = facts.map_or(Level::Routine, |f| f.level);
             let done = facts.is_some_and(|f| f.done);
             (
-                level.icon(),
-                if done { quiet } else { icon_style(app, level) },
+                level.bar(),
+                if done { quiet } else { bar_style(app, level) },
                 if done || level == Level::Same {
                     quiet
                 } else {
@@ -364,7 +360,10 @@ fn tree_row(app: &App, i: usize, row: &TreeRow, selected: bool, width: usize) ->
     };
     let lead = LEAD + INDENT * row.depth;
     let mut tail_w: usize = tail.iter().map(Span::width).sum();
-    let mut name = sanitize(&row.name);
+    let mut name = match row.kind {
+        RowKind::Dir => format!("{}{DIR_END}", sanitize(&row.name)),
+        _ => sanitize(&row.name),
+    };
     let mut tail = tail;
     // Why a file can't be shown gives way to its name.
     if row.kind == RowKind::Skipped && lead + name.width() + tail_w > width {
@@ -382,9 +381,10 @@ fn tree_row(app: &App, i: usize, row: &TreeRow, selected: bool, width: usize) ->
     } else {
         name_style
     };
+    let cursor = if app.in_pane() { t.muted() } else { t.accent() };
     let mut spans = vec![
         if selected {
-            Span::styled("▌", t.accent())
+            Span::styled("▌", cursor)
         } else {
             Span::raw(" ")
         },
@@ -403,7 +403,9 @@ fn tree_row(app: &App, i: usize, row: &TreeRow, selected: bool, width: usize) ->
         line.spans[0] = Span::styled("▌", t.accent());
         Some(t.visual())
     } else {
-        selected.then(|| t.selected_entry())
+        // Not while the focus is in the pane: the background is where
+        // the keys go, and the muted bar keeps the row's place.
+        (selected && !app.in_pane()).then(|| t.selected_entry())
     };
     if let Some(bg) = behind {
         for s in line.spans.iter_mut().skip(1) {
@@ -440,10 +442,11 @@ pub fn build_queue(app: &App, width: u16) -> Rows {
         rows.ends.push(line + 1);
     }
     // Wrapped rather than cut: it names the key.
-    if let Some(text) = auto_line(app) {
-        if !rows.lines.is_empty() {
-            rows.push(Line::raw(" ".repeat(width)), None);
-        }
+    let foot = foot_lines(app);
+    if !foot.is_empty() && !rows.lines.is_empty() {
+        rows.push(Line::raw(" ".repeat(width)), None);
+    }
+    for text in foot {
         let lead = " ".repeat(LEAD);
         for l in wrap(&text, width.saturating_sub(LEAD)) {
             let l = truncate_pad(&format!("{lead}{l}"), width);
@@ -480,6 +483,7 @@ mod tests {
             callees: Vec::new(),
             decision,
             summary: Some("Does something fairly involved with a long description text".into()),
+            explain: None,
             nbc_reason: None,
             dive: Default::default(),
             accepted_by: None,
@@ -516,7 +520,8 @@ mod tests {
             history: Default::default(),
             branch: None,
             cursor: None,
-            mode: None,
+            severity: None,
+            flow: Default::default(),
         };
         let mut app = App::new(review, Config::default(), Keymap::default());
         app.rebuild_order();
@@ -624,25 +629,11 @@ mod tests {
         }
         app.cfg.provider = Some(crate::config::Provider::Codex);
         assert_eq!(model_name(&app, Role::Deep), "Codex's default model");
-        app.cfg.provider = Some(crate::config::Provider::Api);
-        app.cfg.second_model = Some(" claude-sonnet-5-5 ".into());
-        assert_eq!(model_name(&app, Role::Deep), "claude-sonnet-5-5");
         app.cfg.provider = None;
-        app.cfg.second_model = None;
         app.cfg.prepare_model = None;
-        let u = app.review.units[0].clone();
-        assert_eq!(agent_label(&app, &u), "agent (haiku)");
+        assert_eq!(agent_label(&app), "agent (haiku)");
         app.cfg.prepare_model = Some("default".into());
-        let mut u = u;
-        u.checks.second = Some(crate::review::model::SecondOpinion {
-            risk: crate::review::model::Risk::Low,
-            verdicts: Vec::new(),
-            missed: Vec::new(),
-        });
-        assert_eq!(
-            agent_label(&app, &u),
-            "agent (Claude Code's default model, sonnet)"
-        );
+        assert_eq!(agent_label(&app), "agent (Claude Code's default model)");
     }
 
     #[test]
@@ -688,9 +679,9 @@ mod tests {
         assert_eq!(
             texts(&app, 80),
             [
-                format!(" ▾ {DIR}"),
+                format!("   {DIR}/"),
                 "▌  ┃ file_with_long_name_0.rs".into(),
-                "   ┃ file_with_long_name_1.rs ⚑".into(),
+                "   ┃ file_with_long_name_1.rs flagged".into(),
                 "   ┃ file_with_long_name_2.rs".into(),
             ]
         );
@@ -704,7 +695,7 @@ mod tests {
     fn a_name_too_long_is_cut_and_its_marks_stay() {
         let app = app();
         let rows = texts(&app, 24);
-        assert_eq!(rows[2], "   ┃ file_with_long_n… ⚑");
+        assert_eq!(rows[2], "   ┃ file_with_… flagged");
     }
 
     #[test]
@@ -723,6 +714,20 @@ mod tests {
         assert_eq!(texts(&app, 16)[at], "     logo.png");
         // The list is as wide as it takes to say it.
         assert!(fit_width(&app) > "     logo.png  binary".len());
+    }
+
+    #[test]
+    fn a_file_whose_unit_the_agent_left_says_not_fixed() {
+        let mut app = app();
+        let id = app.review.units[0].id.clone();
+        app.review.units[0].decision = Decision::Investigate;
+        app.review.flow.round = 1;
+        app.review.flow.not_fixed = vec![id];
+        let all = texts(&app, 60);
+        assert!(
+            all.iter().any(|l| l.contains(".rs flagged not fixed")),
+            "{all:?}"
+        );
     }
 
     #[test]
@@ -810,13 +815,9 @@ mod tests {
             .iter()
             .position(|u| u.decision == Decision::Pending);
         let row = row_of(&app, Decision::Pending);
-        for (level, icon) in [
-            (Level::Attention, "┃"),
-            (Level::Look, "┃"),
-            (Level::Routine, "┃"),
-        ] {
+        for level in [Level::Attention, Level::Look, Level::Routine] {
             app.levels[pending.unwrap()].level = level;
-            assert!(texts(&app, 80)[row].starts_with(&format!("   {icon} ")));
+            assert!(texts(&app, 80)[row].starts_with("   ┃ "));
             let mark = cell_style(&app, row, MARK_X, 80);
             let want = match level {
                 Level::Routine => app.theme.muted().fg,
@@ -840,7 +841,7 @@ mod tests {
         assert_eq!(cell_style(&app, 0, 1, 80).fg, app.theme.muted().fg);
         app.folded.insert(PathBuf::from(DIR));
         app.dir = Some(PathBuf::from(DIR));
-        assert_eq!(texts(&app, 80), [format!("▌▸ {DIR}")]);
+        assert_eq!(texts(&app, 80), [format!("▌┃ {DIR}/ …")]);
         assert_eq!(cell_style(&app, 0, 1, 80).fg, Some(app.theme.risk_high));
         // With nothing left to do under it, it is calm.
         for u in &mut app.review.units {
@@ -851,7 +852,7 @@ mod tests {
     }
 
     #[test]
-    fn a_flagged_file_has_the_flag_after_its_name() {
+    fn a_flagged_file_says_so_after_its_name() {
         use crate::config::Theme;
         for theme in [Theme::Dark, Theme::Mono] {
             let app = themed_app(theme);
@@ -873,7 +874,7 @@ mod tests {
         let mut app = app();
         let id = app.review.units[2].id.clone();
         app.changed.insert(id);
-        assert_eq!(texts(&app, 80)[3], "   ┃ file_with_long_name_2.rs ↻");
+        assert_eq!(texts(&app, 80)[3], "   ┃ file_with_long_name_2.rs changed");
     }
 
     #[test]

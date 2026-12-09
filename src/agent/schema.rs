@@ -1,49 +1,9 @@
-//! teer's answer schemas, adjusted for the services that hold a model to a
-//! schema while it writes. They take a subset of JSON Schema: Anthropic's
-//! structured outputs want every object closed and no length, count or
-//! number limits; OpenAI's strict mode (Codex, `--output-schema`) wants every
-//! property required. The limits teer sets stay in words in the description,
-//! where the model still reads them; teer checks the answers itself anyway.
+//! teer's answer schemas, adjusted for the service that holds a model to a
+//! schema while it writes. It takes a subset of JSON Schema: OpenAI's strict
+//! mode (Codex, `--output-schema`) wants every object closed and every
+//! property required. teer checks the answers itself anyway.
 
 use serde_json::{Map, Value};
-
-/// Limits Anthropic's structured outputs reject, and how they read in words.
-const LIMITS: &[(&str, &str)] = &[
-    ("maxLength", "at most {} characters"),
-    ("minLength", "at least {} characters"),
-    ("maxItems", "at most {} items"),
-    ("minItems", "at least {} items"),
-    ("maximum", "at most {}"),
-    ("minimum", "at least {}"),
-    ("exclusiveMaximum", "below {}"),
-    ("exclusiveMinimum", "above {}"),
-    ("multipleOf", "a multiple of {}"),
-    ("pattern", "matching {}"),
-    ("uniqueItems", "unique items: {}"),
-];
-
-/// For Anthropic's structured outputs (`output_config.format`): objects
-/// closed, unsupported limits moved into the description. `minItems` of 0
-/// or 1 is supported and stays.
-pub fn for_anthropic(schema: &Value) -> Value {
-    let mut s = schema.clone();
-    walk(&mut s, &mut |o| {
-        close(o);
-        let mut words = Vec::new();
-        for (key, text) in LIMITS {
-            let small = *key == "minItems" && o.get(*key).and_then(Value::as_u64) <= Some(1);
-            if small {
-                continue;
-            }
-            if let Some(v) = o.remove(*key) {
-                let v = v.as_str().map_or_else(|| v.to_string(), str::to_string);
-                words.push(text.replace("{}", &v));
-            }
-        }
-        describe(o, &words);
-    });
-    s
-}
 
 /// For OpenAI's strict mode: objects closed, and every property required;
 /// the ones teer leaves optional may be `null` instead (see [`drop_nulls`]).
@@ -121,18 +81,6 @@ fn close(o: &mut Map<String, Value>) {
     }
 }
 
-fn describe(o: &mut Map<String, Value>, words: &[String]) {
-    if words.is_empty() {
-        return;
-    }
-    let add = words.join(", ");
-    let text = match o.get("description").and_then(Value::as_str) {
-        Some(d) => format!("{d} ({add})"),
-        None => format!("{}{}", add[..1].to_uppercase(), &add[1..]),
-    };
-    o.insert("description".into(), Value::String(text));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,28 +103,6 @@ mod tests {
                 "note": { "type": "string" }
             }
         })
-    }
-
-    #[test]
-    fn anthropic_closes_objects_and_puts_limits_into_words() {
-        let s = for_anthropic(&sample());
-        assert_eq!(s["additionalProperties"], json!(false));
-        assert_eq!(
-            s["properties"]["summary"],
-            json!({ "type": "string", "description": "At most 90 characters" })
-        );
-        let items = &s["properties"]["items"];
-        assert_eq!(items["minItems"], json!(1));
-        assert!(items.get("maxItems").is_none());
-        assert_eq!(items["description"], json!("At most 3 items"));
-        let inner = &items["items"];
-        assert_eq!(inner["additionalProperties"], json!(false));
-        assert_eq!(
-            inner["properties"]["n"]["description"],
-            json!("Line (at least 1)")
-        );
-        // Optional stays optional.
-        assert_eq!(s["required"], json!(["summary", "items"]));
     }
 
     #[test]
@@ -216,11 +142,14 @@ mod tests {
                 "properties": { "type": "string" }
             }
         });
-        let a = for_anthropic(&s);
+        let a = for_openai(&s);
         assert_eq!(
-            a["properties"]["type"]["enum"],
+            a["properties"]["type"]["anyOf"][0]["enum"],
             json!(["object", "maxLength"])
         );
-        assert_eq!(a["properties"]["properties"], json!({ "type": "string" }));
+        assert_eq!(
+            a["properties"]["properties"]["anyOf"][0],
+            json!({ "type": "string" })
+        );
     }
 }

@@ -1,7 +1,6 @@
-//! The unit view (v2 Phase 5): any unit, its sections, the advice asked
-//! for with `<space>a` (never before) and kept, the `K` panel, go-to, the
-//! leader panels, and deciding without leaving it. Models are the mock
-//! adapter.
+//! A unit with the focus in the code pane: its code, the advice asked for
+//! with `K` and `enter` (never before) and kept, the ask tile, and its
+//! links. Models are the mock adapter.
 
 use crate::common;
 
@@ -9,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::v2::{self, press, screen};
+use common::v2::{self, open_unit, press, screen};
 use common::*;
 use serde_json::json;
 use teer::agent::mock::MockAdapter;
@@ -18,18 +17,16 @@ use teer::config::Config;
 use teer::keymap::{Action, Keymap};
 use teer::review::dive::DiveEvent;
 use teer::review::model::{
-    Change, Coverage, Decision, DiveKind, Marker, Prep, Review, Risk, SecondOpinion, SessionRef,
-    TestSearch, Unit, Verdict,
+    Change, Decision, DiveKind, Marker, Prep, Review, Risk, SessionRef, Unit,
 };
 use teer::review::{BuildOptions, build_review, store};
 use teer::session::Runtime;
-use teer::session::app::{AppEvent, Effect, JumpKind, Overlay, Screen};
-use teer::session::unit::Panel;
+use teer::session::app::{AppEvent, Effect, Overlay};
 use teer::tui::app::App;
 
 // ---- Helpers -----------------------------------------------------------
 
-/// A description of `risk`: high makes a unit ┃, medium ┃, low ┃.
+/// A description of `risk`: high makes a unit •, medium •, low •.
 fn change(risk: Risk) -> Change {
     Change {
         marker: Marker::Changed,
@@ -48,7 +45,7 @@ fn rated(i: usize, file: &str, risk: Risk) -> Unit {
     u
 }
 
-/// ┃ ┃ ┃ in `f0.rs`, ┃ ┃ ┃ in `f1.rs`.
+/// • • • in `f0.rs`, • • • in `f1.rs`.
 fn mixed() -> Vec<Unit> {
     vec![
         rated(0, "f0.rs", Risk::High),
@@ -109,7 +106,6 @@ fn ready(app: &App, id: &str, kind: DiveKind, text: &str) -> AppEvent {
         kind,
         text: text.into(),
         sources: Vec::new(),
-        coverage: None,
     })
 }
 
@@ -191,15 +187,15 @@ async fn run(app: &mut App, mock: &MockAdapter, effects: Vec<Effect>) {
     }
 }
 
-// ---- U1: sections and hunk jumps ----------------------------------------------
+// ---- U1: the code and hunk jumps ----------------------------------------------
 
 #[test]
-fn sections_and_hunk_jumps() {
+fn the_code_and_hunk_jumps() {
     let (_repo, review) = fixture();
     let (mut app, started_with) = started(review, true);
-    let effects = app.open_unit(CHARGE.into());
-    assert_eq!(app.screen, Screen::Unit);
-    // Nothing asked the agent for advice: the tile says which key does.
+    let effects = open_unit(&mut app, CHARGE);
+    assert!(app.in_pane());
+    // Nothing asked the agent for advice.
     let asked = [recommends(&started_with), recommends(&effects)].concat();
     assert!(asked.is_empty(), "{asked:?}");
     let text = text(&app);
@@ -207,52 +203,32 @@ fn sections_and_hunk_jumps() {
         text.find(s)
             .unwrap_or_else(|| panic!("{s:?} missing:\n{text}"))
     };
-    // Title row: level, name, file, state.
-    let title = text.lines().nth(1).unwrap();
-    assert!(title.contains("charge_order"), "{text}");
-    assert!(title.contains("checkout.py:8-12"), "{text}");
-    assert!(title.trim_end().ends_with("pending"), "{text}");
-    // The sections in their order; the second model only when it disputes.
-    // The ask tile is open from the start, and offers the advice.
-    assert!(at("Why this level") < at("What changed"));
-    assert!(at("What changed") < at("raise ValueError"));
-    assert_eq!(app.unit.tiles, [Panel::Ask]);
-    assert!(at("K Ask about it") < at("1 What should I do about this change"));
-    assert!(!text.contains("Check  agent"), "{text}");
+    // The tree with its file, and beside it the unit under its name with
+    // the cursor on it, then its code; no tile.
+    let head = text.lines().nth(2).unwrap();
+    assert!(head.contains("┃ checkout.py"), "{text}");
+    assert!(head.contains(" ┃ charge_order"), "{text}");
+    assert!(at(" ┃ charge_order") < at("raise ValueError"));
+    assert!(!app.pane.ask);
+    assert!(!text.contains("Ask about"), "{text}");
 
-    // A dispute shows the second model in the advice tile, under the
-    // recommendation.
+    // The advice, once asked for, is in the ask tile.
     let u = app.review.unit_mut(CHARGE).unwrap();
     u.prep = Prep::Ready;
     u.changes = vec![change(Risk::Low)];
-    u.checks.second = Some(SecondOpinion {
-        risk: Risk::High,
-        verdicts: vec![Verdict {
-            statement: "it changes".into(),
-            agree: false,
-            why: "it also stops sending the receipt".into(),
-            evidence: Vec::new(),
-        }],
-        missed: Vec::new(),
-    });
     app.rebuild_order();
     assert_eq!(recommends(&press(&mut app, "K<cr>")), [CHARGE]);
     let answer = ready(&app, CHARGE, DiveKind::Recommend, "Check the currency.");
     app.on_app_event(answer);
     let text = screen(&app, 120, 60);
-    let at = |s: &str| {
-        text.find(s)
-            .unwrap_or_else(|| panic!("{s:?} missing:\n{text}"))
-    };
-    assert!(at("Check the currency.") < at("Check  agent"), "{text}");
-    assert!(text.contains("it also stops sending the receipt"), "{text}");
+    assert!(text.contains("Check the currency."), "{text}");
 
     // ]c and [c: from hunk to hunk, the text scrolled to each.
     screen(&app, 120, 14);
-    let hunks = app.unit.hunks.borrow().clone();
+    let hunks = app.pane.hunks.borrow().clone();
     assert!(!hunks.is_empty());
     press(&mut app, "]c");
-    assert_eq!(app.detail_offset(), hunks[0].min(app.unit.text_max.get()));
+    assert_eq!(app.detail_offset(), hunks[0].min(app.pane.text_max.get()));
     let short = screen(&app, 120, 14);
     assert!(short.contains("lines above"), "{short}");
     press(&mut app, "[c");
@@ -268,21 +244,23 @@ fn advice_is_asked_for_on_demand_once_and_kept() {
     // opening a unit.
     assert!(recommends(&effects).is_empty());
     let first = queue(&app)[0].clone();
-    assert!(recommends(&app.open_unit(first.clone())).is_empty());
+    assert!(recommends(&open_unit(&mut app, &first)).is_empty());
     assert_eq!(recommends(&press(&mut app, "K<cr>")), vec![first.clone()]);
 
     // The answer is kept with the unit and shown; not asked again.
     let answer = ready(&app, &first, DiveKind::Recommend, "Rename it back.");
     app.on_app_event(answer);
     assert!(text(&app).contains("Rename it back."));
-    assert!(recommends(&app.open_unit(first.clone())).is_empty());
+    assert!(recommends(&open_unit(&mut app, &first)).is_empty());
     assert!(recommends(&press(&mut app, "K<cr>")).is_empty());
 
     // Saved and run again on the same code: it is still there.
     let mut again = v2::review(mixed());
     store::merge_previous(&mut again, &app.review);
     let (mut app2, _) = started(again, true);
-    assert!(recommends(&app2.open_unit(first.clone())).is_empty());
+    assert!(recommends(&open_unit(&mut app2, &first)).is_empty());
+    assert!(text(&app2).contains("advice · K shows it"));
+    assert!(recommends(&press(&mut app2, "K")).is_empty());
     assert!(text(&app2).contains("Rename it back."));
 
     // The code changed: the advice is gone, and the key asks again.
@@ -295,9 +273,10 @@ fn advice_is_asked_for_on_demand_once_and_kept() {
     let mut changed = v2::review(units);
     store::merge_previous(&mut changed, &app.review);
     let (mut app3, _) = started(changed, true);
-    app3.open_unit(first.clone());
+    open_unit(&mut app3, &first);
+    press(&mut app3, "K");
     assert!(!text(&app3).contains("Rename it back."));
-    assert_eq!(recommends(&press(&mut app3, "K<cr>")), [first]);
+    assert_eq!(recommends(&press(&mut app3, "<cr>")), [first]);
 }
 
 #[tokio::test]
@@ -305,7 +284,7 @@ async fn the_mock_agent_answers_the_advice_asked_for() {
     let (_repo, review) = fixture();
     let (mut app, _) = started(review, true);
     let mock = MockAdapter::new(responder);
-    app.open_unit(CHARGE.into());
+    open_unit(&mut app, CHARGE);
     let dives = press(&mut app, "K<cr>")
         .into_iter()
         .filter(|e| matches!(e, Effect::Dive { .. }))
@@ -319,47 +298,20 @@ async fn the_mock_agent_answers_the_advice_asked_for() {
 // ---- U3: no agent -------------------------------------------------------------
 
 #[test]
-fn no_agent_hides_agent_sections() {
-    let mut units = mixed();
-    units[0].checks.second = Some(SecondOpinion {
-        risk: Risk::Low,
-        verdicts: vec![Verdict {
-            statement: "it changes".into(),
-            agree: false,
-            why: "no".into(),
-            evidence: Vec::new(),
-        }],
-        missed: Vec::new(),
-    });
-    let (mut app, effects) = started(v2::review(units), false);
+fn without_an_agent_nothing_asks_and_the_tile_says_why() {
+    let (mut app, effects) = started(v2::review(mixed()), false);
     assert!(recommends(&effects).is_empty());
-    let effects = app.open_unit("u0".into());
+    let effects = open_unit(&mut app, "u0");
     assert!(recommends(&effects).is_empty());
     let text = text(&app);
-    assert!(text.contains("What changed"), "{text}");
-    assert!(!text.contains("Advice"), "{text}");
-    assert!(!text.contains("Check  agent"), "{text}");
-    // No empty section is left: the text ends with what changed.
-    let last = text
-        .lines()
-        .skip(3)
-        .filter(|l| !l.trim().is_empty())
-        .collect::<Vec<_>>();
-    assert!(!last.iter().any(|l| l.trim() == "Advice"));
+    assert!(text.contains(" ┃ s0"), "{text}");
+    for gone in ["Advice", "advice ·", "K ask"] {
+        assert!(!text.contains(gone), "{gone}:\n{text}");
+    }
     // No tile is open without an agent.
-    assert!(!app.unit.tiles.contains(&Panel::Ask));
-    // teer's own test search works without one.
-    let effects = press(&mut app, "<space>t");
-    assert!(matches!(
-        &effects[..],
-        [Effect::Dive {
-            kind: DiveKind::Tests,
-            ..
-        }]
-    ));
-    assert_eq!(app.unit.panel, Some(Panel::Tool(DiveKind::Tests)));
+    assert!(!app.pane.ask);
     // Asking says why it can't.
-    press(&mut app, "<esc>K");
+    press(&mut app, "K");
     assert!(screen(&app, 120, 40).contains("No agent: asking needs one"));
 }
 
@@ -369,14 +321,14 @@ fn no_agent_hides_agent_sections() {
 async fn ask_panel_lifecycle() {
     let (_repo, review) = fixture();
     let (mut app, _) = started(review, true);
-    app.open_unit(CHARGE.into());
+    open_unit(&mut app, CHARGE);
     let mock = MockAdapter::new(responder);
 
     // K: the tile beside the text, typing; before a question, what it
     // offers.
     assert!(press(&mut app, "K").is_empty());
-    assert_eq!(app.unit.panel, Some(Panel::Ask));
-    assert!(app.unit.typing);
+    assert!(app.pane.on_ask);
+    assert!(app.pane.typing);
     let t = text(&app);
     assert!(t.contains("1 What should I do about this change"), "{t}");
     assert!(
@@ -386,7 +338,7 @@ async fn ask_panel_lifecycle() {
 
     // Letters are the question, not keys (a, q, h).
     press(&mut app, "what happens on a bad currency? aqh");
-    assert_eq!(app.screen, Screen::Unit);
+    assert!(app.in_pane());
     assert_eq!(app.review.unit(CHARGE).unwrap().decision, Decision::Pending);
     // The first question that could use the web asks first, once.
     assert_eq!(press(&mut app, "<cr>"), [Effect::Save]);
@@ -435,7 +387,7 @@ async fn ask_panel_lifecycle() {
     });
     press(&mut app, "<tab>");
     assert_eq!(app.ask.link, Some(0));
-    assert!(!app.unit.typing);
+    assert!(!app.pane.typing);
     let links = app.ask_links();
     assert_eq!(links.len(), 2, "{links:?}");
     press(&mut app, "<tab>");
@@ -448,32 +400,32 @@ async fn ask_panel_lifecycle() {
     );
     // tab past the last link types again; shift+tab goes back to it.
     press(&mut app, "<tab>");
-    assert!(app.unit.typing && app.ask.link.is_none());
+    assert!(app.pane.typing && app.ask.link.is_none());
     press(&mut app, "<s-tab><s-tab>");
     assert_eq!(app.ask.link, Some(0));
     press(&mut app, "<cr>");
-    assert_eq!(app.screen, Screen::Unit);
-    assert_eq!(app.unit.id, HELPER);
-    assert_eq!(app.unit.panel, None);
+    assert!(app.in_pane());
+    assert_eq!(app.selected_id().unwrap(), HELPER);
+    assert!(!app.pane.on_ask);
 
     // Back on charge_order, the conversation is still there.
     press(&mut app, "/");
     assert!(matches!(app.overlay, Overlay::Jump { .. }));
     press(&mut app, "charge<cr>");
-    assert_eq!(app.unit.id, CHARGE);
+    assert_eq!(app.selected_id().unwrap(), CHARGE);
     press(&mut app, "K");
     let t = text(&app);
-    assert!(t.contains("› what happens on a bad currency? aqh"), "{t}");
-    assert!(t.contains("› and when pay fails?"), "{t}");
+    assert!(t.contains("┃ what happens on a bad currency? aqh"), "{t}");
+    assert!(t.contains("┃ and when pay fails?"), "{t}");
     // esc stops typing and a second closes it; h goes back to the queue on
     // the unit's row.
     press(&mut app, "<esc>");
-    assert_eq!(app.unit.panel, Some(Panel::Ask));
+    assert!(app.pane.on_ask);
     press(&mut app, "<esc>");
-    assert_eq!(app.unit.panel, None);
-    assert_eq!(app.screen, Screen::Unit);
+    assert!(!app.pane.on_ask);
+    assert!(app.in_pane());
     press(&mut app, "h");
-    assert_ne!(app.screen, Screen::Unit);
+    assert!(!app.in_pane());
     assert_eq!(app.selected_id().as_deref(), Some(CHARGE));
 }
 
@@ -481,7 +433,7 @@ async fn ask_panel_lifecycle() {
 fn saying_no_to_the_web_asks_from_the_code_and_never_again() {
     let (_repo, review) = fixture();
     let (mut app, _) = started(review, true);
-    app.open_unit(CHARGE.into());
+    open_unit(&mut app, CHARGE);
     press(&mut app, "Kwhy?<cr>");
     assert_eq!(app.overlay, Overlay::ConfirmWeb);
     assert_eq!(
@@ -501,7 +453,7 @@ fn a_pull_request_never_asks_about_the_web() {
     let (_repo, mut review) = fixture();
     review.pr = Some(teer::pr::parse_url("https://github.com/acme/shop/pull/7").unwrap());
     let (mut app, _) = started(review, true);
-    app.open_unit(CHARGE.into());
+    open_unit(&mut app, CHARGE);
     assert_eq!(
         press(&mut app, "Kwhy?<cr>"),
         [Effect::Save, Effect::Ask { index: 0 }]
@@ -512,53 +464,10 @@ fn a_pull_request_never_asks_about_the_web() {
 // ---- U5: go-to ------------------------------------------------------------------
 
 #[test]
-fn goto_definition_callers_editor() {
+fn goto_editor() {
     let (repo, review) = fixture();
     let (mut app, _) = started(review, true);
-
-    // gd on new_helper: what it calls in the review, then there.
-    app.open_unit(HELPER.into());
-    press(&mut app, "gd");
-    assert_eq!(
-        app.overlay,
-        Overlay::Jump {
-            kind: JumpKind::Definition { of: HELPER.into() },
-            query: String::new(),
-            sel: 0
-        }
-    );
-    press(&mut app, "<cr>");
-    assert_eq!(app.screen, Screen::Unit);
-    assert_eq!(app.unit.id, CHARGE);
-
-    // gd on charge_order: nothing it calls is in the review; pay, outside
-    // it, shows read-only under the text.
-    press(&mut app, "gd");
-    assert_eq!(app.overlay, Overlay::None);
-    assert_eq!(app.unit.panel, Some(Panel::Outside));
-    let t = text(&app);
-    assert!(t.contains("What it calls outside the review"), "{t}");
-    assert!(t.contains("payments.py:1-3 pay"), "{t}");
-    assert!(t.contains("return charge(total)"), "{t}");
-    press(&mut app, "<esc>");
-    assert_eq!(app.unit.panel, None);
-
-    // gr: what calls it, in the review.
-    press(&mut app, "gr");
-    assert!(matches!(
-        app.overlay,
-        Overlay::Jump {
-            kind: JumpKind::Callers { .. },
-            ..
-        }
-    ));
-    let items: Vec<String> = app
-        .jump_items()
-        .iter()
-        .map(|&i| app.review.units[i].id.clone())
-        .collect();
-    assert_eq!(items, [HELPER]);
-    press(&mut app, "<esc>");
+    open_unit(&mut app, CHARGE);
 
     // gf: the editor at the first changed line (the new `if`).
     let effects = press(&mut app, "gf");
@@ -581,70 +490,23 @@ fn goto_definition_callers_editor() {
 fn leader_panels() {
     let (_repo, review) = fixture();
     let (mut app, _) = started(review, true);
-    app.open_unit(CHARGE.into());
+    open_unit(&mut app, CHARGE);
 
     // <space> alone waits and names what follows.
     press(&mut app, "<space>");
     let hint: Vec<Action> = app.keys.hint().into_iter().map(|(_, a)| a).collect();
-    for a in [Action::ToolTests, Action::ToolSecurity] {
-        assert!(hint.contains(&a), "{hint:?}");
-    }
-    // t: teer's search at once; the tile then asks whether the agent reads
-    // what it found (here: looks for tests itself), and `enter` says yes.
-    let effects = press(&mut app, "t");
-    assert!(matches!(
-        &effects[..],
-        [Effect::Dive {
-            kind: DiveKind::Tests,
-            ..
-        }]
-    ));
-    assert_eq!(app.unit.panel, Some(Panel::Tool(DiveKind::Tests)));
-    let t = text(&app);
-    assert!(t.contains("␣t Tests"), "{t}");
-    let found = AppEvent::Dive(DiveEvent::Ready {
-        id: CHARGE.into(),
-        fingerprint: app.review.unit(CHARGE).unwrap().fingerprint.clone(),
-        kind: DiveKind::Tests,
-        text: String::new(),
-        sources: Vec::new(),
-        coverage: Some(Box::new(Coverage::found(TestSearch::default()))),
-    });
-    let effects = app.on_app_event(found);
-    let read = Effect::InterpretTests {
-        unit_id: CHARGE.into(),
-    };
-    assert!(!effects.contains(&read), "{effects:?}");
-    let t = text(&app);
-    assert!(t.contains("No test calls it"), "{t}");
-    assert!(t.contains("the agent looks for tests itself"), "{t}");
-    let effects = press(&mut app, "<cr>");
-    assert!(effects.contains(&read), "{effects:?}");
-
-    // Tiles add up: security opens beside the tests.
-    let effects = press(&mut app, "<space>x");
-    assert!(matches!(
-        &effects[..],
-        [Effect::Dive {
-            kind: DiveKind::Security,
-            ..
-        }]
-    ));
-    assert_eq!(app.unit.panel, Some(Panel::Tool(DiveKind::Security)));
-    assert!(text(&app).contains("␣t Tests"));
-    assert_eq!(
-        app.unit.tiles,
-        [
-            Panel::Ask,
-            Panel::Tool(DiveKind::Tests),
-            Panel::Tool(DiveKind::Security)
-        ]
+    assert!(hint.contains(&Action::ToolFix), "{hint:?}");
+    // e: with nothing to fix, the status says why; no tile opens.
+    press(&mut app, "e");
+    assert!(
+        app.status.starts_with("Nothing to fix yet"),
+        "{}",
+        app.status
     );
-    // The same key again closes its tile; the focus goes to the one
-    // opened before it.
-    press(&mut app, "<space>x");
-    assert_eq!(app.unit.tiles, [Panel::Ask, Panel::Tool(DiveKind::Tests)]);
-    assert_eq!(app.unit.panel, Some(Panel::Tool(DiveKind::Tests)));
+    assert!(app.in_pane() && !app.pane.ask);
+    // `h` goes back to the tree.
+    press(&mut app, "h");
+    assert!(!app.in_pane());
 }
 
 // ---- U7: deciding here ----------------------------------------------------------------
@@ -655,7 +517,7 @@ fn decide_and_advance_in_unit_view() {
     let ids = queue(&app);
     let first = ids[0].clone();
     app.sel = 0;
-    app.open_unit(first.clone());
+    open_unit(&mut app, &first);
 
     // a: accepted, the next pending unit on show, still here.
     press(&mut app, "a");
@@ -663,22 +525,22 @@ fn decide_and_advance_in_unit_view() {
         app.review.unit(&first).unwrap().decision,
         Decision::Accepted
     );
-    assert_eq!(app.screen, Screen::Unit);
-    assert_eq!(app.unit.id, ids[1]);
-    // .: again.
-    press(&mut app, ".");
+    assert!(app.in_pane());
+    assert_eq!(app.selected_id().unwrap(), ids[1]);
+    // a: again.
+    press(&mut app, "a");
     assert_eq!(
         app.review.unit(&ids[1]).unwrap().decision,
         Decision::Accepted
     );
-    assert_eq!(app.unit.id, ids[2]);
+    assert_eq!(app.selected_id().unwrap(), ids[2]);
     // u: back to that unit, pending again.
     press(&mut app, "u");
     assert_eq!(
         app.review.unit(&ids[1]).unwrap().decision,
         Decision::Pending
     );
-    assert_eq!(app.unit.id, ids[1]);
+    assert_eq!(app.selected_id().unwrap(), ids[1]);
 
     // i writes a note on it, f flags it and moves on.
     press(&mut app, "icheck this<cr>");
@@ -689,62 +551,36 @@ fn decide_and_advance_in_unit_view() {
         Decision::Investigate
     );
     assert_eq!(app.overlay, Overlay::None);
-    assert_eq!(app.unit_on_show().unwrap().id, ids[2]);
+    assert_eq!(app.selected_id().unwrap(), ids[2]);
 
     // n and N move between pending units without deciding.
     press(&mut app, "n");
-    assert_eq!(app.unit.id, ids[3]);
+    assert_eq!(app.selected_id().unwrap(), ids[3]);
     press(&mut app, "N");
-    assert_eq!(app.unit.id, ids[2]);
+    assert_eq!(app.selected_id().unwrap(), ids[2]);
     assert_eq!(
         app.review.unit(&ids[2]).unwrap().decision,
         Decision::Pending
     );
 
-    // A: the file's pending units (ids 2 here: f0.rs holds 0-2).
-    press(&mut app, "n");
-    assert_eq!(app.unit.id, ids[3]);
-    press(&mut app, "A");
-    for id in &ids[3..6] {
-        assert_eq!(
-            app.review.unit(id).unwrap().decision,
-            Decision::Accepted,
-            "{id}"
-        );
-    }
-    assert_eq!(app.unit.id, ids[6]);
-    assert_eq!(app.screen, Screen::Unit);
-    // F: the same, flagged, asking for no note.
-    press(&mut app, "F");
-    assert_eq!(app.overlay, Overlay::None);
-    for id in &ids[6..9] {
-        assert_eq!(
-            app.review.unit(id).unwrap().decision,
-            Decision::Investigate,
-            "{id}"
-        );
-    }
-    // Only ids[2] is pending now.
-    assert_eq!(app.unit.id, ids[2]);
-
     // q goes back to the queue, on the unit's row; it doesn't quit.
     let effects = press(&mut app, "q");
     assert!(!effects.contains(&Effect::Quit));
-    assert_ne!(app.screen, Screen::Unit);
+    assert!(!app.in_pane());
     assert_eq!(app.selected_id().as_deref(), Some(ids[2].as_str()));
 }
 
 #[test]
 fn k_from_the_queue_opens_the_unit_asking() {
     let (mut app, _) = started(v2::review(mixed()), true);
-    app.screen = Screen::Queue;
+    app.leave_pane();
     let id = app.selected_id().unwrap();
     let effects = press(&mut app, "K");
-    assert_eq!(app.screen, Screen::Unit);
-    assert_eq!(app.unit.id, id);
-    assert_eq!(app.unit.panel, Some(Panel::Ask));
+    assert!(app.in_pane());
+    assert_eq!(app.selected_id().unwrap(), id);
+    assert!(app.pane.on_ask);
     assert!(recommends(&effects).is_empty());
     // esc stops typing, h closes the tile, h again goes back.
     press(&mut app, "<esc>hh");
-    assert_eq!(app.screen, Screen::Queue);
+    assert!(!app.in_pane());
 }

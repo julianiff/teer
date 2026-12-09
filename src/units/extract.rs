@@ -789,13 +789,6 @@ fn php_callee(n: Node, src: &[u8]) -> Option<(String, bool)> {
     }
 }
 
-/// Every call under `n`, nested symbols included.
-pub fn calls_under(lang: Lang, n: Node, src: &[u8]) -> Vec<Call> {
-    let mut out = Vec::new();
-    collect_calls(lang, n, src, &|_| false, &mut out);
-    out
-}
-
 fn collect_calls(
     lang: Lang,
     n: Node,

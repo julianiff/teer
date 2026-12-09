@@ -7,9 +7,10 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use toml_edit::{DocumentMut, Item, Table, value};
+use toml_edit::{DocumentMut, value};
 
-use crate::config::{ApiConfig, ApiFormat, Config, Provider};
+use crate::config::{Config, Provider};
+use crate::hooks::{Hook, State};
 use crate::keymap::{Action, Keymap};
 
 /// One of the agents setup offers.
@@ -17,131 +18,44 @@ use crate::keymap::{Action, Keymap};
 pub struct Preset {
     pub name: &'static str,
     pub provider: Provider,
-    pub format: ApiFormat,
-    /// Empty: the format's own.
-    pub base_url: &'static str,
-    pub key_env: &'static str,
-    /// Asks for its base URL (a server only the user knows).
-    pub custom: bool,
-    /// The fast and second model to suggest first.
-    pub suggest: (&'static str, &'static str),
-}
-
-const fn api(
-    name: &'static str,
-    format: ApiFormat,
-    base_url: &'static str,
-    key_env: &'static str,
-    suggest: (&'static str, &'static str),
-) -> Preset {
-    Preset {
-        name,
-        provider: Provider::Api,
-        format,
-        base_url,
-        key_env,
-        custom: false,
-        suggest,
-    }
+    /// The fast model to suggest first.
+    pub suggest: &'static str,
 }
 
 pub const PRESETS: &[Preset] = &[
     Preset {
         name: "Claude Code",
         provider: Provider::Claude,
-        format: ApiFormat::Anthropic,
-        base_url: "",
-        key_env: "",
-        custom: false,
-        suggest: ("haiku", "sonnet"),
+        suggest: "haiku",
     },
     Preset {
         name: "Codex",
         provider: Provider::Codex,
-        format: ApiFormat::Openai,
-        base_url: "",
-        key_env: "",
-        custom: false,
-        suggest: ("", ""),
-    },
-    api(
-        "Anthropic API",
-        ApiFormat::Anthropic,
-        "",
-        "ANTHROPIC_API_KEY",
-        ("claude-haiku-5-5", "claude-sonnet-5-5"),
-    ),
-    api(
-        "OpenAI API",
-        ApiFormat::Openai,
-        "",
-        "OPENAI_API_KEY",
-        ("", ""),
-    ),
-    api(
-        "OpenRouter",
-        ApiFormat::Openai,
-        "https://openrouter.ai/api/v1",
-        "OPENROUTER_API_KEY",
-        ("", ""),
-    ),
-    api(
-        "Ollama",
-        ApiFormat::Openai,
-        "http://localhost:11434/v1",
-        "",
-        ("", ""),
-    ),
-    Preset {
-        custom: true,
-        ..api("Other API", ApiFormat::Openai, "", "", ("", ""))
+        suggest: "",
     },
 ];
 
 impl Preset {
     /// What setup says about it before it is picked.
     pub fn about(self) -> &'static str {
-        match (self.provider, self.custom, self.key_env.is_empty()) {
-            (Provider::Claude, ..) => "claude -p, headless",
-            (Provider::Codex, ..) => "codex exec, read-only",
-            (_, true, _) => "any server that speaks OpenAI's chat completions",
-            (_, _, true) => "local, no key",
-            _ => "your API key, teer runs the agent",
+        match self.provider {
+            Provider::Claude => "claude -p, headless",
+            Provider::Codex => "codex exec, read-only",
         }
     }
 
     /// The preset that matches what `cfg` has now, to start from.
     pub fn of(cfg: &Config) -> usize {
         let p = cfg.provider();
-        PRESETS
-            .iter()
-            .position(|s| match p {
-                Provider::Api => {
-                    s.provider == p
-                        && s.format == cfg.api.format
-                        && (s.custom
-                            || s.base_url == cfg.api.url()
-                            || (s.base_url.is_empty() && cfg.api.base_url.is_empty()))
-                }
-                _ => s.provider == p,
-            })
-            .unwrap_or(0)
+        PRESETS.iter().position(|s| s.provider == p).unwrap_or(0)
     }
 }
 
-/// What is found of each preset on this machine, in its order: the CLI
-/// installed, the key's variable set.
-pub fn detect() -> Vec<Option<bool>> {
+/// Whether each preset's CLI is installed on this machine, in their order.
+pub fn detect() -> Vec<bool> {
     PRESETS
         .iter()
-        .map(|p| match p.provider {
-            Provider::Api if p.key_env.is_empty() => None,
-            Provider::Api => Some(std::env::var(p.key_env).is_ok_and(|k| !k.trim().is_empty())),
-            cli => Some(
-                cli.program()
-                    .is_some_and(crate::agent::claude::is_installed),
-            ),
-        })
+        .map(|p| crate::agent::claude::is_installed(p.provider.program()))
         .collect()
 }
 
@@ -174,19 +88,18 @@ const GH_TIMEOUT: Duration = Duration::from_secs(10);
 /// `editor` in `cfg` gives it.
 pub fn tool_names(cfg: &Config) -> Vec<String> {
     let editor = cfg.editor().map_or("editor".into(), |e| e.name());
-    vec!["git".into(), "gh".into(), editor, "sandbox-exec".into()]
+    vec!["git".into(), "gh".into(), editor]
 }
 
 /// What is found of each of [`tool_names`]: git teer needs, gh for pull
 /// requests (installed and logged in), the editor of `cfg` for
-/// `goto.editor` in `keys`, the sandbox the security proofs run code in.
+/// `goto.editor` in `keys`.
 pub async fn tools(cfg: &Config, keys: &Keymap) -> Vec<Tool> {
     let names = tool_names(cfg);
     let gh_program = crate::approve::Tools::default().gh;
     let git = tokio::task::spawn_blocking(|| crate::agent::claude::is_installed("git"));
     let gh = gh_tool(&gh_program).await;
     let git = git.await.unwrap_or(false);
-    let sandbox = crate::sandbox::available();
     let tool = |name: &String, needed, found: bool, missing: &str, about: &str| Tool {
         name: name.clone(),
         needed,
@@ -231,17 +144,6 @@ pub async fn tools(cfg: &Config, keys: &Keymap) -> Vec<Tool> {
         ),
         gh,
         editor,
-        tool(
-            &names[3],
-            false,
-            sandbox,
-            "not on this system",
-            if sandbox {
-                "the security proofs run code in it"
-            } else {
-                "the security proofs run code only on macOS"
-            },
-        ),
     ]
 }
 
@@ -267,7 +169,7 @@ pub async fn gh_tool(gh: &OsStr) -> Tool {
         found,
         about: about.into(),
     };
-    let what_for = "pull request titles, `teer pr`, posting reviews";
+    let what_for = "pull request titles, posting reviews";
     let login = "run `gh auth login`";
     let cwd = std::env::temp_dir();
     let run = crate::gh::run(gh, &cwd, &["auth", "status"], None);
@@ -310,16 +212,12 @@ fn gh_account(text: &str) -> Option<(String, String)> {
 }
 
 /// The models to pick from: the provider's list, its suggestion first.
-pub async fn models(provider: Provider, api: &ApiConfig, suggest: &str) -> Result<Vec<String>> {
+pub async fn models(provider: Provider, suggest: &str) -> Result<Vec<String>> {
     let mut list = match provider {
         Provider::Claude => ["haiku", "sonnet", "opus"].map(String::from).to_vec(),
         Provider::Codex => {
             let bin = crate::agent::commands::CODEX_BIN;
             tokio::task::spawn_blocking(move || crate::agent::codex::list_models(bin)).await??
-        }
-        Provider::Api => {
-            let key = api.key().map_err(anyhow::Error::msg)?;
-            crate::agent::api::list_models(api.format, &api.url(), key.as_deref()).await?
         }
     };
     if let Some(i) = list.iter().position(|m| m == suggest) {
@@ -353,54 +251,32 @@ pub async fn test_answer(cfg: Config) -> Result<Duration, String> {
     }
 }
 
-/// A window with no terminal signs commits only through a pinentry that
-/// asks in a window of its own: when `repo` signs its commits with GPG,
-/// whether `pinentry-mac` is there. `None` when nothing is signed (or with
-/// SSH or X.509 keys, which need no pinentry).
-pub fn pinentry_tool(repo: &Path) -> Option<Tool> {
-    let get = |key: &str| {
-        crate::git::command(repo)
-            .args(["config", "--get", key])
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-    };
-    if get("commit.gpgsign").as_deref() != Some("true") {
-        return None;
-    }
-    if matches!(get("gpg.format").as_deref(), Some("ssh" | "x509")) {
-        return None;
-    }
-    let found = crate::agent::claude::is_installed("pinentry-mac");
-    Some(Tool {
-        name: "pinentry-mac".into(),
-        needed: false,
-        found: if found {
-            Found::Ready("found".into())
-        } else {
-            Found::Missing("not found".into())
-        },
-        about: if found {
-            "asks for the GPG passphrase of signed commits in a window".into()
-        } else {
-            "signed commits need it without a terminal: brew install pinentry-mac, then \
-`pinentry-program` in ~/.gnupg/gpg-agent.conf"
-                .into()
-        },
-    })
+/// Do what setup planned for each of `hooks`: add the entry of one that is
+/// not installed, take out the entry of one that is. What was done, one
+/// line per hook; `Err` when it failed.
+pub fn change_hooks(hooks: &[Hook]) -> Vec<Result<String, String>> {
+    hooks
+        .iter()
+        .map(|h| {
+            let one = std::slice::from_ref(h);
+            let (changed, done) = match h.state {
+                State::Installed => (crate::hooks::remove(one), "removed from"),
+                _ => (crate::hooks::install(one), "added to"),
+            };
+            match changed {
+                Ok(files) if files.is_empty() => Ok(format!("{}: nothing to change", h.title())),
+                Ok(_) => Ok(format!("{}: {done} {}", h.title(), h.file.display())),
+                Err(e) => Err(format!("{e:#}")),
+            }
+        })
+        .collect()
 }
 
 /// What setup decided.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice {
     pub provider: Provider,
-    /// For [`Provider::Api`].
-    pub api: ApiConfig,
     pub fast: String,
-    /// `None`: no second opinion.
-    pub second: Option<String>,
 }
 
 impl Choice {
@@ -408,20 +284,10 @@ impl Choice {
     pub fn apply(&self, cfg: &Config) -> Config {
         let mut c = cfg.clone();
         c.provider = Some(self.provider);
-        if self.provider == Provider::Api {
-            c.api = self.api.clone();
-        }
         c.prepare_model = Some(self.fast.clone());
-        c.second_opinion = self.second.is_some();
-        if let Some(s) = &self.second {
-            c.second_model = Some(s.clone());
-        }
-        // Efforts the new provider doesn't take go back to its default.
+        // An effort the new provider doesn't take goes back to its default.
         if c.prepare_model().is_err() {
             c.prepare_effort = None;
-        }
-        if c.second_model().is_err() {
-            c.second_effort = None;
         }
         c
     }
@@ -440,26 +306,8 @@ pub fn save(path: &Path, cfg: &Config, choice: &Choice) -> Result<()> {
     let applied = choice.apply(cfg);
     doc["provider"] = value(choice.provider.name());
     doc["prepare_model"] = value(&choice.fast);
-    doc["second_opinion"] = value(choice.second.is_some());
-    if let Some(s) = &choice.second {
-        doc["second_model"] = value(s);
-    }
-    for (key, kept) in [
-        ("prepare_effort", &applied.prepare_effort),
-        ("second_effort", &applied.second_effort),
-    ] {
-        if kept.is_none() {
-            doc.remove(key);
-        }
-    }
-    if choice.provider == Provider::Api {
-        if !doc.contains_table("api") {
-            doc["api"] = Item::Table(Table::new());
-        }
-        let a = &mut doc["api"];
-        a["format"] = value(choice.api.format.name());
-        a["base_url"] = value(choice.api.base_url.trim());
-        a["key_env"] = value(choice.api.key_env.trim());
+    if applied.prepare_effort.is_none() {
+        doc.remove("prepare_effort");
     }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("can't create {}", dir.display()))?;
@@ -482,37 +330,25 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
             &path,
-            "# mine\ntheme = \"light\"\nprepare_effort = \"max\"\n\n[keys]\n\"decide.accept\" = \"y\"\n",
+            "# mine\ntheme = \"light\"\nprepare_effort = \"minimal\"\n\n[keys]\n\"decide.accept\" = \"y\"\n",
         )
         .unwrap();
         let cfg = Config::load(&path).unwrap();
         let choice = Choice {
-            provider: Provider::Api,
-            api: ApiConfig {
-                format: ApiFormat::Openai,
-                base_url: "https://openrouter.ai/api/v1".into(),
-                key_env: "OPENROUTER_API_KEY".into(),
-            },
+            provider: Provider::Claude,
             fast: "vendor/small:free".into(),
-            second: Some("vendor/big".into()),
         };
         save(&path, &cfg, &choice).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("# mine\ntheme = \"light\"\n"), "{text}");
-        // OpenAI-compatible APIs don't take `max`: back to the default.
+        // Claude Code has no `minimal`: back to the default.
         assert!(!text.contains("prepare_effort"), "{text}");
         let saved = Config::load(&path).unwrap();
-        assert_eq!(saved.provider, Some(Provider::Api));
-        assert_eq!(saved.api, choice.api);
+        assert_eq!(saved.provider, Some(Provider::Claude));
         assert_eq!(
             saved.prepare_model().unwrap().model.as_deref(),
             Some("vendor/small:free")
         );
-        assert_eq!(
-            saved.second_model().unwrap().model.as_deref(),
-            Some("vendor/big")
-        );
-        assert!(saved.second_opinion);
         assert_eq!(
             saved.keys.get("decide.accept"),
             Some(&crate::keymap::KeySpec::One("y".into()))
@@ -521,20 +357,16 @@ mod tests {
     }
 
     #[test]
-    fn no_second_model_turns_the_second_opinion_off() {
+    fn a_cli_provider_saves_no_api_table() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let choice = Choice {
             provider: Provider::Claude,
-            api: ApiConfig::default(),
             fast: "haiku".into(),
-            second: None,
         };
         save(&path, &Config::default(), &choice).unwrap();
         let saved = Config::load(&path).unwrap();
         assert_eq!(saved.provider, Some(Provider::Claude));
-        assert!(!saved.second_opinion);
-        assert!(!std::fs::read_to_string(&path).unwrap().contains("[api]"));
     }
 
     #[test]
@@ -585,11 +417,7 @@ mod tests {
     fn the_preset_of_a_config() {
         let mut cfg = Config::default();
         assert_eq!(PRESETS[Preset::of(&cfg)].name, "Claude Code");
-        cfg.provider = Some(Provider::Api);
-        cfg.api.format = ApiFormat::Openai;
-        cfg.api.base_url = "https://openrouter.ai/api/v1".into();
-        assert_eq!(PRESETS[Preset::of(&cfg)].name, "OpenRouter");
-        cfg.api.base_url = "http://gpu-box:8000/v1".into();
-        assert_eq!(PRESETS[Preset::of(&cfg)].name, "Other API");
+        cfg.provider = Some(Provider::Codex);
+        assert_eq!(PRESETS[Preset::of(&cfg)].name, "Codex");
     }
 }

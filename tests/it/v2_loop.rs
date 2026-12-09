@@ -1,7 +1,7 @@
 //! Phase 7, the fix loop (L1–L7 of `docs/v2-map.md` §11): the notes go to
 //! the agent CLI, in the session that wrote the change; teer re-runs when
-//! the agent exits (Q13 a), or, when the notes went somewhere teer doesn't
-//! run (copied, or the model API), once the tree has been quiet for
+//! the agent exits (Q13 a), or, when the notes went to a session teer doesn't
+//! run (sent), once the tree has been quiet for
 //! `fix_loop.quiet_seconds`, with a waiting line `q` stops; only the
 //! changed units come back, pending, their notes kept and marked; `a`, `f`
 //! and `i` on such a note; `:e` and `:e!`.
@@ -27,16 +27,16 @@ use teer::keymap::Action;
 use teer::review::model::{Decision, DiveKind, Unit};
 use teer::review::prepare::PrepareEvent;
 use teer::review::{BuildOptions, build_review};
-use teer::session::app::{AppEvent, Effect, Overlay, Screen};
+use teer::send::{Agent, PiState, Target};
+use teer::session::app::{AppEvent, Effect, Overlay};
 
 use Decision::{Accepted as A, Investigate as F, Pending as P};
 
 // ---- Guesses about names Phase 7 chooses -----------------------------------------
 
 /// The waiting line, while teer waits for changes it doesn't make itself:
-/// it says how many notes are being worked on and ends "q to stop
-/// waiting" (the plan: "Claude Code is working on 3 notes… (q to stop
-/// waiting)"). Looked for on the screen, the status line included.
+/// it says how many flagged units are being worked on and ends "q to stop
+/// waiting". Looked for on the screen, the status line included.
 fn waiting_line(s: &Session) -> Option<String> {
     let want = format!("{} to stop waiting", s.key(Action::ViewClose));
     s.render(140, 30)
@@ -45,9 +45,10 @@ fn waiting_line(s: &Session) -> Option<String> {
         .map(|l| l.trim().to_string())
 }
 
-/// The waiting line counts the notes sent.
-fn counts_notes(line: &str, n: usize) -> bool {
-    line.contains(&notes(n))
+/// The waiting line counts the flagged units sent, and never calls them
+/// notes.
+fn counts_flagged(line: &str, n: usize) -> bool {
+    line.contains(&format!("the {n} flagged units")) && !line.contains("note")
 }
 
 /// Is the note on `u` marked "code changed since this note"? Today's
@@ -86,14 +87,6 @@ fn units(n: usize) -> String {
         "1 unit".into()
     } else {
         format!("{n} units")
-    }
-}
-
-fn notes(n: usize) -> String {
-    if n == 1 {
-        "1 note".into()
-    } else {
-        format!("{n} notes")
     }
 }
 
@@ -151,11 +144,66 @@ fn decided(repo: &common::FixtureRepo, cfg: Config, fakes: &Fakes) -> Session {
     s
 }
 
-/// `:w`, then the default step: the notes go to the agent (or, with the
-/// model API, on the clipboard).
-fn send(s: &mut Session) -> Vec<Effect> {
-    s.keys(":w<cr>");
-    s.keys("<cr>")
+/// `<space>M` with no agent session running in the repository: what is
+/// flagged goes to the agent CLI. The effects up to the hand-off.
+async fn send(s: &mut Session) -> Vec<Effect> {
+    let from = s.effects.len();
+    s.keys("<space>M");
+    let out = |s: &Session| {
+        s.app.waiting.is_some()
+            || s.effects[from..]
+                .iter()
+                .any(|e| matches!(e, Effect::OpenAgent { .. }))
+    };
+    assert!(
+        s.until(Duration::from_secs(10), out).await,
+        "sent: {}",
+        s.status()
+    );
+    s.effects[from..].to_vec()
+}
+
+/// `<space>M` with an agent session running in the repository: what is
+/// flagged goes to it, and teer waits for its changes. The session here
+/// has no socket: the message doesn't arrive, goes on the clipboard, and
+/// teer waits all the same.
+async fn send_to_session(s: &mut Session) -> Vec<Effect> {
+    let from = s.effects.len();
+    // The key without the runtime, which would list this machine's sessions.
+    let mut listed = Vec::new();
+    for k in teer::keymap::parse_keys("<space>M").unwrap() {
+        listed.extend(s.app.on_key(k.event()));
+    }
+    let Some(Effect::ListSessions { text, what }) = listed.pop() else {
+        panic!("no sessions asked for: {}", s.status());
+    };
+    s.deliver(vec![AppEvent::Sessions {
+        targets: vec![Target {
+            agent: Agent::ClaudeCode,
+            id: "s-running".into(),
+            name: "macos-7".into(),
+            cwd: s.app.review.repo_root.clone(),
+            status: "idle".into(),
+            active_at: 1,
+            socket: None,
+        }],
+        pi: PiState::NotFound,
+        text,
+        what,
+    }]);
+    assert!(
+        matches!(s.app.overlay, Overlay::SendTo { .. }),
+        "{:?}",
+        s.app.overlay
+    );
+    s.keys("<cr>");
+    assert!(
+        s.until(Duration::from_secs(10), |s| s.app.waiting.is_some())
+            .await,
+        "waiting: {}",
+        s.status()
+    );
+    s.effects[from..].to_vec()
 }
 
 fn hand_off(effects: &[Effect]) -> Option<(Provider, Option<String>, std::path::PathBuf)> {
@@ -178,7 +226,7 @@ async fn after_fix() -> (common::FixtureRepo, Fakes, Session) {
     let fakes = Fakes::new();
     fakes.agent(&fixes(&[("tax.py", TAX_FIXED)]));
     let mut s = decided(&repo, Config::default(), &fakes);
-    send(&mut s);
+    send(&mut s).await;
     assert!(
         s.until(Duration::from_secs(20), |s| s.reruns() == 1).await,
         "re-ran: {:?}",
@@ -196,7 +244,7 @@ async fn hand_off_uses_found_session() {
     repo.write("calc.py", CALC_OLD).commit("init");
     repo.write("calc.py", CALC_NEW);
     wrote_session(&repo.path(), "s-wrote", "calc.py");
-    let config = ConfigFile::new("provider = \"claude\"\nsecond_opinion = false\n");
+    let config = ConfigFile::new("provider = \"claude\"\n");
     let fakes = Fakes::new();
     let l = launch(&repo.path(), &[], &config.path())
         .await
@@ -209,8 +257,7 @@ async fn hand_off_uses_found_session() {
     s.keys("icharges the fee twice<cr>");
     s.on_unit("total", "f");
     s.on_unit("fee", "a");
-    let prompt = teer::notes::agent_prompt(&s.app.review);
-    let effects = send(&mut s);
+    let effects = send(&mut s).await;
     // Claude Code, resuming (a fork of) the session that wrote the change,
     // where it was started.
     let (cli, resume, cwd) = hand_off(&effects).expect("handed to the agent");
@@ -219,12 +266,12 @@ async fn hand_off_uses_found_session() {
     assert_eq!(cwd, repo.path());
     let args = fakes.agent_args().expect("the agent ran").join("\n");
     assert!(args.starts_with("--resume\ns-wrote\n"), "{args}");
-    assert_eq!(fakes.agent_prompt(), Some(prompt.clone()), "the notes");
-    assert!(prompt.contains("charges the fee twice"));
+    let prompt = fakes.agent_prompt().expect("what is flagged");
+    assert!(prompt.contains("charges the fee twice"), "{prompt}");
     assert_eq!(fakes.agent_cwd(), Some(repo.path()));
 
     // Codex: no session to resume, in the repo.
-    let config = ConfigFile::new("provider = \"codex\"\nsecond_opinion = false\n");
+    let config = ConfigFile::new("provider = \"codex\"\n");
     let fakes = Fakes::new();
     let l = launch(&repo.path(), &[], &config.path())
         .await
@@ -238,7 +285,7 @@ async fn hand_off_uses_found_session() {
     // take the flag back.
     assert_eq!(s.decision("total"), Decision::Investigate);
     s.on_unit("fee", "a");
-    let effects = send(&mut s);
+    let effects = send(&mut s).await;
     let (cli, resume, cwd) = hand_off(&effects).expect("handed to the agent");
     assert_eq!((cli, resume), (Provider::Codex, None));
     assert_eq!(cwd, repo.path());
@@ -249,23 +296,22 @@ async fn hand_off_uses_found_session() {
 
 #[tokio::test]
 async fn waiting_and_q() {
-    // With the model API the notes are copied (Q11), and teer waits.
+    // The notes go to a session that can't be reached: copied, and teer waits.
     let repo = shop();
     let fakes = Fakes::new();
-    let cfg = ConfigFile::new(&format!("provider = \"api\"\n{QUIET_1S}")).load();
-    let mut s = decided(&repo, cfg, &fakes);
-    let effects = send(&mut s);
+    let mut s = decided(&repo, ConfigFile::new(QUIET_1S).load(), &fakes);
+    let effects = send_to_session(&mut s).await;
     assert!(
         !s.copied.is_empty(),
         "the notes are on the clipboard: {effects:?}"
     );
     assert_eq!(hand_off(&effects), None);
     let line = waiting_line(&s).unwrap_or_else(|| panic!("waiting:\n{}", s.render(140, 30)));
-    assert!(counts_notes(&line, 2), "{line}");
+    assert!(counts_flagged(&line, 2), "{line}");
     // The queue stays on show, read-only.
-    assert_eq!(s.app.screen, Screen::Queue);
+    assert!(!s.app.in_pane());
     let before: Vec<Decision> = s.app.review.units.iter().map(|u| u.decision).collect();
-    for key in ["a", "f", "F", "A"] {
+    for key in ["a", "f"] {
         s.keys(key);
         if matches!(s.app.overlay, Overlay::Note { .. }) {
             s.keys("<esc>");
@@ -278,7 +324,7 @@ async fn waiting_and_q() {
     let effects = s.keys("q");
     assert!(!effects.contains(&Effect::Quit) && !s.quit, "{effects:?}");
     assert_eq!(waiting_line(&s), None);
-    assert_eq!(s.app.screen, Screen::Queue);
+    assert!(!s.app.in_pane());
     // Changes no longer bring a re-run...
     repo.write("tax.py", TAX_FIXED);
     s.wait(Duration::from_millis(2500)).await;
@@ -293,20 +339,6 @@ async fn waiting_and_q() {
     assert_eq!(s.decision("tax"), A);
 }
 
-#[tokio::test]
-async fn yanked_notes_wait_too() {
-    // `y` on the sheet: the notes went somewhere teer doesn't run.
-    let repo = shop();
-    let fakes = Fakes::new();
-    let mut s = decided(&repo, ConfigFile::new(QUIET_1S).load(), &fakes);
-    s.keys(":w<cr>");
-    s.keys("y");
-    assert!(!s.copied.is_empty());
-    let line = waiting_line(&s).unwrap_or_else(|| panic!("waiting:\n{}", s.render(140, 30)));
-    assert!(counts_notes(&line, 2), "{line}");
-    assert!(!matches!(s.app.overlay, Overlay::Finish { .. }));
-}
-
 // ---- L3 ----------------------------------------------------------------------------------
 
 #[tokio::test]
@@ -317,7 +349,7 @@ async fn completion_by_signal() {
     fakes.agent(&fixes(&[("tax.py", TAX_FIXED)]));
     let mut s = decided(&repo, Config::default(), &fakes);
     let keys_before = s.effects.len();
-    send(&mut s);
+    send(&mut s).await;
     assert!(fakes.agent_args().is_some(), "the agent ran");
     assert_eq!(repo.file("tax.py"), TAX_FIXED);
     assert!(
@@ -334,13 +366,12 @@ async fn completion_by_signal() {
 
 #[tokio::test]
 async fn completion_by_quiet() {
-    // Copied for the agent (the model API): teer watches the tree and
-    // re-runs once it has been quiet for `fix_loop.quiet_seconds`.
+    // Sent to the agent's session: teer watches the tree and re-runs once it has
+    // been quiet for `fix_loop.quiet_seconds`.
     let repo = shop();
     let fakes = Fakes::new();
-    let cfg = ConfigFile::new(&format!("provider = \"api\"\n{QUIET_1S}")).load();
-    let mut s = decided(&repo, cfg, &fakes);
-    send(&mut s);
+    let mut s = decided(&repo, ConfigFile::new(QUIET_1S).load(), &fakes);
+    send_to_session(&mut s).await;
     assert!(waiting_line(&s).is_some());
     // Nothing changed yet: nothing to re-run.
     s.wait(Duration::from_millis(1500)).await;
@@ -414,7 +445,7 @@ async fn cursor_and_status_after_rerun() {
     fakes.agent(&fixes(&[("tax.py", TAX_FIXED), ("ship.py", SHIP_FIXED)]));
     let mut s = decided(&repo, Config::default(), &fakes);
     s.go_to("total");
-    send(&mut s);
+    send(&mut s).await;
     assert!(s.until(Duration::from_secs(20), |s| s.reruns() == 1).await);
     s.settle().await;
     let changed = ["ship", "tax"];
@@ -552,7 +583,7 @@ async fn rerun_on_a_pr_fetches_its_head_again() {
     // Q14 (a): `:e` on a pull request fetches the head first, so a pushed
     // fix shows up.
     let mut pr = GithubPr::new(&[("tax.py", TAX_OLD)], &[("tax.py", TAX_NEW)]);
-    let config = ConfigFile::new("second_opinion = false\n");
+    let config = ConfigFile::new("");
     let fakes = Fakes::new();
     let l = launch(&pr.repo.path(), &[&pr.url(), "--no-agent"], &config.path())
         .await
@@ -626,10 +657,7 @@ fn says_which_code() -> MockAdapter {
 async fn answers_about_code_a_rerun_changed_are_dropped() {
     let repo = shop();
     let fakes = Fakes::new();
-    let cfg = Config {
-        second_opinion: false,
-        ..Config::default()
-    };
+    let cfg = Config::default();
     let review = build_review(&repo.path(), &BuildOptions::default()).unwrap();
     let mut s = Session::start(review, cfg, Some(says_which_code()), None, fakes.tools());
     // Advice asked for on `ship` and on one more unit.

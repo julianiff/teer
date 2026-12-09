@@ -1,8 +1,8 @@
 //! The setup screen (`teer setup`, the first start in a terminal, and
-//! `<space>s` in a review): what prepares reviews, its API settings when it
-//! is an API, the fast model, the second model, and a test answer from the
-//! fast model before the choice is saved. The lists take normal-mode keys
-//! from the keymap; the API fields and the model filter are text inputs.
+//! `<space>s` in a review): what prepares reviews, the fast model, and a
+//! test answer from it before the choice is saved; then the agent hooks
+//! (`crate::hooks`), shown before any is written. The lists take
+//! normal-mode keys from the keymap; the model filter is a text input.
 
 use std::io::IsTerminal;
 use std::path::Path;
@@ -21,7 +21,8 @@ use unicode_width::UnicodeWidthStr;
 
 use super::slim::SPINNER;
 use super::theme::Theme;
-use crate::config::{ApiConfig, Config, Provider};
+use crate::config::Config;
+use crate::hooks::{Hook, State};
 use crate::keymap::{Action, Edit, Key, Keymap, Outcome};
 use crate::setup::{Choice, Found, PRESETS, Preset, Tool};
 use crate::util::{sanitize, truncate, truncate_pad};
@@ -45,11 +46,11 @@ pub enum Opened {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
     Provider,
-    /// Base URL and key variable (API presets only).
-    Api,
     Fast,
-    Second,
     Check,
+    /// After the choice is saved: the hook of each agent, and what to do
+    /// with it.
+    Hooks,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -66,7 +67,12 @@ pub enum Effect {
     Models,
     /// Ask the fast model for a test answer.
     Check,
+    /// Save the choice; the screen goes on to the hooks.
     Save,
+    /// Change the hooks as planned ([`Setup::planned`]).
+    Hooks,
+    /// Out of the hooks step: setup is done, the choice is saved.
+    Done,
     /// Back from the first step, or close: "not now", out of `teer setup`,
     /// or back to the review.
     Leave,
@@ -87,46 +93,53 @@ pub enum Ended {
 
 /// Answers from the jobs; the number says which request they answer.
 pub enum Reply {
-    Found(Vec<Option<bool>>),
+    Found(Vec<bool>),
     Tools(Vec<Tool>),
     Models(u64, Result<Vec<String>, String>),
     Checked(u64, Result<Duration, String>),
+    Hooks(Vec<Hook>),
+    /// What changing the hooks did, a line per hook, and the hooks as they
+    /// are now.
+    Changed(Vec<Result<String, String>>, Vec<Hook>),
 }
 
 pub struct Setup {
     pub opened: Opened,
     pub step: Step,
     pub cfg: Config,
-    /// What was found of each preset; `None` while looking.
-    pub found: Option<Vec<Option<bool>>>,
+    /// Whether each preset's CLI is installed; `None` while looking.
+    pub found: Option<Vec<bool>>,
     /// What was found of the programs teer runs besides the agent; `None`
     /// while looking.
     pub tools: Option<Vec<Tool>>,
     pub preset: usize,
-    pub url: String,
-    pub key_env: String,
-    /// The field in focus on the API step: 0 URL, 1 key variable.
-    pub field: usize,
     pub models: Load<Vec<String>>,
     pub filter: String,
     pub sel: usize,
     pub fast: Option<String>,
-    /// `Some(None)`: no second opinion.
-    pub second: Option<Option<String>>,
     pub check: Load<Duration>,
+    /// The hook of each agent; `None` while looking.
+    pub hooks: Option<Vec<Hook>>,
+    /// Per hook: change it. One that is not installed is added, an
+    /// installed one is removed.
+    pub plan: Vec<bool>,
+    /// The hook the cursor is on.
+    pub hook: usize,
+    /// What the last change of the hooks did.
+    pub changed: Option<Vec<Result<String, String>>>,
     /// Counts requests, so an answer to an older one is dropped.
     pub asked: u64,
     pub started: Instant,
     pub theme: Theme,
-    /// The lists move with it; the fields and the model filter are text
-    /// inputs ([`Keymap::edit`]).
+    /// The lists move with it; the model filter is a text input
+    /// ([`Keymap::edit`]).
     pub keys: Keymap,
     pub tick: u64,
 }
 
 /// A row of a model list: the value it picks and a note.
 struct Row {
-    value: Option<String>,
+    value: String,
     label: String,
     note: String,
 }
@@ -135,107 +148,83 @@ impl Setup {
     pub fn new(cfg: Config, opened: Opened, keys: Keymap) -> Setup {
         let preset = Preset::of(&cfg);
         let theme = Theme::new(cfg.theme);
-        let mut s = Setup {
+        Setup {
             opened,
             step: Step::Provider,
             cfg,
             found: None,
             tools: None,
             preset,
-            url: String::new(),
-            key_env: String::new(),
-            field: 0,
             models: Load::Waiting,
             filter: String::new(),
             sel: 0,
             fast: None,
-            second: None,
             check: Load::Waiting,
+            hooks: None,
+            plan: Vec::new(),
+            hook: 0,
+            changed: None,
             asked: 0,
             started: Instant::now(),
             theme,
             keys,
             tick: 0,
-        };
-        s.fill_api();
-        s
+        }
     }
 
     pub fn chosen(&self) -> Preset {
         PRESETS[self.preset]
     }
 
-    /// The second model picked; `None` for no second opinion.
-    pub fn second_choice(&self) -> Option<String> {
-        self.second.clone().flatten()
-    }
+    /// The steps, in their order.
+    pub const STEPS: [Step; 4] = [Step::Provider, Step::Fast, Step::Check, Step::Hooks];
 
-    /// The steps for the chosen agent: the API step only for an API.
-    pub fn steps(&self) -> Vec<Step> {
-        let mut v = vec![Step::Provider];
-        if self.chosen().provider == Provider::Api {
-            v.push(Step::Api);
-        }
-        v.extend([Step::Fast, Step::Second, Step::Check]);
-        v
-    }
-
-    /// The API fields from the preset, or from the config when it is the
-    /// one configured.
-    fn fill_api(&mut self) {
-        let p = self.chosen();
-        if Preset::of(&self.cfg) == self.preset && self.cfg.provider == Some(Provider::Api) {
-            self.url = self.cfg.api.base_url.clone();
-            self.key_env = self.cfg.api.key_env.clone();
-        } else {
-            self.url = p.base_url.into();
-            self.key_env = p.key_env.into();
-        }
-    }
-
-    pub fn api(&self) -> ApiConfig {
-        ApiConfig {
-            format: self.chosen().format,
-            base_url: self.url.trim().into(),
-            key_env: self.key_env.trim().into(),
-        }
-    }
-
-    /// The choice so far; `second` decides the second model.
-    pub fn choice(&self, second: Option<String>) -> Choice {
+    /// The choice so far.
+    pub fn choice(&self) -> Choice {
         Choice {
             provider: self.chosen().provider,
-            api: self.api(),
             fast: self.fast.clone().unwrap_or_default(),
-            second,
         }
     }
 
-    /// The model the config has now for this step, when the provider stays.
-    fn current(&self, fast: bool) -> Option<String> {
+    /// The hooks to change: the ones marked in [`Setup::plan`].
+    pub fn planned(&self) -> Vec<Hook> {
+        let hooks = self.hooks.iter().flatten();
+        hooks
+            .zip(&self.plan)
+            .filter(|(_, change)| **change)
+            .map(|(h, _)| h.clone())
+            .collect()
+    }
+
+    /// The hooks as found: with `add`, each one not installed is marked to
+    /// be added.
+    fn set_hooks(&mut self, hooks: Vec<Hook>, add: bool) {
+        self.plan = hooks
+            .iter()
+            .map(|h| add && h.state == State::NotInstalled)
+            .collect();
+        self.hook = self.hook.min(hooks.len().saturating_sub(1));
+        self.hooks = Some(hooks);
+    }
+
+    /// The fast model the config has now, when the provider stays.
+    fn current(&self) -> Option<String> {
         if self.cfg.provider != Some(self.chosen().provider) {
             return None;
         }
-        if fast {
-            &self.cfg.prepare_model
-        } else {
-            &self.cfg.second_model
-        }
-        .clone()
+        self.cfg.prepare_model.clone()
     }
 
     fn rows(&self) -> Vec<Row> {
         let p = self.chosen();
-        let fast = self.step == Step::Fast;
-        let suggest = if fast { p.suggest.0 } else { p.suggest.1 };
-        let current = self.current(fast);
+        let suggest = p.suggest;
+        let current = self.current();
         let mut names: Vec<String> = match &self.models {
             Load::Done(m) => m.clone(),
             _ => Vec::new(),
         };
-        if p.provider != Provider::Api {
-            names.push("default".into());
-        }
+        names.push("default".into());
         let f = self.filter.trim().to_lowercase();
         let mut rows: Vec<Row> = names
             .into_iter()
@@ -252,53 +241,41 @@ impl Setup {
                 };
                 Row {
                     label: n.clone(),
-                    value: Some(n),
+                    value: n,
                     note,
                 }
             })
             .collect();
         let typed = self.filter.trim();
-        if !typed.is_empty() && !rows.iter().any(|r| r.value.as_deref() == Some(typed)) {
+        if !typed.is_empty() && !rows.iter().any(|r| r.value == typed) {
             rows.insert(
                 0,
                 Row {
-                    value: Some(typed.into()),
+                    value: typed.into(),
                     label: typed.into(),
                     note: "as typed".into(),
                 },
             );
         }
-        if self.step == Step::Second && f.is_empty() {
-            rows.push(Row {
-                value: None,
-                label: "none".into(),
-                note: "no second opinion".into(),
-            });
-        }
         rows
     }
 
-    /// Move into a model step: start on the model configured now or the
+    /// Move into the model step: start on the model configured now or the
     /// suggestion.
-    fn enter_models(&mut self, step: Step) {
-        self.step = step;
+    fn enter_models(&mut self) {
+        self.step = Step::Fast;
         self.filter.clear();
         self.select_wanted();
     }
 
     fn select_wanted(&mut self) {
-        let fast = self.step == Step::Fast;
-        let p = self.chosen();
-        let want = self.current(fast).or_else(|| {
-            let s = if fast { p.suggest.0 } else { p.suggest.1 };
-            (!s.is_empty()).then(|| s.to_string())
-        });
+        let s = self.chosen().suggest;
+        let want = self
+            .current()
+            .or_else(|| (!s.is_empty()).then(|| s.to_string()));
         let rows = self.rows();
         self.sel = want
-            .and_then(|w| {
-                rows.iter()
-                    .position(|r| r.value.as_deref() == Some(w.as_str()))
-            })
+            .and_then(|w| rows.iter().position(|r| r.value == w))
             .unwrap_or(0);
     }
 
@@ -312,16 +289,12 @@ impl Setup {
         }
         match self.step {
             // Lists without text: normal mode.
-            Step::Provider | Step::Check => match self.keys.feed(k, Instant::now()) {
+            Step::Provider | Step::Check | Step::Hooks => match self.keys.feed(k, Instant::now()) {
                 Outcome::Run { action, count } => self.on_action(action, count.unwrap_or(1)),
                 _ => None,
             },
-            // Text: the API's fields, the model filter.
-            Step::Api => {
-                let e = self.keys.edit(k);
-                self.api_edit(e)
-            }
-            Step::Fast | Step::Second => {
+            // Text: the model filter.
+            Step::Fast => {
                 let e = self.keys.edit(k);
                 self.model_edit(e)
             }
@@ -331,12 +304,16 @@ impl Setup {
     /// An action on the agents' list or the last step; moves go `count`
     /// rows.
     fn on_action(&mut self, action: Action, count: u32) -> Option<Effect> {
+        if self.step == Step::Hooks {
+            return self.hooks_action(action, count);
+        }
         if self.step == Step::Check {
             match action {
                 Action::ViewOpen if !matches!(self.check, Load::Waiting) => {
+                    self.step = Step::Hooks;
                     return Some(Effect::Save);
                 }
-                Action::ViewBack => self.enter_models(Step::Second),
+                Action::ViewBack => self.enter_models(),
                 Action::ViewClose => return Some(Effect::Leave),
                 _ => {}
             }
@@ -351,45 +328,35 @@ impl Setup {
             Action::MoveLast => self.preset = n - 1,
             Action::ViewBack | Action::ViewClose => return Some(Effect::Leave),
             Action::ViewOpen => {
-                self.fill_api();
                 self.fast = None;
                 self.models = Load::Waiting;
-                if self.chosen().provider == Provider::Api {
-                    self.step = Step::Api;
-                    self.field = usize::from(!self.chosen().custom);
-                } else {
-                    self.enter_models(Step::Fast);
-                    return Some(Effect::Models);
-                }
+                self.enter_models();
+                return Some(Effect::Models);
             }
             _ => {}
         }
         None
     }
 
-    /// A key in the API step's fields.
-    fn api_edit(&mut self, e: Edit) -> Option<Effect> {
-        let field = if self.field == 0 {
-            &mut self.url
-        } else {
-            &mut self.key_env
-        };
-        match e {
-            Edit::Cancel => self.step = Step::Provider,
-            Edit::Tab | Edit::BackTab | Edit::Up | Edit::Down => self.field = 1 - self.field,
-            Edit::Backspace => {
-                field.pop();
+    /// An action on the hooks' list: the marked ones are changed only on
+    /// [`Action::ViewOpen`]; every other way out changes none.
+    fn hooks_action(&mut self, action: Action, count: u32) -> Option<Effect> {
+        let n = self.plan.len();
+        let state = self.hooks.as_ref().and_then(|h| h.get(self.hook));
+        let state = state.map(|h| h.state.clone());
+        match action {
+            Action::ViewOpen if self.plan.contains(&true) => return Some(Effect::Hooks),
+            Action::ViewOpen | Action::ViewBack | Action::ViewClose => return Some(Effect::Done),
+            _ if n == 0 => {}
+            Action::MoveDown => self.hook = (self.hook + count as usize % n) % n,
+            Action::MoveUp => self.hook = (self.hook + n - count as usize % n) % n,
+            Action::MoveFirst => self.hook = 0,
+            Action::MoveLast => self.hook = n - 1,
+            Action::DecideAccept if state == Some(State::NotInstalled) => {
+                self.plan[self.hook] ^= true;
             }
-            Edit::ClearLine => field.clear(),
-            Edit::Char(c) => field.push(c),
-            Edit::Submit => {
-                if self.chosen().custom && self.url.trim().is_empty() {
-                    self.field = 0;
-                    return None;
-                }
-                self.models = Load::Waiting;
-                self.enter_models(Step::Fast);
-                return Some(Effect::Models);
+            Action::NoteDelete if state == Some(State::Installed) => {
+                self.plan[self.hook] ^= true;
             }
             _ => {}
         }
@@ -403,13 +370,7 @@ impl Setup {
             Edit::Up => self.sel = self.sel.saturating_sub(1),
             Edit::Down => self.sel = (self.sel + 1).min(rows.len().saturating_sub(1)),
             Edit::Cancel => {
-                if self.step == Step::Second {
-                    self.enter_models(Step::Fast);
-                } else if self.chosen().provider == Provider::Api {
-                    self.step = Step::Api;
-                } else {
-                    self.step = Step::Provider;
-                }
+                self.step = Step::Provider;
             }
             Edit::Backspace => {
                 self.filter.pop();
@@ -424,17 +385,10 @@ impl Setup {
                 self.sel = 0;
             }
             Edit::Submit => {
-                let row = rows.get(self.sel)?;
-                if self.step == Step::Fast {
-                    let v = row.value.clone()?;
-                    self.fast = Some(v);
-                    self.enter_models(Step::Second);
-                } else {
-                    self.second = Some(row.value.clone());
-                    self.step = Step::Check;
-                    self.check = Load::Waiting;
-                    return Some(Effect::Check);
-                }
+                self.fast = Some(rows.get(self.sel)?.value.clone());
+                self.step = Step::Check;
+                self.check = Load::Waiting;
+                return Some(Effect::Check);
             }
             _ => {}
         }
@@ -445,6 +399,11 @@ impl Setup {
         match r {
             Reply::Found(f) => self.found = Some(f),
             Reply::Tools(t) => self.tools = Some(t),
+            Reply::Hooks(h) => self.set_hooks(h, true),
+            Reply::Changed(done, h) => {
+                self.changed = Some(done);
+                self.set_hooks(h, false);
+            }
             Reply::Models(n, m) if n == self.asked => {
                 self.models = match m {
                     Ok(list) => Load::Done(list),
@@ -473,7 +432,7 @@ pub fn draw(f: &mut Frame, s: &Setup) {
         Constraint::Length(1),
     ])
     .areas(f.area());
-    let steps = s.steps();
+    let steps = Setup::STEPS;
     let n = steps.iter().position(|x| *x == s.step).unwrap_or(0) + 1;
     let right = format!("{n}/{} ", steps.len());
     let left = vec![
@@ -496,9 +455,9 @@ pub fn draw(f: &mut Frame, s: &Setup) {
     let mut lines = Vec::new();
     match s.step {
         Step::Provider => provider_lines(s, w, &mut lines),
-        Step::Api => api_lines(s, w, &mut lines),
-        Step::Fast | Step::Second => model_lines(s, w, body.height as usize, &mut lines),
+        Step::Fast => model_lines(s, w, body.height as usize, &mut lines),
         Step::Check => check_lines(s, w, &mut lines),
+        Step::Hooks => hooks_lines(s, w, body.height as usize, &mut lines),
     }
     f.render_widget(Paragraph::new(lines), body);
 
@@ -516,12 +475,7 @@ pub fn draw(f: &mut Frame, s: &Setup) {
             (moves, "move"),
             (k.labels(Action::ViewBack), leave),
         ],
-        Step::Api => vec![
-            ("⏎".into(), "next"),
-            ("tab".into(), "field"),
-            ("esc".into(), "back"),
-        ],
-        Step::Fast | Step::Second => vec![
+        Step::Fast => vec![
             ("⏎".into(), "pick"),
             ("↑/↓".into(), "move"),
             ("esc".into(), "back"),
@@ -538,9 +492,34 @@ pub fn draw(f: &mut Frame, s: &Setup) {
             (k.labels(Action::ViewBack), "back"),
             (k.label(Action::ViewClose), leave),
         ],
+        Step::Hooks => {
+            let writes = s.plan.contains(&true);
+            let mut b = vec![(
+                k.labels(Action::ViewOpen),
+                if writes { "write" } else { "done" },
+            )];
+            let at = s.hooks.as_ref().and_then(|h| h.get(s.hook));
+            let marked = s.plan.get(s.hook) == Some(&true);
+            match at.map(|h| &h.state) {
+                Some(State::NotInstalled) => b.push((
+                    k.label(Action::DecideAccept),
+                    if marked { "skip" } else { "add" },
+                )),
+                Some(State::Installed) => b.push((
+                    k.label(Action::NoteDelete),
+                    if marked { "keep" } else { "remove" },
+                )),
+                _ => {}
+            }
+            b.push((moves, "move"));
+            if writes {
+                b.push((k.labels(Action::ViewBack), "write nothing"));
+            }
+            b
+        }
     };
     let right = match s.step {
-        Step::Fast | Step::Second => "type to filter or name a model",
+        Step::Fast => "type to filter or name a model",
         _ => "",
     };
     let (line, _) = super::ui::footer_line(t, &buttons, right, footer.width as usize);
@@ -581,18 +560,11 @@ fn provider_lines(s: &Setup, w: usize, lines: &mut Vec<Line<'static>>) {
         SPINNER[(s.tick as usize) % SPINNER.len()].to_string(),
         t.muted(),
     );
-    let found: Vec<_> = (PRESETS.iter().enumerate())
-        .map(|(i, p)| match s.found.as_ref().map(|f| f[i]) {
+    let found: Vec<_> = (0..PRESETS.len())
+        .map(|i| match s.found.as_ref().map(|f| f[i]) {
             None => looking.clone(),
-            Some(None) => (String::new(), t.muted()),
-            Some(Some(true)) if p.provider == Provider::Api => {
-                (format!("{} is set", p.key_env), t.ok())
-            }
-            Some(Some(false)) if p.provider == Provider::Api => {
-                (format!("{} not set", p.key_env), t.muted())
-            }
-            Some(Some(true)) => ("found".into(), t.ok()),
-            Some(Some(false)) => ("not installed".into(), t.muted()),
+            Some(true) => ("found".into(), t.ok()),
+            Some(false) => ("not installed".into(), t.muted()),
         })
         .collect();
     let tools: Vec<_> = match &s.tools {
@@ -627,7 +599,7 @@ fn provider_lines(s: &Setup, w: usize, lines: &mut Vec<Line<'static>>) {
     }
     lines.push(Line::default());
     lines.push(Line::styled(
-        "Next: a fast model describes every change, a second one checks it.",
+        "Next: a fast model describes every change.",
         t.muted(),
     ));
 }
@@ -644,76 +616,15 @@ fn tool_row(s: &Setup, tool: &Tool) -> (String, (String, ratatui::style::Style),
     (tool.name.clone(), found, tool.about.clone())
 }
 
-fn api_lines(s: &Setup, w: usize, lines: &mut Vec<Line<'static>>) {
+fn model_lines(s: &Setup, w: usize, h: usize, lines: &mut Vec<Line<'static>>) {
     let t = &s.theme;
     let p = s.chosen();
     title(
         s,
         lines,
-        p.name,
-        "The key stays in your environment: the config only names the variable.",
+        "Fast model",
+        "Describes every change. Pick a quick, cheap one.",
     );
-    let cursor = |on: bool| if on { "▏" } else { "" };
-    let url_shown = if s.url.is_empty() && s.field != 0 {
-        format!("{} (default)", p.format.default_url())
-    } else {
-        format!("{}{}", s.url, cursor(s.field == 0))
-    };
-    let key_state = match s.key_env.trim() {
-        "" => ("no key".to_string(), t.muted()),
-        v if std::env::var(v).is_ok_and(|k| !k.trim().is_empty()) => ("set".to_string(), t.ok()),
-        _ => ("not set in this shell".to_string(), t.bad()),
-    };
-    let field = |label: &str, value: String, on: bool| {
-        let (gutter, style) = marker(s, on);
-        Line::from(vec![
-            gutter,
-            Span::styled(format!("{label:<14}"), t.muted()),
-            Span::styled(truncate(&value, w.saturating_sub(16)), style),
-        ])
-    };
-    lines.push(field("Base URL", url_shown, s.field == 0));
-    let mut key = field(
-        "Key variable",
-        format!("{}{}", s.key_env, cursor(s.field == 1)),
-        s.field == 1,
-    );
-    key.spans
-        .push(Span::styled(format!("   {}", key_state.0), key_state.1));
-    lines.push(key);
-    lines.push(Line::default());
-    let speaks = match p.format {
-        crate::config::ApiFormat::Anthropic => "Speaks Anthropic's Messages API.",
-        crate::config::ApiFormat::Openai => "Speaks OpenAI's chat completions.",
-    };
-    lines.push(Line::styled(speaks, t.muted()));
-    lines.push(Line::styled(
-        "teer gives the model read-only tools for the repository: list, read, grep.",
-        t.muted(),
-    ));
-}
-
-fn model_lines(s: &Setup, w: usize, h: usize, lines: &mut Vec<Line<'static>>) {
-    let t = &s.theme;
-    let p = s.chosen();
-    let api = p.provider == Provider::Api;
-    let (head, sub) = if s.step == Step::Fast {
-        (
-            "Fast model",
-            "Describes every change. Pick a quick, cheap one.".to_string(),
-        )
-    } else {
-        let deep = if api {
-            " and answers the Flagged questions and Ask"
-        } else {
-            ""
-        };
-        (
-            "Second model",
-            format!("Checks each description{deep}. Pick a stronger one."),
-        )
-    };
-    title(s, lines, head, &sub);
     let filter = format!("filter  {}▏", s.filter);
     lines.push(Line::styled(filter, t.muted()));
     let rows = s.rows();
@@ -766,22 +677,8 @@ fn check_lines(s: &Setup, w: usize, lines: &mut Vec<Line<'static>>) {
         ])
     };
     lines.push(row("Agent", p.name.into()));
-    if p.provider == Provider::Api {
-        let a = s.api();
-        lines.push(row("URL", a.url()));
-        let key = if a.key_env.is_empty() {
-            "none".into()
-        } else {
-            format!("${}", a.key_env)
-        };
-        lines.push(row("Key", key));
-    }
     let fast = s.fast.clone().unwrap_or_default();
     lines.push(row("Fast model", sanitize(&fast)));
-    let second = s
-        .second_choice()
-        .map_or("none: no second opinion".into(), |m| sanitize(&m));
-    lines.push(row("Second model", second));
     lines.push(Line::default());
     match &s.check {
         Load::Waiting => {
@@ -796,11 +693,15 @@ fn check_lines(s: &Setup, w: usize, lines: &mut Vec<Line<'static>>) {
             ));
         }
         Load::Done(d) => lines.push(Line::styled(
-            format!("✓ {} answered in {:.1}s", sanitize(&fast), d.as_secs_f64()),
+            format!(
+                "ok: {} answered in {:.1}s",
+                sanitize(&fast),
+                d.as_secs_f64()
+            ),
             t.ok(),
         )),
         Load::Failed(e) => {
-            lines.push(Line::styled("✗ the test answer failed:", t.bad()));
+            lines.push(Line::styled("the test answer failed:", t.bad()));
             for l in sanitize(e).chars().collect::<Vec<_>>().chunks(w.max(20)) {
                 lines.push(Line::styled(l.iter().collect::<String>(), t.bad()));
             }
@@ -815,6 +716,86 @@ fn check_lines(s: &Setup, w: usize, lines: &mut Vec<Line<'static>>) {
         ),
         t.muted(),
     ));
+    lines.push(Line::styled("Next: the agent hooks.", t.muted()));
+}
+
+/// The hooks step: each agent's hook with its state and what the next
+/// write does with it, then the file and the text of the one under the
+/// cursor, cut to the `h` rows there are.
+fn hooks_lines(s: &Setup, w: usize, h: usize, lines: &mut Vec<Line<'static>>) {
+    let t = &s.theme;
+    title(
+        s,
+        lines,
+        "Agent hooks",
+        "An agent tells teer when it stops. Nothing is written before you say so.",
+    );
+    let Some(hooks) = &s.hooks else {
+        lines.push(Line::styled(
+            format!(
+                "{} looking for the agents…",
+                SPINNER[(s.tick as usize) % SPINNER.len()]
+            ),
+            t.muted(),
+        ));
+        return;
+    };
+    let name_w = hooks.iter().map(|h| h.title().len()).max().unwrap_or(0) + 3;
+    for (i, hook) in hooks.iter().enumerate() {
+        let (gutter, style) = marker(s, i == s.hook);
+        let marked = s.plan.get(i) == Some(&true);
+        let (found, does) = match (&hook.state, marked) {
+            (State::Installed, false) => (t.ok(), "keep"),
+            (State::Installed, true) => (t.ok(), "remove"),
+            (State::NotInstalled, false) => (t.text(), "skip"),
+            (State::NotInstalled, true) => (t.text(), "add"),
+            (State::NotFound, _) => (t.muted(), ""),
+            (State::Conflict(_), _) => (t.bad(), "not changed"),
+        };
+        lines.push(Line::from(vec![
+            gutter,
+            Span::styled(truncate_pad(hook.title(), name_w), style),
+            Span::styled(truncate_pad(hook.state.label(), 16), found),
+            Span::styled(does, t.muted()),
+        ]));
+    }
+    lines.push(Line::default());
+    if let Some(changed) = &s.changed {
+        for done in changed {
+            let (text, style) = match done {
+                Ok(text) => (text, t.ok()),
+                Err(text) => (text, t.bad()),
+            };
+            lines.push(Line::styled(truncate(&sanitize(text), w), style));
+        }
+        lines.push(Line::default());
+    }
+    let Some(hook) = hooks.get(s.hook) else {
+        return;
+    };
+    let detail = hook.detail();
+    let detail: Vec<&str> = detail.lines().collect();
+    let room = h.saturating_sub(lines.len()).max(1);
+    let shown = if detail.len() > room {
+        room - 1
+    } else {
+        detail.len()
+    };
+    for l in &detail[..shown] {
+        // The entry's own lines are indented; what is said of it is not.
+        let style = if l.starts_with(' ') {
+            t.text()
+        } else {
+            t.muted()
+        };
+        lines.push(Line::styled(truncate(&sanitize(l), w), style));
+    }
+    if shown < detail.len() {
+        lines.push(Line::styled(
+            format!("… {} more lines", detail.len() - shown),
+            t.muted(),
+        ));
+    }
 }
 
 fn start(s: &mut Setup, e: &Effect, tx: &UnboundedSender<Reply>) {
@@ -823,10 +804,10 @@ fn start(s: &mut Setup, e: &Effect, tx: &UnboundedSender<Reply>) {
     let tx = tx.clone();
     match e {
         Effect::Models => {
-            let (p, api) = (s.chosen(), s.api());
-            let suggest = p.suggest.0;
+            let p = s.chosen();
+            let suggest = p.suggest;
             tokio::spawn(async move {
-                let r = crate::setup::models(p.provider, &api, suggest)
+                let r = crate::setup::models(p.provider, suggest)
                     .await
                     .map_err(|e| format!("{e:#}"));
                 let _ = tx.send(Reply::Models(n, r));
@@ -834,12 +815,12 @@ fn start(s: &mut Setup, e: &Effect, tx: &UnboundedSender<Reply>) {
         }
         Effect::Check => {
             s.started = Instant::now();
-            let cfg = s.choice(s.second_choice()).apply(&s.cfg);
+            let cfg = s.choice().apply(&s.cfg);
             tokio::spawn(async move {
                 let _ = tx.send(Reply::Checked(n, crate::setup::test_answer(cfg).await));
             });
         }
-        Effect::Save | Effect::Leave | Effect::Quit => {}
+        Effect::Save | Effect::Hooks | Effect::Done | Effect::Leave | Effect::Quit => {}
     }
 }
 
@@ -868,20 +849,29 @@ pub async fn run_on(
     tokio::task::spawn_blocking(move || {
         let _ = found.send(Reply::Found(crate::setup::detect()));
     });
+    let hooks = tx.clone();
+    tokio::task::spawn_blocking(move || {
+        let _ = hooks.send(Reply::Hooks(crate::hooks::hooks()));
+    });
     let (tools, cfg, keys) = (tx.clone(), s.cfg.clone(), s.keys.clone());
     tokio::spawn(async move {
         let _ = tools.send(Reply::Tools(crate::setup::tools(&cfg, &keys).await));
     });
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
-    let choice = loop {
+    loop {
         terminal.draw(|f| draw(f, &s))?;
         tokio::select! {
             ev = events.next() => match ev {
                 Some(Ok(Event::Key(k))) => match s.on_key(k) {
                     Some(Effect::Leave) => return Ok(Ended::Left),
                     Some(Effect::Quit) => return Ok(Ended::Quit),
-                    Some(Effect::Save) => break s.choice(s.second_choice()),
+                    Some(Effect::Save) => crate::setup::save(path, &s.cfg, &s.choice())?,
+                    Some(Effect::Hooks) => {
+                        let done = crate::setup::change_hooks(&s.planned());
+                        s.apply(Reply::Changed(done, crate::hooks::hooks()));
+                    }
+                    Some(Effect::Done) => break,
                     Some(e) => start(&mut s, &e, &tx),
                     None => {}
                 },
@@ -896,7 +886,6 @@ pub async fn run_on(
                 s.keys.tick(Instant::now());
             }
         }
-    };
-    crate::setup::save(path, &s.cfg, &choice)?;
+    }
     Ok(Ended::Saved(Box::new(Config::load(path)?)))
 }

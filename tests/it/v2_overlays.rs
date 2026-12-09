@@ -17,7 +17,7 @@ use teer::review::model::{
 };
 use teer::review::{BuildOptions, build_review};
 use teer::session::Runtime;
-use teer::session::app::{DraftState, Effect, JumpKind, Overlay, Screen};
+use teer::session::app::{DraftState, Effect, Overlay};
 use teer::session::finish::Step;
 use teer::tui::app::App;
 
@@ -50,6 +50,7 @@ fn unit(symbol: &str, old: (u32, u32), new: (u32, u32), note: &str) -> Unit {
         callees: Vec::new(),
         decision: Decision::Pending,
         summary: None,
+        explain: None,
         nbc_reason: None,
         dive: Dive {
             note: note.into(),
@@ -109,7 +110,8 @@ fn app(notes: [&str; 2], pr: Option<PrInfo>) -> App {
         history: Default::default(),
         branch: None,
         cursor: None,
-        mode: None,
+        severity: None,
+        flow: Default::default(),
     };
     App::new(review, Config::default(), Keymap::default())
 }
@@ -179,11 +181,11 @@ fn the_note_line_takes_every_letter_and_saves_on_enter() {
     let mut a = app(["", ""], None);
     let id = a.selected_id().unwrap();
     press(&mut a, "i");
-    assert!(matches!(&a.overlay, Overlay::Note { id: i, back: None, .. } if *i == id));
+    assert!(matches!(&a.overlay, Overlay::Note { id: i, .. } if *i == id));
     // `j`, `q`, `:` and `a` are actions in normal mode; here they are text.
     press(&mut a, "jq: a<bs>b");
     assert!(matches!(&a.overlay, Overlay::Note { text, .. } if text == "jq: b"));
-    assert_eq!(a.screen, Screen::Queue);
+    assert!(!a.in_pane());
     let e = press(&mut a, "<cr>");
     assert_eq!(e, vec![Effect::Save]);
     assert_eq!(a.overlay, Overlay::None);
@@ -225,66 +227,29 @@ fn the_reset_prompt_says_no_to_n_and_yes_to_y() {
     assert_eq!(a.review.units[0].decision, Decision::Accepted);
     press(&mut a, ":e!<cr>");
     assert_eq!(a.overlay, Overlay::ConfirmReset);
-    // `y` (finish.yank elsewhere) is yes: reset, then re-run (Phase 7).
+    // `y` is yes: reset, then re-run (Phase 7).
     let e = press(&mut a, "y");
     assert_eq!(e, vec![Effect::Save, Effect::Rerun]);
     assert_eq!(a.overlay, Overlay::None);
     assert_eq!(a.review.units[0].decision, Decision::Pending);
 }
 
-// ------------------------------------------------------------- notes view
+// ------------------------------------------------------------- note prompt
 
 #[test]
-fn the_notes_view_deletes_after_asking() {
+fn the_note_is_deleted_only_after_a_yes() {
     let mut a = app(["first", "second"], None);
-    press(&mut a, "<space>n");
-    assert!(matches!(a.overlay, Overlay::Notes { sel: 0 }));
-    press(&mut a, "j");
-    assert_eq!(a.overlay, Overlay::Notes { sel: 1 });
     press(&mut a, "d");
-    assert!(matches!(
-        &a.overlay,
-        Overlay::ConfirmDeleteNote { sel: 1, .. }
-    ));
-    // No: nothing deleted, back in the notes.
+    assert!(matches!(&a.overlay, Overlay::ConfirmDeleteNote { .. }));
+    // No: nothing deleted.
     press(&mut a, "<esc>");
-    assert_eq!(a.overlay, Overlay::Notes { sel: 1 });
-    assert_eq!(note(&a, "g"), "second");
+    assert_eq!(a.overlay, Overlay::None);
+    assert_eq!(note(&a, "f"), "first");
     press(&mut a, "d");
     let e = press(&mut a, "y");
     assert_eq!(e, vec![Effect::Save]);
-    assert_eq!(note(&a, "g"), "");
-    assert_eq!(note(&a, "f"), "first");
-    assert!(matches!(a.overlay, Overlay::Notes { .. }));
-}
-
-#[test]
-fn y_in_the_notes_view_copies_them() {
-    let mut a = app(["first", "second"], None);
-    press(&mut a, "<space>n");
-    let e = press(&mut a, "y");
-    let [Effect::Copy { text, what }] = &e[..] else {
-        panic!("no copy: {e:?}")
-    };
-    assert!(text.contains("first") && text.contains("second"), "{text}");
-    assert_eq!(what, "2 notes as Markdown");
-    assert!(matches!(a.overlay, Overlay::Notes { .. }));
-}
-
-#[test]
-fn i_in_the_notes_view_edits_and_comes_back() {
-    let mut a = app(["first", "second"], None);
-    press(&mut a, "<space>nG");
-    assert_eq!(a.overlay, Overlay::Notes { sel: 1 });
-    press(&mut a, "i");
-    assert!(matches!(&a.overlay, Overlay::Note { back: Some(1), text, .. } if text == "second"));
-    press(&mut a, "!<cr>");
-    assert_eq!(note(&a, "g"), "second!");
-    assert_eq!(a.overlay, Overlay::Notes { sel: 1 });
-    // gg, then esc closes.
-    press(&mut a, "gg");
-    assert_eq!(a.overlay, Overlay::Notes { sel: 0 });
-    press(&mut a, "<esc>");
+    assert_eq!(note(&a, "f"), "");
+    assert_eq!(note(&a, "g"), "second");
     assert_eq!(a.overlay, Overlay::None);
 }
 
@@ -319,7 +284,7 @@ fn the_commit_sheet_edits_commits_and_closes() {
         a.finish.message
     );
     assert!(matches!(a.overlay, Overlay::Finish { .. }));
-    // `y` copies the notes (none here), never commits; ⏎ does.
+    // `y` is no key of the sheet, it never commits; ⏎ does.
     assert!(press(&mut a, "y").is_empty());
     let e = press(&mut a, "<cr>");
     let [Effect::Commit { paths, message, .. }] = &e[..] else {
@@ -458,21 +423,20 @@ fn the_post_sheet_picks_the_verdict_with_j_and_k() {
 
 #[test]
 fn letters_typed_in_the_ask_panel_go_into_the_question() {
-    use teer::session::unit::Panel;
     // From the queue, `K` asks in the unit view's panel.
     let mut a = app(["", ""], None);
-    assert_eq!(a.screen, Screen::Queue);
+    assert!(!a.in_pane());
     press(&mut a, "K");
-    assert_eq!((a.screen, a.unit.panel), (Screen::Unit, Some(Panel::Ask)));
+    assert_eq!((a.in_pane(), a.pane.on_ask), (true, true));
     press(&mut a, "jkq ?");
     assert_eq!(a.ask.draft, "jkq ?");
-    assert_eq!((a.screen, a.unit.panel), (Screen::Unit, Some(Panel::Ask)));
+    assert_eq!((a.in_pane(), a.pane.on_ask), (true, true));
     press(&mut a, "<bs><esc>");
     assert_eq!(a.ask.draft, "jkq ");
-    assert_eq!((a.screen, a.unit.panel), (Screen::Unit, Some(Panel::Ask)));
-    assert!(!a.unit.typing);
+    assert_eq!((a.in_pane(), a.pane.on_ask), (true, true));
+    assert!(!a.pane.typing);
     press(&mut a, "<esc>");
-    assert_eq!((a.screen, a.unit.panel), (Screen::Unit, None));
+    assert_eq!((a.in_pane(), a.pane.on_ask), (true, false));
     // In the unit view, `K` opens it there and keeps the draft.
     press(&mut a, "K?");
     assert_eq!(a.ask.draft, "jkq ?");
@@ -487,7 +451,7 @@ fn the_find_list_takes_a_query_and_enter_selects_the_unit() {
     a.sel = 0;
     let first = a.selected_id().unwrap();
     // `/` opens it once the normal keys route find.unit here.
-    a.open_jump(JumpKind::Find);
+    a.open_jump();
     assert!(matches!(a.overlay, Overlay::Jump { .. }));
     assert_eq!(a.jump_items().len(), 2);
     let other = if first == "a.py::f" { "g" } else { "f" };

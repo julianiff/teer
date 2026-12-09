@@ -1,7 +1,7 @@
 //! Commit context: the commits between base and head with the lines each
 //! touched, units matched to them, the PR's title and description from gh,
-//! and how all of it shows (header, commits view, preview) and reaches the
-//! describe prompt.
+//! and how all of it shows (header, preview) and reaches the describe
+//! prompt.
 
 use crate::common;
 
@@ -407,7 +407,7 @@ mod screen {
             h.starts_with(" Distribute batching for withdrawals and invalidations #7  "),
             "{h}"
         );
-        // The rest is in the commits view.
+        // The header says no more.
         for gone in ["jdoe", "13 files", "acme/shop", "teer"] {
             assert!(!h.contains(gone), "{gone}: {h}");
         }
@@ -454,216 +454,6 @@ mod screen {
     }
 }
 
-// ------------------------------------------------------------ commits view
-
-mod view {
-    use super::screen::{meta, render, row};
-    use super::*;
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
-    use ratatui::style::{Color, Modifier};
-    use teer::config::Config;
-    use teer::keymap::Keymap;
-    use teer::session::app::Overlay;
-    use teer::tui::app::App;
-
-    fn key(app: &mut App, c: KeyCode) {
-        app.on_key(KeyEvent::new(c, KeyModifiers::NONE));
-    }
-
-    /// Type `keys` in Neovim notation (`<space>c`).
-    fn keys(app: &mut App, keys: &str) {
-        crate::common::v2::press(app, keys);
-    }
-
-    fn text(t: &Terminal<TestBackend>) -> String {
-        let h = t.backend().buffer().area.height;
-        (0..h).map(|y| row(t, y)).collect::<Vec<_>>().join("\n")
-    }
-
-    /// The cell where `needle` starts on screen.
-    fn find(t: &Terminal<TestBackend>, needle: &str) -> (u16, u16) {
-        let h = t.backend().buffer().area.height;
-        for y in 0..h {
-            let line = row(t, y);
-            if let Some(i) = line.find(needle) {
-                return (line[..i].chars().count() as u16, y);
-            }
-        }
-        panic!("{needle:?} not on screen:\n{}", text(t));
-    }
-
-    #[test]
-    fn leader_c_lists_the_pr_and_its_commits_with_types_tickets_and_units() {
-        let (r, _repo) = pr_review(Some(meta()));
-        let mut app = App::new(r, Config::default(), Keymap::default());
-        keys(&mut app, "<space>c");
-        assert_eq!(app.overlay, Overlay::Commits { sel: 0, unit: None });
-        let t = render(&app, 110, 40);
-        let s = text(&t);
-        assert!(s.contains(" 4 commits "), "{s}");
-        assert!(
-            s.contains("PR #7 Distribute batching for withdrawals"),
-            "{s}"
-        );
-        assert!(s.contains("@jdoe · +145 −44 · 13 files"), "{s}");
-        assert!(
-            s.contains("so a withdraw of [MD-732] no longer times out."),
-            "{s}"
-        );
-        // Type, subject without the prefix, the author.
-        assert!(s.contains("feat  api: add h [MD-732]"), "{s}");
-        assert!(s.contains("fixup Change g, drop old"), "{s}");
-        assert!(s.contains("Rename b to c"), "{s}");
-        // The first commit's message and the units it changed.
-        assert!(s.contains("h returns three."), "{s}");
-        assert!(s.contains("Changes 3 units:"), "{s}");
-        assert!(s.contains("files: a.py, b.py"), "{s}");
-        assert!(s.contains("j k move · l its units · q close"), "{s}");
-
-        // Tickets stand out; a fixup is muted.
-        let buf = t.backend().buffer().clone();
-        let (x, y) = find(&t, "of [MD-732]");
-        assert_eq!(buf[(x + 4, y)].fg, Color::Cyan);
-        assert!(buf[(x + 4, y)].modifier.contains(Modifier::BOLD));
-        assert_eq!(buf[(x, y)].fg, Color::Reset);
-        let (x, y) = find(&t, "fixup Change g");
-        assert_eq!(buf[(x, y)].fg, Color::DarkGray);
-        assert_eq!(buf[(x + 6, y)].fg, Color::DarkGray);
-        let (x, y) = find(&t, "feat  api");
-        assert_eq!(buf[(x, y)].fg, Color::Green);
-    }
-
-    #[test]
-    fn enter_on_a_unit_of_a_commit_goes_to_it_in_the_list() {
-        let (r, _repo) = pr_review(None);
-        let mut app = App::new(r, Config::default(), Keymap::default());
-        keys(&mut app, "<space>c");
-        key(&mut app, KeyCode::Char('j'));
-        assert_eq!(app.overlay, Overlay::Commits { sel: 1, unit: None });
-        let s = text(&render(&app, 100, 30));
-        assert!(
-            s.contains("PR #7: no description, gh isn't installed"),
-            "{s}"
-        );
-        assert!(s.contains("Changes 2 units:"), "{s}");
-        key(&mut app, KeyCode::Enter);
-        assert_eq!(
-            app.overlay,
-            Overlay::Commits {
-                sel: 1,
-                unit: Some(0)
-            }
-        );
-        let s = text(&render(&app, 100, 30));
-        assert!(s.contains("j k move · l go to the unit · h back"), "{s}");
-        // esc steps back out of the units, then closes.
-        key(&mut app, KeyCode::Esc);
-        assert_eq!(app.overlay, Overlay::Commits { sel: 1, unit: None });
-        key(&mut app, KeyCode::Enter);
-        let units = app.commit_units(1);
-        let names: Vec<String> = units
-            .iter()
-            .map(|&p| app.review.units[app.order[p]].symbol.clone())
-            .collect();
-        let g = names.iter().position(|n| n == "g").unwrap();
-        for _ in 0..g {
-            key(&mut app, KeyCode::Char('j'));
-        }
-        key(&mut app, KeyCode::Enter);
-        assert_eq!(app.overlay, Overlay::None);
-        assert_eq!(app.selected().unwrap().symbol, "g");
-
-        keys(&mut app, "<space>c");
-        key(&mut app, KeyCode::Esc);
-        assert_eq!(app.overlay, Overlay::None);
-        keys(&mut app, "<space>c");
-        key(&mut app, KeyCode::Char('q'));
-        assert_eq!(app.overlay, Overlay::None);
-    }
-
-    #[test]
-    fn merge_and_squash_commits_are_labelled_and_the_key_is_rebindable() {
-        isolate_env();
-        let repo = FixtureRepo::new();
-        repo.write("a.py", A0).commit("init");
-        let init = repo.git(&["rev-parse", "HEAD"]).trim().to_string();
-        repo.git(&["checkout", "-q", "-b", "side"]);
-        repo.write("a.py", &A0.replace("return 1", "return 2"))
-            .commit("squash! fix: f returns two (ABC-9)");
-        repo.git(&["checkout", "-q", "main"]);
-        repo.write("b.py", "def b():\n    return 1\n")
-            .commit("docs: b");
-        repo.git(&[
-            "merge",
-            "-q",
-            "--no-ff",
-            "side",
-            "-m",
-            "Merge branch 'side'",
-        ]);
-        let r = build_review(
-            &repo.path(),
-            &BuildOptions {
-                base: Some(init),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(r.intent.commits.len(), 3);
-        assert!(r.intent.commits.iter().any(|c| c.merge));
-        let cfg: Config = toml::from_str("[keys]\n\"tool.history\" = \"<space>h\"\n").unwrap();
-        let (km, warnings) = cfg.keymap().unwrap();
-        assert!(warnings.is_empty(), "{warnings:?}");
-        let mut app = App::new(r, cfg, km);
-        keys(&mut app, "<space>c");
-        assert_eq!(app.overlay, Overlay::None);
-        keys(&mut app, "<space>h");
-        assert!(matches!(app.overlay, Overlay::Commits { .. }));
-        let t = render(&app, 100, 30);
-        let s = text(&t);
-        assert!(s.contains("squash fix: f returns two (ABC-9)"), "{s}");
-        assert!(s.contains("merge  Merge branch 'side'"), "{s}");
-        assert!(s.contains("docs   b"), "{s}");
-        let buf = t.backend().buffer().clone();
-        let (x, y) = find(&t, "merge  Merge");
-        assert_eq!(buf[(x + 7, y)].fg, Color::DarkGray);
-        // The ticket in the overlay (the preview's commits line has it too).
-        let (x, y) = find(&t, "squash fix: f returns two (ABC-9)");
-        assert!(buf[(x + 27, y)].modifier.contains(Modifier::BOLD));
-    }
-
-    #[test]
-    fn uncommitted_changes_have_nothing_to_show() {
-        let (repo, _) = history();
-        repo.write("a.py", "def f():\n    return 5\n");
-        let r = build_review(&repo.path(), &BuildOptions::default()).unwrap();
-        let mut app = App::new(r, Config::default(), Keymap::default());
-        keys(&mut app, "<space>c");
-        assert_eq!(app.overlay, Overlay::None);
-        assert_eq!(
-            app.status,
-            "No commits: these changes are not committed yet."
-        );
-    }
-
-    #[test]
-    fn the_view_survives_small_terminals_and_is_in_the_help() {
-        let (r, _repo) = pr_review(Some(meta()));
-        let mut app = App::new(r, Config::default(), Keymap::default());
-        keys(&mut app, "<space>c");
-        key(&mut app, KeyCode::Enter);
-        for (w, h) in [(1u16, 1u16), (20, 8), (40, 10), (60, 20), (80, 24)] {
-            render(&app, w, h);
-        }
-        // The queue's help.
-        app.overlay = Overlay::Help;
-        let s = text(&render(&app, 80, 24));
-        assert!(s.contains("␣c  commits and PR description"), "{s}");
-    }
-}
-
 // ------------------------------------------------------------- preview
 
 mod preview {
@@ -671,7 +461,6 @@ mod preview {
     use super::*;
     use teer::config::Config;
     use teer::keymap::Keymap;
-    use teer::session::app::Screen;
     use teer::tui::app::App;
 
     fn text(t: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {
@@ -699,7 +488,7 @@ mod preview {
         }
         select(&mut app, "g");
         app.on_action(teer::keymap::Action::ViewOpen);
-        assert_eq!(app.screen, Screen::Unit);
+        assert!(app.in_pane());
         let s = text(&render(&app, 180, 40));
         assert!(!s.contains("commits: "), "{s}");
     }
@@ -726,7 +515,6 @@ mod agent {
     use teer::config::Config;
     use teer::keymap::Keymap;
     use teer::review::model::{Decision, SessionRef};
-    use teer::session::app::Screen;
     use teer::tui::app::App;
 
     /// One valid statement per unit; for `g` an unmentioned change on its
@@ -902,7 +690,7 @@ mod agent {
         assert!(!pane.contains(want), "{pane}");
         assert!(!pane.contains('≠'));
         app.on_action(teer::keymap::Action::ViewOpen);
-        assert_eq!(app.screen, Screen::Unit);
+        assert!(app.in_pane());
         let unit_view = text(&app, 160, 40);
         assert!(unit_view.contains(want), "{unit_view}");
         assert!(!unit_view.contains('≠'), "{unit_view}");
@@ -912,7 +700,7 @@ mod agent {
 // -------------------------------------------------------------- summary
 
 mod summary {
-    use super::screen::{meta, render, row};
+    use super::screen::meta;
     use super::*;
     use serde_json::{Value, json};
     use std::sync::Arc;
@@ -923,7 +711,7 @@ mod summary {
     use teer::review::model::{Prep, SessionRef};
     use teer::review::prompts::SUMMARY_RULES;
     use teer::session::Runtime;
-    use teer::session::app::{Effect, Overlay};
+    use teer::session::app::Effect;
     use teer::tui::app::App;
 
     fn responder(prompt: &str, _schema: &Value) -> anyhow::Result<Value> {
@@ -958,11 +746,7 @@ mod summary {
     async fn once_every_unit_is_described_the_change_is_summed_up() {
         let (r, _repo) = pr_review(Some(meta()));
         let session = SessionRef::fresh("mock", r.repo_root.clone());
-        let cfg = Config {
-            second_opinion: false,
-            ..Default::default()
-        };
-        let mut app = App::new(r, cfg, Keymap::default());
+        let mut app = App::new(r, Config::default(), Keymap::default());
         let mock = MockAdapter::new(responder);
         let prompts = mock.prompts.clone();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1014,13 +798,6 @@ mod summary {
             "{ask}"
         );
         drop(p);
-
-        // At the top of the commits view.
-        app.overlay = Overlay::Commits { sel: 0, unit: None };
-        let t = render(&app, 110, 40);
-        let rows: Vec<String> = (0..40).map(|y| row(&t, y)).collect();
-        let at = |s: &str| rows.iter().position(|r| r.contains(s)).unwrap();
-        assert!(at("Batches withdrawals and drops the old helper.") < at("PR #7 Distribute"));
 
         // A later run of the same commits keeps it and asks nothing.
         let mut again = app.review.clone();

@@ -1,13 +1,13 @@
 //! v2 Phase 2, one start command (S1–S4, S6–S8, S10 of docs/v2-map.md §11):
 //! what plain `teer` reviews (a dirty tree, a branch since its base, nothing
 //! on the default branch), the base chain, `teer <url>` and `teer <number>`,
-//! `teer pr`, the subcommands that stay, the first run, and the flags.
+//! the subcommands that stay, the first run, and the flags.
 //!
 //! Runs the real binary in temp git repos, each run in a `Sandbox`
 //! (tests/it/common/sandbox.rs): its own `HOME`, a `PATH` with git and the test's
 //! fake programs only (never the real claude, codex or gh), a fake gh through
 //! `TEER_GH`, its own config file and the test process's data dir. Where only
-//! a terminal shows the result (the TUI, the setup screen, the PR picker), the
+//! a terminal shows the result (the TUI, the setup screen), the
 //! test checks what the binary prints without one, or the library part, and
 //! says so.
 
@@ -17,7 +17,6 @@ use std::process::Command;
 
 use common::sandbox::*;
 use common::*;
-use serde_json::Value;
 use teer::config::Config;
 use teer::keymap::{Keymap, parse_keys};
 use teer::tui::setup::{Effect as SetupEffect, Opened, Setup};
@@ -407,43 +406,17 @@ fn a_pr_number_without_a_github_remote_is_a_clear_error() {
     }
 }
 
-// ---- S7: `teer pr` ---------------------------------------------------------
-
-/// gh's `pr list` answer: one pull request waiting for a review.
-const GH_LIST: &str = r#"echo "$@" >> "$(dirname "$0")/gh.log"
-echo '[{"number":7,"title":"Charge in one place","url":"https://github.com/acme/shop/pull/7","author":{"login":"ana"},"isDraft":false,"reviewDecision":"REVIEW_REQUIRED","updatedAt":"2026-11-01T10:00:00Z","headRefName":"refunds"}]'"#;
+// ---- S7: `pr` is no command -------------------------------------------------
 
 #[test]
-fn pr_alone_opens_the_picker() {
-    // On a terminal `teer pr` opens the picker (`pr_list::run`); without one
-    // the picker prints its list instead, which is what is checked here:
-    // `pr` is the command, never a target named "pr".
+fn pr_alone_is_no_command() {
     let sb = Sandbox::new();
-    sb.gh(GH_LIST);
     let repo = one_commit();
-    repo.git(&[
-        "remote",
-        "add",
-        "origin",
-        "https://github.com/acme/shop.git",
-    ]);
-    let status = repo.git(&["status", "--porcelain"]);
-
     let out = sb.run(&repo.path(), &["pr"]);
-    let (o, e) = (stdout(&out), stderr(&out));
-    assert!(out.status.success(), "{e}");
-    assert!(o.contains("Charge in one place"), "{o}");
-    assert!(
-        !e.contains("Usage") && !e.contains("not a pull request"),
-        "{e}"
-    );
-    assert!(sb.gh_calls().contains("pr list"), "{}", sb.gh_calls());
-
-    let picked = sb.run(&repo.path(), &["pr", "--json"]);
-    assert!(picked.status.success(), "{}", stderr(&picked));
-    let v: Value = serde_json::from_slice(&picked.stdout).unwrap();
-    assert!(v.to_string().contains("Charge in one place"), "{v}");
-    assert_eq!(repo.git(&["status", "--porcelain"]), status, "untouched");
+    let e = stderr(&out);
+    assert!(!out.status.success(), "{}", stdout(&out));
+    assert!(e.contains("neither a command nor a pull request"), "{e}");
+    assert_eq!(sb.gh_calls(), "", "gh is not asked");
 }
 
 // ---- S8: subcommands that stay, and the first run ---------------------------

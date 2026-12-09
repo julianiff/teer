@@ -1,4 +1,4 @@
-//! Security lens: security_facts (see docs/security-plan.md).
+//! Security facts: security_facts (see FEATURES.md, security).
 //!
 //! The facts teer finds in a change without an agent, end to end: a git
 //! repository with a Symfony controller, an Express app, a Go handler, a

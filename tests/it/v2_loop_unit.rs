@@ -1,6 +1,6 @@
 //! Phase 7, the fix loop, against real git in temp repos: notes handed to a
-//! fake agent CLI that edits the code and exits (the signal), notes copied
-//! and the working tree going quiet, `q` while waiting, what a re-run keeps
+//! fake agent CLI that edits the code and exits (the signal), notes sent to a
+//! session and the working tree going quiet, `q` while waiting, what a re-run keeps
 //! and what it brings back, notes on changed code, `:e` and `:e!` (on a
 //! pull request, fetched again).
 
@@ -96,7 +96,6 @@ fn open(dir: &Path, base: Option<String>, cfg: Config) -> App {
     let opts = BuildOptions {
         base,
         languages: None,
-        ..Default::default()
     };
     let review = build_review(dir, &opts).unwrap();
     let mut a = App::new(review, cfg, Keymap::default());
@@ -110,7 +109,6 @@ fn runtime(tools: Tools, base: Option<String>) -> (Runtime, UnboundedReceiver<Ap
     let build = BuildOptions {
         base,
         languages: None,
-        ..Default::default()
     };
     let rt = Runtime {
         adapter: None,
@@ -197,6 +195,55 @@ fn reviewed(a: &mut App) {
     assert_eq!(decision(a, FEE), Decision::Investigate);
 }
 
+/// `<space>M` with no agent session running in the repository: what is
+/// flagged goes to the agent CLI.
+fn send(a: &mut App) -> Vec<Effect> {
+    let e = press(a, "<space>M");
+    let [Effect::ListSessions { text, what }] = &e[..] else {
+        panic!("{e:?}")
+    };
+    a.on_app_event(AppEvent::Sessions {
+        targets: Vec::new(),
+        pi: teer::send::PiState::NotFound,
+        text: text.clone(),
+        what: what.clone(),
+    })
+}
+
+/// `<space>M` with an agent session running in the repository: what is
+/// flagged goes to it, and teer waits for the changes. What was sent,
+/// and the effects of its arrival.
+fn send_to_session(a: &mut App) -> (String, Vec<Effect>) {
+    let e = press(a, "<space>M");
+    let [Effect::ListSessions { text, what }] = &e[..] else {
+        panic!("{e:?}")
+    };
+    a.on_app_event(AppEvent::Sessions {
+        targets: vec![teer::send::Target {
+            agent: teer::send::Agent::ClaudeCode,
+            id: "s-running".into(),
+            name: "macos-7".into(),
+            cwd: a.review.repo_root.clone(),
+            status: "idle".into(),
+            active_at: 1,
+            socket: None,
+        }],
+        pi: teer::send::PiState::NotFound,
+        text: text.clone(),
+        what: what.clone(),
+    });
+    let e = press(a, "<cr>");
+    let [Effect::SendToSession { target, text }] = &e[..] else {
+        panic!("{e:?}")
+    };
+    let arrived = a.on_app_event(AppEvent::Sent {
+        target: target.clone(),
+        text: text.clone(),
+        result: Ok(()),
+    });
+    (text.clone(), arrived)
+}
+
 // ---- L1, L3: the hand-off, its exit the signal ---------------------------------
 
 #[tokio::test]
@@ -204,8 +251,9 @@ async fn the_agent_exiting_reruns_the_review_on_what_it_changed() {
     let r = repo();
     let mut a = open(&r.path(), None, Config::default());
     reviewed(&mut a);
-    let e = press(&mut a, ":w<cr><cr>");
+    let e = send(&mut a);
     let [
+        Effect::Save,
         Effect::OpenAgent {
             cli,
             cwd,
@@ -235,7 +283,10 @@ async fn the_agent_exiting_reruns_the_review_on_what_it_changed() {
     assert_eq!(a.status, "Back from Claude Code. Re-running the review…");
     let after = reran(&mut a, &mut rx).await;
     assert!(after.contains(&Effect::Save), "{after:?}");
-    assert_eq!(a.status, "1 unit changed by Claude Code.");
+    assert_eq!(
+        a.status,
+        "1 unit changed by Claude Code. Round 1: 1 changed, check the fix."
+    );
     assert_eq!(a.selected_id().as_deref(), Some(FEE));
     let fee = a.review.unit(FEE).unwrap();
     assert_eq!(fee.decision, Decision::Pending);
@@ -281,8 +332,9 @@ async fn a_branch_review_reruns_on_fixes_that_are_not_committed() {
     };
     let before = key(&a);
     reviewed(&mut a);
-    let e = press(&mut a, ":w<cr><cr>");
+    let e = send(&mut a);
     let [
+        Effect::Save,
         Effect::OpenAgent {
             cli,
             cwd,
@@ -308,7 +360,10 @@ async fn a_branch_review_reruns_on_fixes_that_are_not_committed() {
     let (rt, mut rx) = runtime(tools, Some(a.review.base.clone()));
     assert!(!rt.agent_exited(&mut a, *cli, Ok(exit)));
     reran(&mut a, &mut rx).await;
-    assert_eq!(a.status, "1 unit changed by Claude Code.");
+    assert_eq!(
+        a.status,
+        "1 unit changed by Claude Code. Round 1: 1 changed, check the fix."
+    );
     assert_eq!(key(&a), before, "the same review, saved where it was");
     let file = &a.review.files[0];
     assert_eq!(file.new_content.as_deref(), Some(FIXED));
@@ -333,8 +388,9 @@ async fn the_agent_resumes_a_fork_of_the_found_session() {
         cwd: r.path(),
     });
     reviewed(&mut a);
-    let e = press(&mut a, ":w<cr><cr>");
+    let e = send(&mut a);
     let [
+        Effect::Save,
         Effect::OpenAgent {
             cli,
             cwd,
@@ -364,8 +420,9 @@ async fn an_agent_that_cannot_start_reruns_nothing_and_says_why() {
     let r = repo();
     let mut a = open(&r.path(), None, Config::default());
     reviewed(&mut a);
-    let e = press(&mut a, ":w<cr><cr>");
+    let e = send(&mut a);
     let [
+        Effect::Save,
         Effect::OpenAgent {
             cli, cwd, prompt, ..
         },
@@ -391,7 +448,7 @@ async fn an_agent_that_cannot_start_reruns_nothing_and_says_why() {
     assert_eq!(decision(&a, FEE), Decision::Investigate);
 }
 
-// ---- L2, L3: copied notes, the files going quiet, `q` --------------------------
+// ---- L2, L3: sent notes, the files going quiet, `q` --------------------------
 
 /// Look at the tree while the app waits, as the runtime's tick does, until
 /// it asks for a re-run; the effects that ask.
@@ -423,20 +480,21 @@ async fn wait_for_quiet(
 }
 
 #[tokio::test]
-async fn copied_notes_wait_for_the_files_to_go_quiet_then_rerun() {
+async fn sent_units_wait_for_the_files_to_go_quiet_then_rerun() {
     let r = repo();
     let mut cfg = Config::default();
     cfg.fix_loop.quiet_seconds = 0.3;
     let mut a = open(&r.path(), None, cfg);
     reviewed(&mut a);
-    // `y` on the sheet: copied, the sheet closed, teer waiting on the queue.
-    let e = press(&mut a, ":w<cr>y");
-    assert!(matches!(&e[..], [Effect::Copy { .. }]), "{e:?}");
+    // Sent, teer waiting on the queue.
+    let (text, e) = send_to_session(&mut a);
+    assert_eq!(e, [Effect::Save]);
+    assert!(text.contains("add one instead of doubling"), "{text}");
     assert_eq!(a.overlay, Overlay::None);
     assert!(a.waiting.is_some());
     let s = screen(&a, 140, 40);
     assert!(
-        s.contains("Waiting for the changes to the note… (q to stop waiting)"),
+        s.contains("Waiting for the changes to the flagged unit… (q to stop waiting)"),
         "{s}"
     );
     // Read-only meanwhile.
@@ -451,32 +509,12 @@ async fn copied_notes_wait_for_the_files_to_go_quiet_then_rerun() {
     .await;
     assert!(a.waiting.is_none());
     rerun(&mut a, &rt, &mut rx, effects).await;
-    assert_eq!(a.status, "1 unit changed since the notes were copied.");
+    assert_eq!(
+        a.status,
+        "1 unit changed since the flagged units were sent. Round 1: 1 changed, check the fix."
+    );
     assert_eq!(a.selected_id().as_deref(), Some(FEE));
     assert_eq!(decision(&a, FEE), Decision::Pending);
-}
-
-#[tokio::test]
-async fn the_model_api_copies_the_notes_and_waits_too() {
-    let r = repo();
-    let cfg = Config {
-        provider: Some(Provider::Api),
-        ..Config::default()
-    };
-    let mut a = open(&r.path(), None, cfg);
-    reviewed(&mut a);
-    press(&mut a, ":w<cr>");
-    let s = screen(&a, 120, 40);
-    assert!(
-        s.contains("copy the notes for your agent and wait for the changes"),
-        "{s}"
-    );
-    let e = press(&mut a, "<cr>");
-    let [Effect::Copy { text, .. }] = &e[..] else {
-        panic!("{e:?}")
-    };
-    assert!(text.starts_with("These are my review notes"), "{text}");
-    assert!(a.waiting.is_some());
 }
 
 #[tokio::test]
@@ -484,30 +522,21 @@ async fn q_stops_waiting_nothing_reruns_and_colon_e_does_later() {
     let r = repo();
     let mut a = open(&r.path(), None, Config::default());
     reviewed(&mut a);
-    press(&mut a, ":w<cr>j<cr>");
+    send_to_session(&mut a);
     assert!(a.waiting.is_some());
     let e = press(&mut a, "q");
     assert!(!e.contains(&Effect::Quit), "{e:?}");
     assert!(a.waiting.is_none());
     assert_eq!(a.watch_due(Instant::now() + Duration::from_secs(60)), None);
-    // The fix comes in; `:e` picks it up, still the copied notes' changes.
+    // The fix comes in; `:e` picks it up, still the sent notes' changes.
     r.write("calc.py", FIXED);
     let e = press(&mut a, ":e<cr>");
     let (rt, mut rx) = runtime(Tools::default(), None);
     rerun(&mut a, &rt, &mut rx, e).await;
-    assert_eq!(a.status, "1 unit changed since the notes were copied.");
-}
-
-#[tokio::test]
-async fn a_pull_request_copies_without_waiting() {
-    let (o, mut a) = pr_review();
-    select(&mut a, FEE);
-    press(&mut a, "iwhy three?<cr>f");
-    let e = press(&mut a, ":w<cr>y");
-    assert!(matches!(&e[..], [Effect::Copy { .. }]), "{e:?}");
-    assert!(a.waiting.is_none());
-    assert!(matches!(a.overlay, Overlay::Finish { .. }));
-    drop(o);
+    assert_eq!(
+        a.status,
+        "1 unit changed since the flagged units were sent. Round 1: 1 changed, check the fix."
+    );
 }
 
 // ---- L4, L6: what a re-run keeps; notes on changed code -------------------------
@@ -548,16 +577,15 @@ async fn notes_on_changed_code_stay_until_acted_on() {
     assert!(fee.dive.note.is_empty());
     assert_eq!(fee.dive.archived[0].text, "add one instead of doubling");
     assert!(!teer::notes::markdown(&a.review).contains("add one"));
+    // Saved and loaded, the archive stays with the unit.
+    let json = serde_json::to_string(&a.review).unwrap();
+    let back: teer::review::model::Review = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.unit(FEE).unwrap().dive.archived.len(), 1);
     // `u` brings it back.
     press(&mut a, "u");
     let fee = a.review.unit(FEE).unwrap();
     assert_eq!(fee.dive.note, "add one instead of doubling");
     assert!(fee.dive.archived.is_empty());
-    // Saved and loaded, the archive stays with the unit.
-    press(&mut a, "<c-r>");
-    let json = serde_json::to_string(&a.review).unwrap();
-    let back: teer::review::model::Review = serde_json::from_str(&json).unwrap();
-    assert_eq!(back.unit(FEE).unwrap().dive.archived.len(), 1);
 
     // `i` edits the note on `total` without deciding.
     select(&mut a, TOTAL);

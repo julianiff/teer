@@ -1,6 +1,6 @@
 //! Every answer in Simplified Technical English (ASD-STE100): an adapter
 //! that adds [`RULE`] to each prompt, whatever model answers it (Claude
-//! Code, Codex, a model API; the fast, the deep and the second one).
+//! Code, Codex; the fast and the deep one).
 //!
 //! The rule goes at the end of the prompt, so a marker line stays first
 //! and the task's own rules are read before it. It changes the wording
@@ -78,14 +78,6 @@ impl AgentAdapter for Ste {
 
     async fn ask_prepare(&self, s: &SessionRef, prompt: &str, schema: &Value) -> Result<Value> {
         self.0.ask_prepare(s, &with_rule(prompt), schema).await
-    }
-
-    async fn ask_probe(&self, s: &SessionRef, prompt: &str, schema: &Value) -> Result<Value> {
-        self.0.ask_probe(s, &with_rule(prompt), schema).await
-    }
-
-    async fn ask_second(&self, s: &SessionRef, prompt: &str, schema: &Value) -> Result<Value> {
-        self.0.ask_second(s, &with_rule(prompt), schema).await
     }
 }
 

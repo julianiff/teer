@@ -1,9 +1,9 @@
 //! Proposed changes: fix_core (see FEATURES.md, proposed changes).
 //!
-//! The core with a scripted agent: what a proposal answers (a standing
-//! finding over the reviewer's note over the advice), the prompt, what
+//! The core with a scripted agent: what a proposal answers (the
+//! reviewer's note over the advice), the prompt, what
 //! teer keeps of the hunks (each found exactly once, inside the
-//! repository, the file still parsing), the second model's word, writing
+//! repository, the file still parsing), writing
 //! hunks to the working tree all or nothing, and the runtime carrying
 //! both out.
 
@@ -26,10 +26,9 @@ use teer::keymap::Keymap;
 use teer::review::BuildOptions;
 use teer::review::dive::DiveEvent;
 use teer::review::model::{
-    Cite, Decision, DiveKind, DiveResult, PrInfo, Prep, Range, Review, Risk, SessionRef, Unit,
-    UnitKind, UnitStatus,
+    Decision, DiveKind, DiveResult, PrInfo, Prep, Range, Review, SessionRef, Unit, UnitKind,
+    UnitStatus,
 };
-use teer::security::{Audit, Class, Finding, SecondCheck};
 use teer::session::Runtime;
 use teer::session::app::{App, AppEvent, Effect};
 
@@ -80,6 +79,7 @@ fn unit() -> Unit {
         callees: Vec::new(),
         decision: Decision::Pending,
         summary: Some("Loads an asset by id".into()),
+        explain: None,
         nbc_reason: None,
         dive: Default::default(),
         accepted_by: None,
@@ -91,63 +91,13 @@ fn unit() -> Unit {
     }
 }
 
-fn cite(file: &str, start: u32, end: u32) -> Cite {
-    Cite {
-        file: file.into(),
-        start,
-        end,
-    }
-}
+/// What the reviewer wants changed: the reason to fix.
+const NOTE: &str = "The asset id reaches the query unescaped: bind it.";
 
-/// A finding titled `title`: its path verified or not, the second model's
-/// word on it or none.
-fn finding(title: &str, severity: Risk, verified: bool, agree: Option<bool>) -> Finding {
-    Finding {
-        class: Class::Injection,
-        severity,
-        confidence: Risk::High,
-        title: title.into(),
-        source: cite("src/routes.php", 4, 4),
-        path: Vec::new(),
-        sink: cite("src/repo.php", 4, 5),
-        missing: "a bound parameter".into(),
-        exploit: "Anyone sends id=1 OR 1=1 and reads every asset.".into(),
-        path_verified: verified,
-        second: agree.map(|agree| SecondCheck {
-            agree,
-            why: "said so".into(),
-            evidence: None,
-        }),
-        proof: None,
-    }
-}
-
-fn with_audit(u: &mut Unit, findings: Vec<Finding>) {
-    u.dive.results.insert(
-        DiveKind::Security,
-        DiveResult {
-            text: "audit".into(),
-            audit: Some(Audit {
-                findings,
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-    );
-}
-
-/// The unit with a high finding that stands: the reason to fix.
+/// The unit with the reviewer's note: the reason to fix.
 fn unit_to_fix() -> Unit {
     let mut u = unit();
-    with_audit(
-        &mut u,
-        vec![finding(
-            "The asset id reaches the query unescaped",
-            Risk::High,
-            true,
-            Some(true),
-        )],
-    );
+    u.dive.note = NOTE.into();
     u
 }
 
@@ -175,10 +125,10 @@ fn fixture(root: &Path, u: Unit) -> Review {
     r
 }
 
-fn job(r: &Review, second: bool) -> Job {
+fn job(r: &Review) -> Job {
     let u = r.unit(BY_ID).unwrap().clone();
     let file = r.files[0].clone();
-    Job::new(r, u, file, r.repo_root.clone(), second)
+    Job::new(r, u, file, r.repo_root.clone())
 }
 
 fn hunk(file: &str, old: &str, new: &str) -> Value {
@@ -189,23 +139,15 @@ fn answer(hunks: Vec<Value>) -> Value {
     json!({ "summary": "Binds the id instead of concatenating it.", "hunks": hunks })
 }
 
-/// An agent that answers the proposal with `fix` and the second model
-/// with `check`.
-fn agent(fix: Value, check: Value) -> MockAdapter {
+/// An agent that answers the proposal with `fix`.
+fn agent(fix: Value) -> MockAdapter {
     MockAdapter::new(move |prompt, _| {
         if prompt.starts_with("DIVE:Fix") {
             Ok(fix.clone())
-        } else if prompt.starts_with(propose::CHECK_MARKER) {
-            Ok(check.clone())
         } else {
             anyhow::bail!("not a fix prompt: {prompt}")
         }
     })
-}
-
-fn agrees() -> Value {
-    json!({ "agree": true, "why": "The id is bound, nothing else changes.",
-            "evidence": { "file": "src/repo.php", "start": 4, "end": 5 } })
 }
 
 /// Run the proposal of `job` with `m`; every event it sent.
@@ -236,17 +178,8 @@ fn proposal(events: &[DiveEvent]) -> Proposal {
 // ---- What a proposal answers ---------------------------------------------------
 
 #[test]
-fn a_standing_finding_comes_before_the_note_and_the_note_before_the_advice() {
+fn the_note_comes_before_the_advice() {
     let mut u = unit();
-    with_audit(
-        &mut u,
-        vec![
-            finding("Medium one", Risk::Medium, true, None),
-            finding("Unverified high", Risk::High, false, None),
-            finding("High one", Risk::High, true, Some(true)),
-            finding("Disputed high", Risk::High, true, Some(false)),
-        ],
-    );
     u.dive.note = "Bind the id.".into();
     u.dive.results.insert(
         DiveKind::Recommend,
@@ -256,29 +189,6 @@ fn a_standing_finding_comes_before_the_note_and_the_note_before_the_advice() {
         },
     );
 
-    // The most severe finding that stands; all that stand in the context.
-    let (reason, context) = target(&u).unwrap();
-    assert_eq!(
-        reason,
-        Reason::Finding {
-            index: 2,
-            title: "High one".into(),
-            severity: Risk::High
-        }
-    );
-    let at = |s: &str| context.find(s).unwrap_or_else(|| panic!("{s}:\n{context}"));
-    assert!(at("1. [high severity, injection] High one") < at("2. [medium severity"));
-    assert!(context.contains("Medium one"), "{context}");
-    assert!(context.contains("sink: src/repo.php:4-5"), "{context}");
-    assert!(context.contains("missing: a bound parameter"), "{context}");
-    assert!(!context.contains("Unverified high"), "{context}");
-    assert!(!context.contains("Disputed high"), "{context}");
-
-    // No finding stands: the note.
-    with_audit(
-        &mut u,
-        vec![finding("Disputed high", Risk::High, true, Some(false))],
-    );
     let (reason, context) = target(&u).unwrap();
     assert_eq!(reason, Reason::Note);
     assert!(context.contains("Bind the id."), "{context}");
@@ -298,8 +208,8 @@ fn a_standing_finding_comes_before_the_note_and_the_note_before_the_advice() {
 async fn nothing_to_fix_fails_without_asking() {
     let dir = tempfile::tempdir().unwrap();
     let r = fixture(dir.path(), unit());
-    let m = agent(answer(vec![]), agrees());
-    let events = run(&m, job(&r, true)).await;
+    let m = agent(answer(vec![]));
+    let events = run(&m, job(&r)).await;
     assert!(matches!(
         &events[..],
         [DiveEvent::Failed { kind: DiveKind::Fix, error, .. }] if error == propose::NOTHING
@@ -311,20 +221,14 @@ async fn nothing_to_fix_fails_without_asking() {
 async fn the_prompt_has_the_marker_the_reason_and_the_rules() {
     let dir = tempfile::tempdir().unwrap();
     let r = fixture(dir.path(), unit_to_fix());
-    let m = agent(
-        answer(vec![hunk("src/repo.php", QUERY_OLD, QUERY_NEW)]),
-        agrees(),
-    );
-    run(&m, job(&r, false)).await;
+    let m = agent(answer(vec![hunk("src/repo.php", QUERY_OLD, QUERY_NEW)]));
+    run(&m, job(&r)).await;
     let p = m.prompts.lock().unwrap()[0].clone();
     assert!(p.starts_with("DIVE:Fix\n"), "{p}");
     assert!(p.contains("smallest change"), "{p}");
     // What to fix.
-    assert!(
-        p.contains("1. [high severity, injection] The asset id reaches the query unescaped"),
-        "{p}"
-    );
-    assert!(p.contains("Fix finding 1."), "{p}");
+    assert!(p.contains("The reviewer's note on this unit"), "{p}");
+    assert!(p.contains(NOTE), "{p}");
     // The rules.
     for rule in [
         "copied exactly from the file as it is now",
@@ -358,43 +262,33 @@ async fn the_prompt_has_the_marker_the_reason_and_the_rules() {
 async fn a_hunk_found_once_is_kept_with_its_lines_and_the_rest_are_dropped() {
     let dir = tempfile::tempdir().unwrap();
     let r = fixture(dir.path(), unit_to_fix());
-    let m = agent(
-        answer(vec![
-            // In the changed file, read from the review: lines 4-5.
-            hunk("src/repo.php", QUERY_OLD, QUERY_NEW),
-            // In a file only the checkout has, by an absolute path inside it.
-            hunk(
-                &dir.path().join("src/routes.php").display().to_string(),
-                "$id = $request->get('id');",
-                "$id = (int) $request->get('id');",
-            ),
-            hunk("src/repo.php", "not in the file", "x"),
-            hunk("src/routes.php", "$id", "$key"),
-            hunk("../outside.php", "a", "b"),
-            hunk("/etc/hosts", "localhost", "x"),
-            hunk(".git/config", "[core]", "[core]\n\tfsmonitor = evil"),
-            // Overlaps the first hunk.
-            hunk(
-                "src/repo.php",
-                "        return $this->db->query($sql);",
-                "        return $this->db->run($sql);",
-            ),
-        ]),
-        agrees(),
-    );
-    let events = run(&m, job(&r, false)).await;
+    let m = agent(answer(vec![
+        // In the changed file, read from the review: lines 4-5.
+        hunk("src/repo.php", QUERY_OLD, QUERY_NEW),
+        // In a file only the checkout has, by an absolute path inside it.
+        hunk(
+            &dir.path().join("src/routes.php").display().to_string(),
+            "$id = $request->get('id');",
+            "$id = (int) $request->get('id');",
+        ),
+        hunk("src/repo.php", "not in the file", "x"),
+        hunk("src/routes.php", "$id", "$key"),
+        hunk("../outside.php", "a", "b"),
+        hunk("/etc/hosts", "localhost", "x"),
+        hunk(".git/config", "[core]", "[core]\n\tfsmonitor = evil"),
+        // Overlaps the first hunk.
+        hunk(
+            "src/repo.php",
+            "        return $this->db->query($sql);",
+            "        return $this->db->run($sql);",
+        ),
+    ]));
+    let events = run(&m, job(&r)).await;
     assert!(
         matches!(&events[0], DiveEvent::Progress { kind: DiveKind::Fix, text, .. } if text == propose::WRITING)
     );
     let p = proposal(&events);
-    assert_eq!(
-        p.reason,
-        Reason::Finding {
-            index: 0,
-            title: "The asset id reaches the query unescaped".into(),
-            severity: Risk::High
-        }
-    );
+    assert_eq!(p.reason, Reason::Note);
     assert_eq!(p.summary, "Binds the id instead of concatenating it.");
     assert_eq!(p.hunks.len(), 2, "{:#?}", p.hunks);
     assert_eq!(p.dropped, 6);
@@ -410,18 +304,12 @@ async fn a_hunk_found_once_is_kept_with_its_lines_and_the_rest_are_dropped() {
     let h = &p.hunks[1];
     assert_eq!(h.file, PathBuf::from("src/routes.php"));
     assert_eq!(h.lines, Range::new(4, 4));
-    assert!(p.second.is_none());
-    assert_eq!(
-        *m.second_calls.lock().unwrap(),
-        0,
-        "the second model is off"
-    );
 }
 
 /// What [`propose::validate`] drops of `hunks`, as `(statement, reason)`,
 /// and how many it keeps.
 fn dropped(r: &Review, hunks: Vec<Value>) -> (usize, Vec<(String, String)>) {
-    let (p, dropped) = propose::validate(&job(r, false), Reason::Note, &answer(hunks));
+    let (p, dropped) = propose::validate(&job(r), Reason::Note, &answer(hunks));
     let kept = p.map(|p| p.hunks.len()).unwrap_or(0);
     let d = dropped
         .into_iter()
@@ -504,25 +392,22 @@ fn every_hunk_dropped_says_why() {
 async fn a_deletion_is_kept_and_a_hunk_that_breaks_the_syntax_says_so() {
     let dir = tempfile::tempdir().unwrap();
     let r = fixture(dir.path(), unit_to_fix());
-    let m = agent(
-        answer(vec![
-            // A deletion: the line and its newline.
-            hunk("src/routes.php", "        $id = $request->get('id');\n", ""),
-            // A closing parenthesis lost, in PHP and in TypeScript.
-            hunk(
-                "src/repo.php",
-                "return $this->db->query($sql);",
-                "return $this->db->query($sql;",
-            ),
-            hunk(
-                "web/app.ts",
-                "items.reduce((a, b) => a + b, 0);",
-                "items.reduce((a, b) => a + b, 0;",
-            ),
-        ]),
-        agrees(),
-    );
-    let p = proposal(&run(&m, job(&r, false)).await);
+    let m = agent(answer(vec![
+        // A deletion: the line and its newline.
+        hunk("src/routes.php", "        $id = $request->get('id');\n", ""),
+        // A closing parenthesis lost, in PHP and in TypeScript.
+        hunk(
+            "src/repo.php",
+            "return $this->db->query($sql);",
+            "return $this->db->query($sql;",
+        ),
+        hunk(
+            "web/app.ts",
+            "items.reduce((a, b) => a + b, 0);",
+            "items.reduce((a, b) => a + b, 0;",
+        ),
+    ]));
+    let p = proposal(&run(&m, job(&r)).await);
     assert_eq!(p.dropped, 0);
     let by = |f: &str| p.hunks.iter().find(|h| h.file == Path::new(f)).unwrap();
     let del = by("src/routes.php");
@@ -538,14 +423,11 @@ async fn a_deletion_is_kept_and_a_hunk_that_breaks_the_syntax_says_so() {
 async fn an_answer_with_no_hunk_that_applies_fails() {
     let dir = tempfile::tempdir().unwrap();
     let r = fixture(dir.path(), unit_to_fix());
-    let m = agent(
-        answer(vec![
-            hunk("src/repo.php", "not there", "x"),
-            hunk("src/routes.php", "$id", "$key"),
-        ]),
-        agrees(),
-    );
-    let events = run(&m, job(&r, true)).await;
+    let m = agent(answer(vec![
+        hunk("src/repo.php", "not there", "x"),
+        hunk("src/routes.php", "$id", "$key"),
+    ]));
+    let events = run(&m, job(&r)).await;
     let Some(DiveEvent::Failed {
         kind: DiveKind::Fix,
         error,
@@ -560,116 +442,28 @@ async fn an_answer_with_no_hunk_that_applies_fails() {
     );
     assert!(error.contains("isn't in the file"), "{error}");
     assert!(error.contains("more than once"), "{error}");
-    assert_eq!(*m.second_calls.lock().unwrap(), 0);
 
-    // None proposed: the agent's reason.
-    let m = agent(
-        json!({ "summary": "Only a schema change fixes it.", "hunks": [] }),
-        agrees(),
-    );
-    let events = run(&m, job(&r, true)).await;
-    assert!(matches!(
-        events.last(),
-        Some(DiveEvent::Failed { error, .. })
-            if error == "the agent's change didn't apply: it proposed none: Only a schema change fixes it."
-    ));
+    // None proposed is no failure: a proposal without hunks, with the
+    // agent's reason, so it isn't asked again.
+    let m = agent(json!({ "summary": "Only a schema change fixes it.", "hunks": [] }));
+    let events = run(&m, job(&r)).await;
+    let Some(DiveEvent::Proposed { proposal, .. }) = events.last() else {
+        panic!("{events:?}")
+    };
+    assert!(proposal.hunks.is_empty());
+    assert_eq!(proposal.dropped, 0);
+    assert_eq!(proposal.summary, "Only a schema change fixes it.");
 
     // No list, or a failed question.
-    let m = agent(json!({ "summary": "x" }), agrees());
-    let events = run(&m, job(&r, true)).await;
+    let m = agent(json!({ "summary": "x" }));
+    let events = run(&m, job(&r)).await;
     assert!(matches!(events.last(), Some(DiveEvent::Failed { .. })));
     let m = MockAdapter::new(|_, _| anyhow::bail!("boom"));
-    let events = run(&m, job(&r, true)).await;
+    let events = run(&m, job(&r)).await;
     assert!(matches!(
         events.last(),
         Some(DiveEvent::Failed { kind: DiveKind::Fix, error, .. }) if error.contains("boom")
     ));
-}
-
-// ---- The second model ------------------------------------------------------------
-
-#[tokio::test]
-async fn the_second_model_agrees_with_the_change_it_was_shown() {
-    let dir = tempfile::tempdir().unwrap();
-    let r = fixture(dir.path(), unit_to_fix());
-    let m = agent(
-        answer(vec![hunk("src/repo.php", QUERY_OLD, QUERY_NEW)]),
-        agrees(),
-    );
-    let events = run(&m, job(&r, true)).await;
-    let said: Vec<&str> = events
-        .iter()
-        .filter_map(|e| match e {
-            DiveEvent::Progress { text, .. } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(said, [propose::WRITING, propose::CHECKING]);
-    let p = proposal(&events);
-    let s = p.second.expect("checked");
-    assert!(s.agree);
-    assert_eq!(s.why, "The id is bound, nothing else changes.");
-    assert_eq!(s.evidence, Some(cite("src/repo.php", 4, 5)));
-    assert_eq!(*m.second_calls.lock().unwrap(), 1);
-
-    // It saw the reason, the change as a diff, and the code around it.
-    let c = m.prompts.lock().unwrap()[1].clone();
-    assert!(c.starts_with(propose::CHECK_MARKER), "{c}");
-    assert!(
-        c.contains("Does it fix the reason, and change nothing else?"),
-        "{c}"
-    );
-    assert!(
-        c.contains("## The reason: the security finding \"The asset id reaches the query unescaped\" (high severity)"),
-        "{c}"
-    );
-    assert!(c.contains("--- src/repo.php:4-5"), "{c}");
-    assert!(
-        c.contains("+        return $this->db->query($sql, [$id]);"),
-        "{c}"
-    );
-    assert!(c.contains("Around it, as src/repo.php is now:"), "{c}");
-    assert!(c.contains("    2 | class AssetRepository {"), "{c}");
-    assert!(
-        c.contains("### Unit src/repo.php::AssetRepository::byId"),
-        "{c}"
-    );
-}
-
-#[tokio::test]
-async fn the_second_model_may_dispute_the_change_or_fail() {
-    let dir = tempfile::tempdir().unwrap();
-    let r = fixture(dir.path(), unit_to_fix());
-    let fix = answer(vec![hunk("src/repo.php", QUERY_OLD, QUERY_NEW)]);
-    // Disputed, with evidence that doesn't exist (dropped, the word kept).
-    let m = agent(
-        fix.clone(),
-        json!({ "agree": false, "why": "byName still concatenates the id.",
-                "evidence": { "file": "src/repo.php", "start": 90, "end": 91 } }),
-    );
-    let p = proposal(&run(&m, job(&r, true)).await);
-    let s = p.second.expect("checked");
-    assert!(!s.agree);
-    assert_eq!(s.why, "byName still concatenates the id.");
-    assert_eq!(s.evidence, None);
-
-    // A check that fails, or says neither yes nor no: unchecked.
-    let m = MockAdapter::new({
-        let fix = fix.clone();
-        move |p, _| {
-            if p.starts_with("DIVE:Fix") {
-                Ok(fix.clone())
-            } else {
-                anyhow::bail!("the second model is down")
-            }
-        }
-    });
-    let p = proposal(&run(&m, job(&r, true)).await);
-    assert!(p.second.is_none());
-    assert_eq!(p.hunks.len(), 1);
-    let m = agent(fix, json!({ "why": "Hard to say." }));
-    let p = proposal(&run(&m, job(&r, true)).await);
-    assert!(p.second.is_none());
 }
 
 // ---- Applying ----------------------------------------------------------------------
@@ -681,7 +475,6 @@ fn proposed(file: &str, old: &str, new: &str) -> ProposedHunk {
         old: old.into(),
         new: new.into(),
         why: String::new(),
-        kind: None,
         parses: true,
         state: HunkState::Proposed,
     }
@@ -692,7 +485,6 @@ fn of(hunks: Vec<ProposedHunk>) -> Proposal {
         reason: Reason::Note,
         summary: "s".into(),
         hunks,
-        second: None,
         dropped: 0,
     }
 }
@@ -886,13 +678,10 @@ async fn the_runtime_asks_for_a_change_and_writes_it_to_the_working_tree() {
     r.agent_session = Some(SessionRef::fresh("mock", root.clone()));
     let mut app = App::new(r, Config::default(), Keymap::default());
     app.has_agent = true;
-    let m = agent(
-        answer(vec![
-            hunk("src/repo.php", QUERY_OLD, QUERY_NEW),
-            hunk("src/routes.php", "$id = $request", "$id = (int) $request"),
-        ]),
-        agrees(),
-    );
+    let m = agent(answer(vec![
+        hunk("src/repo.php", QUERY_OLD, QUERY_NEW),
+        hunk("src/routes.php", "$id = $request", "$id = (int) $request"),
+    ]));
 
     let events = exec(
         &mut app,
@@ -910,8 +699,6 @@ async fn the_runtime_asks_for_a_change_and_writes_it_to_the_working_tree() {
         },
     )
     .await;
-    // The second model is on by default.
-    assert_eq!(*m.second_calls.lock().unwrap(), 1);
     for ev in events {
         app.on_app_event(ev);
     }
@@ -921,7 +708,6 @@ async fn the_runtime_asks_for_a_change_and_writes_it_to_the_working_tree() {
     assert_eq!(result.text, "Binds the id instead of concatenating it.");
     let p = result.proposal.as_ref().unwrap();
     assert_eq!(p.hunks.len(), 2);
-    assert!(p.second.as_ref().unwrap().agree);
     assert!(app.progress.is_empty(), "{:?}", app.progress);
 
     // `P`: written to the working tree.
@@ -931,7 +717,6 @@ async fn the_runtime_asks_for_a_change_and_writes_it_to_the_working_tree() {
         Effect::ApplyHunks {
             unit_id: BY_ID.into(),
             hunks: vec![0, 1],
-            kind: DiveKind::Fix,
         },
         |ev| matches!(ev, AppEvent::FixApplied { .. }),
     )
@@ -983,14 +768,13 @@ async fn the_runtime_never_writes_a_pull_requests_code() {
         },
     );
     let mut app = App::new(r, Config::default(), Keymap::default());
-    let m = agent(json!({}), json!({}));
+    let m = agent(json!({}));
     let events = exec(
         &mut app,
         &m,
         Effect::ApplyHunks {
             unit_id: BY_ID.into(),
             hunks: vec![0],
-            kind: DiveKind::Fix,
         },
         |ev| matches!(ev, AppEvent::FixApplied { .. }),
     )

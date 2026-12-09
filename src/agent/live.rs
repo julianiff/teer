@@ -22,16 +22,15 @@ pub type LiveTx = UnboundedSender<Live>;
 const STEP_MAX: usize = 120;
 
 /// A tool call as a step: what it reads or searches, paths relative to
-/// `root`. Claude Code's tools and teer's own (`super::repo_tools`); `None`
-/// for Claude Code's `StructuredOutput`, which is the answer itself.
+/// `root`. Claude Code's tools; `None` for its `StructuredOutput`, which is
+/// the answer itself.
 pub fn tool_step(name: &str, input: &Value, root: &Path) -> Option<String> {
     let s = |k: &str| input[k].as_str().unwrap_or("");
     let path = |k: &str| relative(s(k), root);
     let step = match name {
         "StructuredOutput" => return None,
         "Read" => format!("read {}", path("file_path")),
-        "read_file" => format!("read {}", path("path")),
-        "Grep" | "grep" => {
+        "Grep" => {
             let within = match s("glob") {
                 "" => path("path"),
                 g => g.to_string(),
@@ -42,10 +41,6 @@ pub fn tool_step(name: &str, input: &Value, root: &Path) -> Option<String> {
             }
         }
         "Glob" => format!("find {}", s("pattern")),
-        "list_files" => match s("pattern") {
-            "" => "list the files".into(),
-            p => format!("find {p}"),
-        },
         "WebSearch" => format!("search the web for “{}”", s("query")),
         "WebFetch" => format!("fetch {}", s("url")),
         other => other.to_string(),
@@ -212,10 +207,6 @@ mod tests {
             "read src/a.rs"
         );
         assert_eq!(
-            step("read_file", json!({"path": "src/a.rs"})).unwrap(),
-            "read src/a.rs"
-        );
-        assert_eq!(
             step("Grep", json!({"pattern": "retry", "path": "/r"})).unwrap(),
             "search “retry”"
         );
@@ -224,10 +215,9 @@ mod tests {
             "search “retry” in src"
         );
         assert_eq!(
-            step("grep", json!({"pattern": "x", "glob": "*.rs"})).unwrap(),
+            step("Grep", json!({"pattern": "x", "glob": "*.rs"})).unwrap(),
             "search “x” in *.rs"
         );
-        assert_eq!(step("list_files", json!({})).unwrap(), "list the files");
         assert_eq!(
             step("WebFetch", json!({"url": "https://x.dev"})).unwrap(),
             "fetch https://x.dev"
