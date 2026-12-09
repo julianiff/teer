@@ -1,7 +1,7 @@
 # teer
 
 <p align="center">
-  <a href="#install">install</a> · <a href="#start">start</a> · <a href="#the-review">the review</a> · <a href="FEATURES.md">docs</a>
+  <a href="#install">install</a> · <a href="#start">start</a> · <a href="#neovim">neovim</a> · <a href="#the-review">the review</a> · <a href="FEATURES.md">docs</a>
 </p>
 
 <p align="center">
@@ -50,13 +50,65 @@ teer setup          # pick the agent and its model
 ```
 
 1. run `teer setup`. it asks line by line: the agent and the fast model. it says what it finds of `git` and `gh`.
-2. add the plugin in [`nvim/`](nvim/README.md) to neovim.
+2. add the plugin to neovim: see [neovim](#neovim).
 3. in neovim, in the repository, run `:Teer`. the first tab has the pull requests that ask for your review. the second tab has the local changes. `<tab>` goes to the other tab, `<cr>` opens a change.
 4. the units that need you are in the quickfix list, most critical first. `]q` and `[q` go through them. a sign marks each changed line, and `:TeerDiff` shows the diff.
 5. `:TeerComment` writes a comment on the cursor line.
 6. `:TeerFinish` ends the review.
 
-[`nvim/README.md`](nvim/README.md) has each command and option.
+## neovim
+
+the plugin is the [`nvim/`](nvim/) directory of this repository. clone the repository, then point neovim at that directory.
+
+with [lazy.nvim](https://github.com/folke/lazy.nvim). the plugin loads on the first command or key:
+
+```lua
+{
+  dir = '~/src/teer/nvim',           -- where you cloned teer
+  name = 'teer.nvim',
+  cmd = { 'Teer', 'TeerComment', 'TeerFinish' },
+  keys = {
+    { '<leader>tt', '<cmd>Teer<cr>', desc = 'teer: pick a pull request or a local change' },
+    { '<leader>tn', '<cmd>TeerNext<cr>', desc = 'teer: next unit' },
+    { '<leader>tp', '<cmd>TeerPrev<cr>', desc = 'teer: previous unit' },
+    { '<leader>td', '<cmd>TeerDiff<cr>', desc = 'teer: the diff of this file' },
+    { '<leader>tc', '<cmd>TeerComment<cr>', desc = 'teer: comment on this line' },
+    { '<leader>tf', '<cmd>TeerFinish<cr>', desc = 'teer: finish the review' },
+  },
+  opts = {},
+}
+```
+
+without a plugin manager, in `init.lua`:
+
+```lua
+vim.opt.runtimepath:append('~/src/teer/nvim')
+vim.keymap.set('n', '<leader>tt', '<cmd>Teer<cr>')
+```
+
+the commands work without `setup()`. call it only to change an option. the options you are most likely to change, with their defaults:
+
+```lua
+require('teer').setup({
+  bin = 'teer',             -- the teer binary
+  open_list = true,         -- open the quickfix window when a review opens
+  list_routine = false,     -- true: the list always has every unit, as after :Teer all
+  change_signs = true,      -- a sign beside each line the change touched
+  line = true,              -- one line under the cursor line: the finding there, else the unit in short
+  panel = false,            -- true: open the panel of the unit with the review
+  proposals = true,         -- preview a proposed change in the code
+  mappings = false,         -- true: set the key maps <leader>tt, tn, tp, tc, tf, td and more
+  prefix = '<leader>t',     -- the prefix of those key maps
+})
+```
+
+for the status line, `require('teer').status()` gives the open review in short, for example `4 units · 2 comments`:
+
+```lua
+vim.o.statusline = "%f %{v:lua.require'teer'.status()}"
+```
+
+`:checkhealth teer` says whether the plugin finds teer, its server and `gh`. [gitsigns.nvim](https://github.com/lewis6991/gitsigns.nvim) and [diffview.nvim](https://github.com/sindrets/diffview.nvim) are used when they are installed; none is needed. [`nvim/README.md`](nvim/README.md) has each command, option and key map.
 
 ## the review
 
