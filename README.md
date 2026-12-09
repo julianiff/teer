@@ -18,18 +18,13 @@
 
 **review a code change by its function, not line by line.**
 
-teer divides a git change into units. a unit is a function, a method or a class that changed. an agent explains each unit, and each sentence points to the lines that prove it. neovim is the review screen. `:Teer` shows the pull requests that request your review, and your local changes. you select one. the quickfix list then shows only the units that you must examine, the most critical first. you write comments on lines, and `:TeerFinish` completes the review.
+agents write more code than you can read. teer shows you only the part of a change that you must examine, in neovim. it divides the change into functions, methods and classes, and it rates each one. you examine the critical units, write your comments, and complete the review with one command.
 
-- **only the important units.** each unit gets a level: close look, worth a look, or routine. facts from the code set the level. the agent can increase the level, but it cannot decrease it. the list does not show routine units, units that do not change behavior, or test code. one line gives the number of hidden units, and `:Teer all` shows them.
-- **no claim without its lines.** a fast model explains each unit. teer removes a sentence that does not point to its lines.
-- **comments on lines.** `:TeerComment` writes a comment on the cursor line. on a pull request, teer posts the comment on that line. on a local change, teer sends the comment to your agent.
-- **one end for each review.** `:TeerFinish` asks you what to do. for a pull request, you approve, request changes, or comment. for a local change, you send the comments to claude code, codex or pi, or you commit.
-- **no background work.** teer asks `gh` and `git` when you open the picker. it asks the model when you open a change. it sends no notifications.
-- **proposed changes.** teer asks the agent for the smallest change that corrects a unit. teer examines each hunk and shows it in the code as a preview. you apply the hunk or you ignore it.
-- **you rate the findings.** mark a finding as useful or not useful. `teer useful` prints the totals for each kind of finding: marked, useful, not useful, percent useful.
-- **a separate checkout for each pull request.** teer reviews a pull request in its own checkout. the agent only reads. teer does not use the agent instructions of the repository. teer posts nothing before you complete the review.
-- **your agent.** use [claude code](https://claude.com/claude-code) or [codex](https://developers.openai.com/codex).
-- **one command for the setup.** `teer setup` sets the agent and adds teer to neovim. the binary contains the plugin, so the two always have the same version.
+- **less to read.** the list shows only the units that need a close look. it hides routine changes and test code. `:Teer all` shows them.
+- **claims that you can verify.** an agent explains each unit. each sentence points to the lines that prove it, or teer removes it.
+- **pull requests and agent work in one place.** `:Teer` shows the pull requests that request your review, and your local changes.
+- **comments that arrive.** you write a comment on a line. teer posts it on that line of the pull request, or sends it to your agent.
+- **no interruptions.** teer works only when you open it. it sends no notifications, and it posts nothing before you complete the review.
 
 ## install
 
