@@ -29,6 +29,7 @@ teer splits a git change into units: the functions, methods and classes that cha
 - **you say which findings help.** mark a finding as useful or not useful. `teer useful` prints the numbers by kind of finding: marked, useful, not useful, percent useful.
 - **pull requests in their own checkout.** teer reviews a pull request in a checkout that it keeps for itself. the agent only reads. the agent instructions of the repository are not used. nothing is posted before you finish.
 - **any agent.** use [claude code](https://claude.com/claude-code) or [codex](https://developers.openai.com/codex).
+- **one command to set up.** `teer setup` picks the agent and adds teer to neovim. the binary carries the plugin, so both are always the same version.
 
 ## install
 
@@ -38,7 +39,7 @@ brew install julianiff/tap/teer
 
 or `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/julianiff/teer/releases/latest/download/teer-installer.sh | sh` · `cargo install --locked teer` · [binaries](https://github.com/julianiff/teer/releases)
 
-teer runs on macos and linux. it needs `git`, an agent, and neovim 0.10 or newer for the review screen. `gh` adds pull requests.
+teer runs on macos and linux. it needs `git`, an agent, and neovim 0.10 or newer for the review screen. `gh` adds pull requests. the neovim plugin comes with the binary: `teer setup` adds it, so there is no second install.
 
 ## start
 
